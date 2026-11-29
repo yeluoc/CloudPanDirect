@@ -159,8 +159,8 @@ final class TunnelController: ObservableObject {
             try await manager.saveToPreferences()
             try await manager.loadFromPreferences()
             errorMessage = newValue == .all
-                ? "已切换为「全部网页流量」，重新连接后生效。路由不会被接管，未命中规则的请求直连。"
-                : "已切换为「仅规则域名」，重新连接后生效。其它 App 完全不受影响。"
+                ? "已切换为「全部站点走免流网关」，重新连接后生效。"
+                : "已切换为「只有规则域名走网关」，重新连接后生效。其余站点经代理直连。"
         } catch {
             errorMessage = describe(error)
         }
@@ -345,6 +345,7 @@ final class TunnelController: ObservableObject {
                 note: describe(error)
             )
         }
+        refreshSystemProxy()
     }
 
     /// 自检：发一个走系统网络的请求，再看扩展的代理连接数有没有涨。
@@ -452,6 +453,10 @@ struct TunnelDiagnostics: Decodable {
     let gatewayServers: [String]?
     let activeGateway: String?
     let proxyAddressMode: String?
+    /// 是否因为「系统没采纳代理」自动回退过路由。
+    let autoReverted: Bool?
+    /// 隧道内收到的、发往 80/443 的 TCP SYN 数量（正常应为 0）。
+    let webSynLeaked: Int?
 
     var scopeText: String {
         ProxyScope(rawValue: scope ?? "")?.displayName ?? "未知"
@@ -511,7 +516,9 @@ struct TunnelDiagnostics: Decodable {
             gatewayPathHost: nil,
             gatewayServers: nil,
             activeGateway: nil,
-            proxyAddressMode: nil
+            proxyAddressMode: nil,
+            autoReverted: nil,
+            webSynLeaked: nil
         )
     }
 }

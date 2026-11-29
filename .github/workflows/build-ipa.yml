@@ -172,7 +172,7 @@ jobs:
             uuid=$(/usr/libexec/PlistBuddy -c "Print :UUID" "$decoded")
             name=$(/usr/libexec/PlistBuddy -c "Print :Name" "$decoded")
             cp "$raw" "$PROFILE_DIR/$uuid.mobileprovision"
-            echo "$tag 描述文件已安装：$name（$uuid）" >&2
+            echo "$tag 描述文件已安装：${name}（${uuid}）" >&2
             printf '%s' "$uuid"
           }
 
@@ -359,10 +359,10 @@ jobs:
             codesign -d --entitlements :- "$APP_IN_IPA" > "$APP_ENT" 2>/dev/null || true
             plutil -p "$APP_ENT" || true
             plutil -p "$APP_ENT" | grep -q "$APP_GROUP" || {
-              echo "::error::主程序签名里没有 App Group $APP_GROUP：profile 与该组不一致"
+              echo "::error::主程序签名里没有 App Group ${APP_GROUP}：profile 与该组不一致"
               exit 1
             }
-            echo "单 App 签名：entitlements 含 App Group $APP_GROUP，未嵌扩展（符合预期）"
+            echo "单 App 签名：entitlements 含 App Group ${APP_GROUP}，未嵌扩展（符合预期）"
           else
             # 扩展必须带 packet-tunnel-provider，否则装上去也起不了隧道
             ENTITLEMENTS="$RUNNER_TEMP/appex-entitlements.plist"

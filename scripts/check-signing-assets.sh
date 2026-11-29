@@ -153,7 +153,7 @@ PY
         elif [ "$DAYS" -lt 30 ] 2>/dev/null; then
           warn "证书 $EXPDAY 到期（剩 $DAYS 天），建议续期后重跑"
         else
-          ok "证书有效期到 $EXPDAY（剩 $DAYS 天）"
+          ok "证书有效期到 ${EXPDAY}（剩 $DAYS 天）"
         fi
       fi
     fi

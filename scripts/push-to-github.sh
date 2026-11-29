@@ -32,9 +32,9 @@ if [ "${CREATE:-0}" = "1" ]; then
     -H "Accept: application/vnd.github+json" \
     -d "{\"name\":\"$NAME\",\"private\":false}")
   case "$code" in
-    201) echo "已创建仓库 $OWNER/$NAME（public）" ;;
+    201) echo "已创建仓库 $OWNER/${NAME}（public）" ;;
     422) echo "仓库 $OWNER/$NAME 已存在，继续推送" ;;
-    *)   echo "创建仓库失败（HTTP $code），用 CREATE=0 对已有仓库重试" >&2; exit 1 ;;
+    *)   echo "创建仓库失败（HTTP ${code}），用 CREATE=0 对已有仓库重试" >&2; exit 1 ;;
   esac
 fi
 
@@ -67,7 +67,7 @@ done
 [ "$status" = "completed" ] || { echo "超时未完成，去页面看日志" >&2; exit 1; }
 
 if [ "$conclusion" != "success" ]; then
-  echo "构建失败（$conclusion），日志：https://github.com/$OWNER/$NAME/actions/runs/$run_id" >&2
+  echo "构建失败（${conclusion}），日志：https://github.com/$OWNER/$NAME/actions/runs/$run_id" >&2
   exit 1
 fi
 

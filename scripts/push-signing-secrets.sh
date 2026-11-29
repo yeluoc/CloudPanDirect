@@ -64,7 +64,7 @@ echo "== 3/3 写入 Secrets"
 set_secret() {
   local name="$1" value="$2"
   if [ "$DRY_RUN" = "true" ]; then
-    echo "  [dry-run] $name（${#value} 字符）"
+    echo "  [dry-run] ${name}（${#value} 字符）"
   else
     if [ -n "$REPO" ]; then
       printf '%s' "$value" | gh secret set "$name" -R "$REPO"

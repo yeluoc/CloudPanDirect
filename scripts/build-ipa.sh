@@ -93,7 +93,7 @@ if [ "$UNSIGNED" = false ]; then
 fi
 
 for bin in xcodebuild security openssl; do
-  command -v "$bin" >/dev/null 2>&1 || die "缺少 $bin：本脚本必须在 macOS + Xcode 环境运行"
+  command -v "$bin" >/dev/null 2>&1 || die "缺少 ${bin}：本脚本必须在 macOS + Xcode 环境运行"
 done
 [ -x /usr/libexec/PlistBuddy ] || die "缺少 /usr/libexec/PlistBuddy：请在 macOS 上运行"
 
@@ -135,7 +135,7 @@ check_profile() {
 
   case "$app_id" in
     *."$expected_id") ;;
-    *) die "$tag 描述文件与 Bundle ID 不匹配：期望 $expected_id，实际 application-identifier=$app_id" ;;
+    *) die "$tag 描述文件与 Bundle ID 不匹配：期望 ${expected_id}，实际 application-identifier=$app_id" ;;
   esac
 
   if [ "$need_network_extension" = true ]; then
@@ -144,7 +144,7 @@ check_profile() {
     [ -n "$ne" ] || die "扩展描述文件不含网络扩展能力，请在 App ID 上开启 Network Extensions 后重新下载 profile"
   fi
 
-  echo "描述文件：$name（$uuid），到期 $expiration" >&2
+  echo "描述文件：${name}（${uuid}），到期 $expiration" >&2
   printf '%s' "$uuid"
 }
 
@@ -183,7 +183,7 @@ if [ "$UNSIGNED" = false ]; then
 fi
 
 # ---------------------------------------------------------------- 归档
-echo "开始归档（$CONFIGURATION）"
+echo "开始归档（${CONFIGURATION}）"
 rm -rf "$ARCHIVE_PATH"
 
 archive_args=(

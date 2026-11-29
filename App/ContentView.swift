@@ -357,13 +357,12 @@ final class DirectDownloader: NSObject, ObservableObject, URLSessionDownloadDele
         configuration.requestCachePolicy = .reloadIgnoringLocalCacheData
         configuration.timeoutIntervalForRequest = 30
         configuration.timeoutIntervalForResource = 3600
+        // iOS 上只暴露 HTTP 代理键（kCFNetworkProxiesHTTPS* 在 iOS 不可用）。
+        // 对 https 请求，CFNetwork 会先用这组设置向网关发 CONNECT，再在隧道里跑 TLS。
         configuration.connectionProxyDictionary = [
             kCFNetworkProxiesHTTPEnable: true,
             kCFNetworkProxiesHTTPProxy: gateway.host,
-            kCFNetworkProxiesHTTPPort: gateway.port,
-            kCFNetworkProxiesHTTPSEnable: true,
-            kCFNetworkProxiesHTTPSProxy: gateway.host,
-            kCFNetworkProxiesHTTPSPort: gateway.port
+            kCFNetworkProxiesHTTPPort: gateway.port
         ]
 
         let session = URLSession(configuration: configuration, delegate: self, delegateQueue: nil)

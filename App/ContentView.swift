@@ -146,7 +146,7 @@ struct ContentView: View {
                         Text("App Group 可用：\(controller.appGroupAvailable ? "是" : "否")（否则扩展日志写不进也读不到）")
                         Text("本地日志条数：\(controller.logLineCount)")
                         Text("扩展运行：\(d.running ? "是" : "否")")
-                        Text("网络设置下发：\(d.settingsApplied ? "成功" : "未完成")")
+                        Text("网络设置下发：\(d.settingsApplied ? "成功" : "未完成")\(d.settingsApplied || d.lastError.isEmpty ? "" : "（原因：\(d.lastError)）")")
                         Text("代理范围：\(d.scopeText)")
                         Text("免流出口：\(d.gatewayText)")
                         Text("网关列表：\(d.gatewayServersText)")

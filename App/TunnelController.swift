@@ -111,7 +111,7 @@ final class TunnelController: ObservableObject {
     }
 
     private func loadOrCreateManager() async throws -> NETunnelProviderManager {
-        let managers = try await NETunnelProviderManager.loadAllFromPreferences()
+        let managers = try await NEAppProxyProviderManager.loadAllFromPreferences()
         if let existing = managers.first(where: { manager in
             guard let proto = manager.protocolConfiguration as? NETunnelProviderProtocol else { return false }
             return proto.providerBundleIdentifier == TunnelConstants.providerBundleIdentifier
@@ -124,7 +124,7 @@ final class TunnelController: ObservableObject {
         proto.serverAddress = TunnelConstants.tunnelAddress
         proto.providerConfiguration = providerConfiguration(scope: scope)
 
-        let manager = NETunnelProviderManager()
+        let manager = NEAppProxyProviderManager()
         manager.protocolConfiguration = proto
         manager.localizedDescription = config.name
         manager.isEnabled = true
@@ -459,6 +459,13 @@ struct TunnelDiagnostics: Decodable {
     let webSynLeaked: Int?
     /// 扩展自身出网自检结果。
     let extProbe: String?
+    /// 逐流接管：TCP / UDP 流计数与出口分布。
+    let tcpFlows: Int?
+    let udpFlows: Int?
+    let gatewayFlows: Int?
+    let directFlows: Int?
+    let failedFlows: Int?
+    let uptimeSeconds: Int?
 
     var scopeText: String {
         ProxyScope(rawValue: scope ?? "")?.displayName ?? "未知"
@@ -521,7 +528,13 @@ struct TunnelDiagnostics: Decodable {
             proxyAddressMode: nil,
             autoReverted: nil,
             webSynLeaked: nil,
-            extProbe: nil
+            extProbe: nil,
+            tcpFlows: nil,
+            udpFlows: nil,
+            gatewayFlows: nil,
+            directFlows: nil,
+            failedFlows: nil,
+            uptimeSeconds: nil
         )
     }
 }

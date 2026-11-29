@@ -19,7 +19,7 @@ CloudPanDirect/
 ├── Tunnel/                             # 网络扩展 target
 │   ├── PacketTunnelProvider.swift      # 隧道与系统网络设置
 │   ├── Info.plist                      # NSExtension: packet-tunnel
-│   └── CloudPanDirectTunnel.entitlements# packet-tunnel-provider + App Group
+│   └── CloudPanDirectTunnel.entitlements# app-proxy-provider + App Group
 ├── Shared/                             # 两个 target 共用
 │   ├── ProxyConfig.swift               # 与 svpn.json 同构的模型 + 校验
 │   ├── ConfigStore.swift               # App Group 读写、原始 JSON 编辑器支持、日志
@@ -69,7 +69,7 @@ DNS 与系统代理；「接管」通过调整代理作用范围实现（仅规�
 ## 环境要求
 
 - macOS + Xcode 15 及以上（iOS 15.0 起可运行）
-- 签名需要 **付费 Apple Developer Program**（$99/年）：`packet-tunnel-provider` 能力挂在
+- 签名需要 **付费 Apple Developer Program**（$99/年）：`app-proxy-provider` 能力挂在
   App ID 的 Network Extensions 里，免费个人账号无法启用，详见 `编译成IPA与自签侧载.md`（与本文件同目录）
 - 真机测试；模拟器不支持 NetworkExtension
 

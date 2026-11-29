@@ -2,208 +2,228 @@ import Foundation
 import Network
 import NetworkExtension
 
-enum TunnelError: LocalizedError {
-    case invalidConfig([String])
-
-    var errorDescription: String? {
-        switch self {
-        case .invalidConfig(let issues):
-            return "配置校验未通过：\n" + issues.joined(separator: "\n")
-        }
-    }
-}
-
-/// 网络扩展入口。负责三件事：
-/// 1. 读取与 `svpn.json` 同构的配置；
-/// 2. 启动本地 HTTP/HTTPS 代理（规则改写与免流网关握手都在这里发生）；
-/// 3. 向系统申请隧道网络设置，把代理与 DNS 一并下发给系统。
+/// v22：把扩展从 `NEPacketTunnelProvider`（整机接管的路由隧道）改成 `NEAppProxyProvider`（逐条流接管）。
 ///
-/// v20 的两条硬结论（都是被真机截图逼出来的）：
-/// - **代理设置只对「走隧道」的流量生效**。`NEProxySettings` 挂在隧道路径上，
-///   `includedRoutes` 为空时流量根本不走隧道，系统就不会去看这份代理配置——
-///   表现就是设置下发成功、代理连接数永远 0、日志永远空。所以必须接管默认路由。
-/// - **接管默认路由就必须守住代理**：TCP 全交给本地代理（127.0.0.1），
-///   凡是绕过代理跑进隧道的 HTTP(S) SYN，都是会被丢掉的包（黑洞信号）。
-///   扩展里没有用户态 TCP/IP 栈，所以挂一个泄漏看门狗：一旦发现隧道里出现发往
-///   80/443 的 TCP SYN、而代理一条连接都没收到，就立刻回退成「不接管路由」，
-///   让设备照常上网，并把这件事写进诊断。
-final class PacketTunnelProvider: NEPacketTunnelProvider {
+/// 为什么要换：
+/// - 路由隧道 + 系统代理只对「会读系统代理的网络栈」生效，Network.framework / QUIC / 自实现栈的流量
+///   不走代理却仍被路由进隧道，扩展里没有用户态 TCP/IP 栈，只能丢包 → 一开就全网没网（v20/v21 实测：
+///   代理连接 3 条，隧道内网页 SYN 32 个）。
+/// - App 代理拿到的是一条条已经建好的 flow（TCP / UDP），我们逐条决定走网关还是直连，
+///   **不接管任何 IP 路由**，所以其它流量永远不受影响，不可能再把手机搞没网。
+///
+/// 免流怎么落：TCP 443 的 flow 先读第一段字节，从 TLS ClientHello 里取 SNI（80 端口取 Host 头），
+/// 命中规则域名（或「全部站点走免流网关」打开时任意域名）就用 `CONNECT host:443` 把这条流接到联通网关，
+/// TLS 仍然端到端；否则直接把这条流接到原目标地址。
+///
+/// 文件名沿用 `PacketTunnelProvider.swift`，只是为了避免动 Xcode 工程文件；类名与 NSExtension 主类已改成
+/// `AppProxyProvider`。
+final class AppProxyProvider: NEAppProxyProvider {
 
-    private var proxyServer: LocalProxyServer?
-    private var activeConfig: ProxyConfig = .fallback
-    private var packetCount = 0
-    private var webSynCount = 0
-    private var settingsApplied = false
-    private var lastErrorText: String?
+    private var config: ProxyConfig = .fallback
+    private var policy: GatewayPolicy?
+    private var gatewaySelector: GatewaySelector?
     private var scope: ProxyScope = .matched
-    private var proxyAddressInUse = TunnelConstants.listenHost
-    private var gatewayPolicy: GatewayPolicy?
-    private var addressMode: ProxyAddressMode = .loopback
-    /// 是否正在接管默认路由。看门狗回退后置 false。
-    private var routingEnabled = true
-    /// 是否因「代理没被采纳」而自动回退过。
-    private var autoReverted = false
-    /// 扩展自身的出网自检结果（接管路由时扩展的 socket 是否还能出去）。
+    private var startedAt = Date()
+    private var lastErrorText: String?
+
+    private var tcpFlows = 0
+    private var udpFlows = 0
+    private var gatewayFlows = 0
+    private var directFlows = 0
+    private var failedFlows = 0
     private var extProbeText = "未测"
-    private var watchdogTimer: DispatchSourceTimer?
+    private var loggedTraffic = Set<String>()
 
-    /// 启动阶段的看门狗：到点无论如何先让隧道就绪，避免扩展被系统判超时。
-    private static let startupDeadline: TimeInterval = 6
-    /// 泄漏看门狗的检查周期。
-    private static let leakCheckInterval: TimeInterval = 3
-    /// 判定的容忍度：给代理一点时间收连接，别抢跑。
-    private static let leakGraceSeconds: TimeInterval = 5
-    /// 隧道里出现多少个「发往网页端口」的 SYN 才算代理没被采纳。
-    private static let leakSynThreshold = 2
+    private static let dialTimeout: TimeInterval = 12
+    /// 首包最多等这么久：要拿 SNI 判断走哪条出口。
+    private static let peekTimeout: TimeInterval = 3
 
-    override func startTunnel(options: [String: NSObject]?, completionHandler: @escaping (Error?) -> Void) {
-        let finish = CompletionOnce(completionHandler)
-        let watchdog = DispatchWorkItem {
-            ProxyLog.error("启动超过 \(Int(Self.startupDeadline)) 秒，先让隧道就绪（代理可能未就绪）")
-            finish.call(nil)
-        }
-        DispatchQueue.main.asyncAfter(deadline: .now() + Self.startupDeadline, execute: watchdog)
-
-        let config = ConfigStore.load()
+    override func startProxy(options: [String: NSObject]?, completionHandler: @escaping (Error?) -> Void) {
+        config = ConfigStore.load()
         let issues = config.validationIssues()
         guard issues.isEmpty else {
             ProxyLog.error("配置校验失败：\(issues.joined(separator: "; "))")
-            watchdog.cancel()
-            finish.call(TunnelError.invalidConfig(issues))
+            completionHandler(TunnelError.invalidConfig(issues))
             return
         }
-        activeConfig = config
         scope = scopeFromProvider
-        gatewayPolicy = gatewayEnabledFromProvider ? ConfigStore.loadGateway() : nil
-        if let gatewayPolicy {
-            ProxyLog.info("免流出口：\(gatewayPolicy.name)（\(gatewayPolicy.servers.count) 个网关，CONNECT \(gatewayPolicy.pathHost)）")
+        policy = gatewayEnabledFromProvider ? ConfigStore.loadGateway() : nil
+        gatewaySelector = policy.map { GatewaySelector(servers: $0.servers) }
+        if let policy {
+            ProxyLog.info("逐流接管已启动：范围=\(scope.displayName)，改写域名=\(config.matchHosts.joined(separator: ","))，免流出口=\(policy.name)（\(policy.servers.count) 个网关，CONNECT \(policy.pathHost):443）")
         } else {
-            ProxyLog.info("免流出口：未启用网关，走 svpn.json 改头直连")
+            ProxyLog.info("逐流接管已启动：范围=\(scope.displayName)，改写域名=\(config.matchHosts.joined(separator: ","))，免流出口=未启用")
         }
+        ProxyLog.info("逐流接管：不接管任何 IP 路由，只按流决定出口；UDP 原样透传")
+        completionHandler(nil)
 
-        let server = LocalProxyServer(config: config, gateway: gatewayPolicy, gatewayForAll: scope == .all)
-        proxyServer = server
-
-        // 代理地址固定用 127.0.0.1：loopback 不参与路由，任何时刻都能连上；
-        // 隧道地址 198.18.0.1 在接管默认路由后反而会被路由进隧道，投递不到监听端口。
-        addressMode = .loopback
-
-        server.start { [weak self] ok in
-            guard let self else {
-                watchdog.cancel()
-                finish.call(nil)
-                return
-            }
-            if !ok {
-                self.lastErrorText = "本地代理端口 \(TunnelConstants.listenPort) 未就绪"
-                ProxyLog.error("本地代理未就绪，隧道照常启动，稍后可重连再试")
-            }
-            self.applySettings(proxyHost: TunnelConstants.listenHost) { error in
-                watchdog.cancel()
-                if error == nil {
-                    self.warmUpGateway()
-                }
-                if let error {
-                    self.lastErrorText = error.localizedDescription
-                    ProxyLog.error("隧道设置下发失败：\(error.localizedDescription)")
-                    finish.call(error)
-                    return
-                }
-                self.startPacketCounter()
-                self.startLeakWatchdog()
-                DispatchQueue.global().asyncAfter(deadline: .now() + 3) {
-                    self.probeOutbound()
-                }
-                self.logReady(proxyReady: ok)
-                finish.call(nil)
-            }
+        DispatchQueue.global().asyncAfter(deadline: .now() + 2) { [weak self] in
+            self?.probeOutbound()
         }
     }
 
-    override func stopTunnel(with reason: NEProviderStopReason, completionHandler: @escaping () -> Void) {
-        ProxyLog.info("隧道停止，原因：\(reason.rawValue)")
-        watchdogTimer?.cancel()
-        watchdogTimer = nil
-        proxyServer?.stop()
-        proxyServer = nil
+    override func stopProxy(with reason: NEProviderStopReason, completionHandler: @escaping () -> Void) {
+        ProxyLog.info("逐流接管停止：原因 \(reason.rawValue)，累计 TCP \(tcpFlows) / UDP \(udpFlows)，网关 \(gatewayFlows) / 直连 \(directFlows) / 失败 \(failedFlows)")
         completionHandler()
     }
 
     override func handleAppMessage(_ messageData: Data, completionHandler: ((Data?) -> Void)?) {
         let payload: [String: Any] = [
             "running": true,
-            "listenHost": proxyAddressInUse,
-            "listenPort": Int(TunnelConstants.listenPort),
-            "dns": activeConfig.core.dns.server,
-            "name": activeConfig.name,
-            "note": activeConfig.note,
-            "packetCount": packetCount,
-            "proxyConnections": proxyServer?.connectionCount ?? 0,
-            "settingsApplied": settingsApplied,
-            "fullTunnel": routingEnabled,
-            "autoReverted": autoReverted,
+            "listenHost": "-",
+            "listenPort": 0,
+            "dns": config.core.dns.server,
+            "name": config.name,
+            "note": config.note,
+            "packetCount": 0,
+            "proxyConnections": tcpFlows + udpFlows,
+            "settingsApplied": true,
+            "fullTunnel": true,
+            "autoReverted": false,
+            "webSynLeaked": 0,
             "extProbe": extProbeText,
-            "webSynLeaked": webSynCount,
+            "tcpFlows": tcpFlows,
+            "udpFlows": udpFlows,
+            "gatewayFlows": gatewayFlows,
+            "directFlows": directFlows,
+            "failedFlows": failedFlows,
             "scope": scope.rawValue,
-            "matchHosts": activeConfig.matchHosts,
-            "boundHosts": proxyServer?.boundHosts ?? [],
-            "proxyAddressMode": addressMode.rawValue,
-            "gatewayEnabled": gatewayPolicy != nil,
-            "gatewayName": gatewayPolicy?.name ?? "",
-            "gatewayPathHost": gatewayPolicy?.pathHost ?? "",
-            "gatewayServers": gatewayPolicy?.servers.map(\.name) ?? [],
-            "activeGateway": proxyServer?.activeGatewayName ?? "",
-            "recentLog": ProxyLog.recentLines(limit: 30),
+            "matchHosts": config.matchHosts,
+            "boundHosts": ["逐流接管"],
+            "proxyAddressMode": ProxyAddressMode.loopback.rawValue,
+            "gatewayEnabled": policy != nil,
+            "gatewayName": policy?.name ?? "",
+            "gatewayPathHost": policy?.pathHost ?? "",
+            "gatewayServers": policy?.servers.map(\.name) ?? [],
+            "activeGateway": gatewayFlows > 0 ? (gatewaySelector?.currentName ?? "") : "",
+            "uptimeSeconds": Int(Date().timeIntervalSince(startedAt)),
+            "recentLog": ProxyLog.recentLines(limit: 40),
             "lastError": lastErrorText ?? ""
         ]
         let data = try? JSONSerialization.data(withJSONObject: payload)
         completionHandler?(data)
     }
 
-    // MARK: - 网关预热
+    // MARK: - 分流入口
 
-    /// 隧道一起来就先跟网关握一次手：让「当前网关」不再显示「尚未建立隧道」，
-    /// 顺便把延迟记进日志。失败不影响隧道，只是这一行显示没建起来。
-    private func warmUpGateway() {
-        guard let policy = gatewayPolicy, let endpoint = policy.servers.first else { return }
-        guard let port = NWEndpoint.Port(rawValue: UInt16(endpoint.port)) else { return }
-        let connection = NWConnection(host: NWEndpoint.Host(endpoint.host), port: port, using: .tcp)
+    override func handleNewFlow(_ flow: NEAppProxyFlow) -> Bool {
+        if let tcp = flow as? NEAppProxyTCPFlow {
+            tcpFlows += 1
+            handleTCP(tcp)
+            return true
+        }
+        if let udp = flow as? NEAppProxyUDPFlow {
+            udpFlows += 1
+            handleUDP(udp)
+            return true
+        }
+        ProxyLog.error("收到不支持的流类型：\(type(of: flow))")
+        return false
+    }
+
+    // MARK: - TCP
+
+    private func handleTCP(_ flow: NEAppProxyTCPFlow) {
+        let target = Self.endpoint(of: flow.remoteEndpoint)
+        flow.open(withLocalEndpoint: nil) { [weak self] error in
+            guard let self else { return }
+            if let error {
+                self.fail(flow, "open 失败：\(error.localizedDescription)")
+                return
+            }
+            self.peekAndRoute(flow, target: target, peeked: Data())
+        }
+    }
+
+    /// 先读一段字节拿 SNI / Host，再决定出口。超时就按「没有主机名」处理（直接连原目标）。
+    private func peekAndRoute(_ flow: NEAppProxyTCPFlow, target: Target, peeked: Data) {
+        var done = false
+        func once(_ data: Data) {
+            guard !done else { return }
+            done = true
+            route(flow, target: target, peeked: peeked + data)
+        }
+        DispatchQueue.global().asyncAfter(deadline: .now() + Self.peekTimeout) { once(Data()) }
+        flow.readData { [weak self] data, error in
+            guard self != nil else { return }
+            if let error {
+                ProxyLog.error("读首包失败 \(target.host):\(target.port)：\(error.localizedDescription)")
+            }
+            once(data ?? Data())
+        }
+    }
+
+    private func route(_ flow: NEAppProxyTCPFlow, target: Target, peeked: Data) {
+        let hostFromStream = Self.hostName(in: peeked, port: target.port)
+        let host = hostFromStream ?? target.host
+        let wantsGateway = shouldUseGateway(host: host, hasHostName: hostFromStream != nil, port: target.port)
+
+        if wantsGateway, let selector = gatewaySelector {
+            dialGateway(selector: selector, index: 0, flow: flow, target: target,
+                        hostForConnect: host, peeked: peeked)
+        } else {
+            dialDirect(flow, target: target, peeked: peeked, reason: wantsGateway ? "网关未启用" : "未命中规则")
+        }
+    }
+
+    /// 「全部站点走免流网关」打开时，只要拿到主机名就交给网关；否则只有命中规则域名才交给网关。
+    private func shouldUseGateway(host: String, hasHostName: Bool, port: UInt16) -> Bool {
+        guard policy != nil else { return false }
+        guard port == 443 || port == 80 else { return false }
+        if scope == .all { return hasHostName }
+        let lowered = host.lowercased()
+        return config.matchHosts.contains { rule in
+            lowered == rule || lowered.hasSuffix("." + rule)
+        }
+    }
+
+    private func dialGateway(selector: GatewaySelector, index: Int, flow: NEAppProxyTCPFlow,
+                             target: Target, hostForConnect: String, peeked: Data) {
+        let ordered = selector.ordered()
+        guard index < ordered.count else {
+            dialDirect(flow, target: target, peeked: peeked, reason: "网关全部失败")
+            return
+        }
+        let endpoint = ordered[index]
+        guard let port = NWEndpoint.Port(rawValue: UInt16(endpoint.port)) else {
+            dialGateway(selector: selector, index: index + 1, flow: flow, target: target,
+                        hostForConnect: hostForConnect, peeked: peeked)
+            return
+        }
         let started = Date()
-        var finished = false
-        let queue = DispatchQueue(label: "com.zaka.baidudirect.warmup")
+        let connection = NWConnection(host: NWEndpoint.Host(endpoint.host), port: port, using: .tcp)
+        let queue = DispatchQueue(label: "com.zaka.baidudirect.gw.\(index)")
 
-        func finish(_ ok: Bool, _ note: String) {
+        var finished = false
+        func next(_ note: String) {
             guard !finished else { return }
             finished = true
             connection.cancel()
-            ProxyLog.info("网关预热 \(endpoint.name)：\(note)")
-            if ok { self.proxyServer?.markActiveGateway(endpoint.name) }
+            ProxyLog.error("网关 \(endpoint.name) 握手失败（\(note)），换下一个")
+            dialGateway(selector: selector, index: index + 1, flow: flow, target: target,
+                        hostForConnect: hostForConnect, peeked: peeked)
         }
 
-        queue.asyncAfter(deadline: .now() + 8) { finish(false, "8 秒无响应") }
+        queue.asyncAfter(deadline: .now() + Self.dialTimeout) { next("超时") }
 
-        connection.stateUpdateHandler = { state in
+        connection.stateUpdateHandler = { [weak self] state in
+            guard let self else { return }
             switch state {
             case .ready:
-                let handshake = "CONNECT \(policy.pathHost):443 HTTP/1.1\r\n\r\n"
+                // 关键：不写 Host 头。带 Host 的 CONNECT 一律被网关 403（v6 实测）。
+                let handshake = "CONNECT \(hostForConnect):\(target.port) HTTP/1.1\r\n\r\n"
                 connection.send(content: Data(handshake.utf8), completion: .contentProcessed { error in
-                    if error != nil { finish(false, "握手发送失败"); return }
-                    connection.receive(minimumIncompleteLength: 1, maximumLength: 4096) { data, _, _, error in
-                        guard let data, error == nil else { finish(false, "没有应答"); return }
-                        let text = String(decoding: data, as: UTF8.self)
-                        let ms = Int(Date().timeIntervalSince(started) * 1000)
-                        if text.contains(" 200 ") {
-                            finish(true, "200（\(ms)ms）")
-                        } else {
-                            let line = text.split(separator: "\r\n").first.map(String.init) ?? "?"
-                            finish(false, "非 200：\(line)")
-                        }
+                    if let error { next("发送失败 \(error.localizedDescription)"); return }
+                    self.readGatewayReply(connection, queue: queue, started: started,
+                                          flow: flow, target: target, peeked: peeked,
+                                          endpoint: endpoint, selector: selector) {
+                        next("应答异常")
                     }
                 })
             case .failed(let error):
-                finish(false, "连接失败 \(error.localizedDescription)")
+                next(error.localizedDescription)
             case .waiting(let error):
-                finish(false, "等待中 \(error.localizedDescription)")
+                next("等待中 \(error.localizedDescription)")
             default:
                 break
             }
@@ -211,95 +231,232 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         connection.start(queue: queue)
     }
 
-    // MARK: - 隧道网络设置
-
-    /// 接管默认路由 + 全域名代理。差别只在「哪些 CONNECT 交给免流网关」由 `scope` 决定：
-    /// `.all` 全走网关，`.matched` 只有规则域名走网关、其余由代理直连。
-    private func makeNetworkSettings(config: ProxyConfig,
-                                     scope: ProxyScope,
-                                     proxyHost: String,
-                                     routing: Bool) -> NETunnelNetworkSettings {
-        let settings = NEPacketTunnelNetworkSettings(tunnelRemoteAddress: TunnelConstants.tunnelAddress)
-
-        let ipv4 = NEIPv4Settings(addresses: [TunnelConstants.tunnelAddress], subnetMasks: ["255.255.0.0"])
-        if routing {
-            // 关键：代理设置挂在隧道路径上，不接管路由就永远收不到连接。
-            ipv4.includedRoutes = [NEIPv4Route.default()]
-            // DNS 单独排除：UDP 查询没法经代理转出去，留在隧道里会被丢掉。
-            ipv4.excludedRoutes = [NEIPv4Route(destinationAddress: config.core.dns.server,
-                                              subnetMask: "255.255.255.255")]
-        } else {
-            ipv4.includedRoutes = []
-            ipv4.excludedRoutes = [NEIPv4Route.default()]
-        }
-        settings.ipv4Settings = ipv4
-
-        settings.dnsSettings = NEDNSSettings(servers: [config.core.dns.server])
-        settings.mtu = 1500
-
-        let proxy = NEProxySettings()
-        proxy.httpEnabled = true
-        proxy.httpServer = NEProxyServer(address: proxyHost, port: Int(TunnelConstants.listenPort))
-        proxy.httpsEnabled = true
-        proxy.httpsServer = NEProxyServer(address: proxyHost, port: Int(TunnelConstants.listenPort))
-        proxy.exceptionList = ["localhost", "127.0.0.1", "*.local"]
-        // 两种范围都代理全部域名（matchDomains 保持 nil）。早期把它设成空数组，
-        // 按 Apple 文档那是「没有任何域名匹配」，等于把代理关掉了。
-        _ = scope
-        settings.proxySettings = proxy
-
-        return settings
-    }
-
-    private func applySettings(proxyHost: String, completion: @escaping (Error?) -> Void) {
-        let settings = makeNetworkSettings(config: activeConfig,
-                                           scope: scope,
-                                           proxyHost: proxyHost,
-                                           routing: routingEnabled)
-        setTunnelNetworkSettings(settings) { error in
-            if error == nil {
-                self.proxyAddressInUse = proxyHost
-                self.settingsApplied = true
-                self.lastErrorText = nil
-            } else {
-                self.settingsApplied = false
-                self.lastErrorText = error?.localizedDescription
+    private func readGatewayReply(_ connection: NWConnection, queue: DispatchQueue, started: Date,
+                                  flow: NEAppProxyTCPFlow, target: Target, peeked: Data,
+                                  endpoint: GatewayEndpoint, selector: GatewaySelector,
+                                  onFailure: @escaping () -> Void) {
+        connection.receive(minimumIncompleteLength: 1, maximumLength: 4096) { [weak self] data, _, _, error in
+            guard let self else { return }
+            if let error {
+                ProxyLog.error("网关 \(endpoint.name) 读应答失败：\(error.localizedDescription)")
+                onFailure()
+                return
             }
-            completion(error)
+            guard let data else {
+                onFailure()
+                return
+            }
+            let text = String(decoding: data, as: UTF8.self)
+            let firstLine = text.split(separator: "\r\n").first.map(String.init) ?? ""
+            guard firstLine.contains(" 200") else {
+                ProxyLog.error("网关 \(endpoint.name) 应答非 200：\(firstLine)")
+                onFailure()
+                return
+            }
+            let ms = Int(Date().timeIntervalSince(started) * 1000)
+            selector.markGood(endpoint)
+            self.gatewayFlows += 1
+            self.relay(flow: flow, connection: connection, queue: queue,
+                       peeked: peeked, leftover: Data(data.dropFirst(firstLine.utf8.count + 2)),
+                       exitName: "网关 \(endpoint.name)", milliseconds: ms,
+                       target: target)
         }
     }
 
-    private func logReady(proxyReady: Bool) {
-        let gatewayText = gatewayPolicy.map { "\($0.name)/\($0.servers.count)个网关" } ?? "未启用"
-        let routeText = routingEnabled ? "接管默认路由" : "不接管路由"
-        ProxyLog.info("隧道就绪：代理=\(proxyAddressInUse):\(TunnelConstants.listenPort)（\(proxyReady ? "已监听" : "未就绪"))，\(routeText)，范围=\(scope.displayName)，DNS=\(activeConfig.core.dns.server)，改写域名=\(activeConfig.matchHosts.joined(separator: ","))，免流出口=\(gatewayText)")
+    private func dialDirect(_ flow: NEAppProxyTCPFlow, target: Target, peeked: Data, reason: String) {
+        guard let port = NWEndpoint.Port(rawValue: target.port) else {
+            fail(flow, "端口非法 \(target.port)")
+            return
+        }
+        let started = Date()
+        let connection = NWConnection(host: NWEndpoint.Host(target.host), port: port, using: .tcp)
+        let queue = DispatchQueue(label: "com.zaka.baidudirect.direct")
+
+        var finished = false
+        queue.asyncAfter(deadline: .now() + Self.dialTimeout) {
+            guard !finished else { return }
+            finished = true
+            connection.cancel()
+            self.fail(flow, "直连 \(target.host):\(target.port) 超时（\(reason)）")
+        }
+
+        connection.stateUpdateHandler = { [weak self] state in
+            guard let self else { return }
+            switch state {
+            case .ready:
+                guard !finished else { return }
+                finished = true
+                self.directFlows += 1
+                let ms = Int(Date().timeIntervalSince(started) * 1000)
+                self.relay(flow: flow, connection: connection, queue: queue, peeked: peeked,
+                           leftover: Data(), exitName: "直连", milliseconds: ms, target: target)
+            case .failed(let error):
+                guard !finished else { return }
+                finished = true
+                self.fail(flow, "直连 \(target.host):\(target.port) 失败：\(error.localizedDescription)")
+            case .waiting:
+                break
+            default:
+                break
+            }
+        }
+        connection.start(queue: queue)
     }
 
-    /// 代理范围由 App 写进 providerConfiguration；兼容 v4 的旧布尔键。
-    private var scopeFromProvider: ProxyScope {
-        let dict = (protocolConfiguration as? NETunnelProviderProtocol)?.providerConfiguration
-        if let raw = dict?[TunnelConstants.proxyScopeKey], let value = ProxyScope.decode(raw) {
-            return value
+    /// 上游就绪后双向搬运，并记一条 TRAFFIC 日志。
+    private func relay(flow: NEAppProxyTCPFlow, connection: NWConnection, queue: DispatchQueue,
+                       peeked: Data, leftover: Data, exitName: String,
+                       milliseconds: Int, target: Target) {
+        let label = "\(target.host):\(target.port) → \(exitName)"
+        logTraffic(label: label, milliseconds: milliseconds)
+
+        var payload = Data()
+        payload.append(peeked)
+        payload.append(leftover)
+        if !payload.isEmpty {
+            connection.send(content: payload, completion: .contentProcessed { _ in })
         }
-        if let legacy = dict?[TunnelConstants.fullTunnelKey], let value = ProxyScope.decode(legacy) {
-            return value
-        }
-        return .matched
+
+        pumpFlowToConnection(flow, connection)
+        pumpConnectionToFlow(connection, flow)
     }
 
-    /// 是否启用免流网关，由 App 写进 providerConfiguration，默认开。
-    private var gatewayEnabledFromProvider: Bool {
-        let dict = (protocolConfiguration as? NETunnelProviderProtocol)?.providerConfiguration
-        if let value = dict?[TunnelConstants.gatewayEnabledKey] as? Bool {
-            return value
+    private func pumpFlowToConnection(_ flow: NEAppProxyTCPFlow, _ connection: NWConnection) {
+        flow.readData { [weak self] data, error in
+            guard let self else { return }
+            if let error {
+                ProxyLog.error("读 App 数据失败：\(error.localizedDescription)")
+                connection.cancel()
+                flow.closeReadWithError(nil)
+                return
+            }
+            guard let data, !data.isEmpty else {
+                connection.send(content: nil, contentContext: .defaultMessage, isComplete: true,
+                                completion: .contentProcessed { _ in })
+                return
+            }
+            connection.send(content: data, completion: .contentProcessed { sendError in
+                if sendError != nil {
+                    flow.closeWriteWithError(sendError)
+                    return
+                }
+                self.pumpFlowToConnection(flow, connection)
+            })
         }
-        return true
     }
 
-    // MARK: - 包计数与泄漏看门狗
-    /// 扩展自身的出网自检：接管路由后，扩展的 socket 是否还能出去。
-    /// 若这里失败而系统代理又没接到连接，说明扩展自己的连接也被吸进了隧道（环），
-    /// 那就是「一开就没网」的另一种成因，必须立刻回退。
+    private func pumpConnectionToFlow(_ connection: NWConnection, _ flow: NEAppProxyTCPFlow) {
+        connection.receive(minimumIncompleteLength: 1, maximumLength: 32 * 1024) { [weak self] data, _, isComplete, error in
+            guard let self else { return }
+            if let data, !data.isEmpty {
+                flow.write(data) { writeError in
+                    if writeError != nil {
+                        connection.cancel()
+                        return
+                    }
+                    if isComplete || error != nil {
+                        flow.closeReadWithError(nil)
+                    } else {
+                        self.pumpConnectionToFlow(connection, flow)
+                    }
+                }
+            } else if isComplete || error != nil {
+                flow.closeReadWithError(nil)
+                connection.cancel()
+            } else {
+                self.pumpConnectionToFlow(connection, flow)
+            }
+        }
+    }
+
+    // MARK: - UDP（原样透传）
+
+    private func handleUDP(_ flow: NEAppProxyUDPFlow) {
+        flow.open(withLocalEndpoint: nil) { [weak self] error in
+            guard let self else { return }
+            if let error {
+                self.fail(flow, "UDP open 失败：\(error.localizedDescription)")
+                return
+            }
+            self.pumpUDP(flow, connection: nil)
+        }
+    }
+
+    private func pumpUDP(_ flow: NEAppProxyUDPFlow, connection: NWConnection?) {
+        flow.readDatagrams { [weak self] datagrams, endpoints, error in
+            guard let self else { return }
+            if let error {
+                ProxyLog.error("读 UDP 失败：\(error.localizedDescription)")
+                flow.closeReadWithError(nil)
+                return
+            }
+            guard let datagrams, !datagrams.isEmpty, let endpoints, !endpoints.isEmpty else {
+                flow.closeReadWithError(nil)
+                return
+            }
+            let first = endpoints[0]
+            let connection = connection ?? self.udpConnection(to: first, flow: flow)
+            for (index, datagram) in datagrams.enumerated() {
+                let endpoint = endpoints.indices.contains(index) ? endpoints[index] : first
+                connection.send(content: datagram, contentContext: .defaultMessage, isComplete: true,
+                                completion: .contentProcessed { _ in
+                    if endpoint !== first {
+                        ProxyLog.error("UDP 多目标流：\(endpoint) 与 \(first) 不一致，已按首个目标发送")
+                    }
+                })
+            }
+            self.pumpUDP(flow, connection: connection)
+        }
+    }
+
+    private func udpConnection(to endpoint: NWHostEndpoint, flow: NEAppProxyUDPFlow) -> NWConnection {
+        let port = NWEndpoint.Port(rawValue: UInt16(endpoint.port) ?? 0) ?? .any
+        let connection = NWConnection(host: NWEndpoint.Host(endpoint.hostname), port: port, using: .udp)
+        connection.stateUpdateHandler = { state in
+            if case .failed(let error) = state {
+                ProxyLog.error("UDP 上游失败：\(error.localizedDescription)")
+            }
+        }
+        connection.start(queue: DispatchQueue(label: "com.zaka.baidudirect.udp"))
+        pumpUDPBack(connection, flow: flow, endpoint: endpoint)
+        return connection
+    }
+
+    private func pumpUDPBack(_ connection: NWConnection, flow: NEAppProxyUDPFlow, endpoint: NWHostEndpoint) {
+        connection.receiveMessage { [weak self] data, _, _, error in
+            guard let self else { return }
+            if let error {
+                ProxyLog.error("UDP 回程失败：\(error.localizedDescription)")
+                return
+            }
+            if let data, !data.isEmpty {
+                flow.writeDatagrams([data], sentBy: [endpoint]) { _ in
+                    self.pumpUDPBack(connection, flow: flow, endpoint: endpoint)
+                }
+            } else {
+                self.pumpUDPBack(connection, flow: flow, endpoint: endpoint)
+            }
+        }
+    }
+
+    // MARK: - 工具
+
+    private func fail(_ flow: NEAppProxyFlow, _ note: String) {
+        failedFlows += 1
+        lastErrorText = note
+        ProxyLog.error(note)
+        flow.closeReadWithError(nil)
+        flow.closeWriteWithError(nil)
+    }
+
+    private func logTraffic(label: String, milliseconds: Int) {
+        let line = "TRAFFIC \(label) \(milliseconds)ms"
+        guard !loggedTraffic.contains(line) else { return }
+        if loggedTraffic.count > 200 { loggedTraffic.removeAll() }
+        loggedTraffic.insert(line)
+        ProxyLog.info(line)
+    }
+
     private func probeOutbound() {
         guard let url = URL(string: "https://www.baidu.com/") else { return }
         var request = URLRequest(url: url)
@@ -311,100 +468,138 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             let ms = Int(Date().timeIntervalSince(started) * 1000)
             if let http = response as? HTTPURLResponse, error == nil {
                 self.extProbeText = "ok \(http.statusCode) \(ms)ms"
-                ProxyLog.info("SELFTEST 扩展出网：\(http.statusCode) \(ms)ms（扩展自己的连接没被吸进隧道）")
+                ProxyLog.info("SELFTEST 扩展出网：\(http.statusCode) \(ms)ms")
             } else {
                 self.extProbeText = "fail " + (error?.localizedDescription ?? "无响应")
                 ProxyLog.error("SELFTEST 扩展出网失败：\(self.extProbeText)")
-                self.checkLeak(force: true)
             }
         }.resume()
     }
 
+    private var scopeFromProvider: ProxyScope {
+        let dict = (protocolConfiguration as? NETunnelProviderProtocol)?.providerConfiguration
+        if let raw = dict?[TunnelConstants.proxyScopeKey], let value = ProxyScope.decode(raw) {
+            return value
+        }
+        return .matched
+    }
 
-    /// 接管路由后隧道里会收到包：正常情况下只该有 UDP 之类的边角流量，
-    /// HTTP(S) 的 TCP 连接应该全部被系统交给代理。这里专门盯着发往 80/443 的 SYN。
-    private func startPacketCounter() {
-        packetFlow.readPackets { [weak self] packets, _ in
-            guard let self else { return }
-            self.packetCount += packets.count
-            for packet in packets where Self.isWebSyn(packet) {
-                self.webSynCount += 1
+    private var gatewayEnabledFromProvider: Bool {
+        let dict = (protocolConfiguration as? NETunnelProviderProtocol)?.providerConfiguration
+        if let value = dict?[TunnelConstants.gatewayEnabledKey] as? Bool {
+            return value
+        }
+        return true
+    }
+
+    struct Target {
+        let host: String
+        let port: UInt16
+    }
+
+    static func endpoint(of endpoint: NWEndpoint) -> Target {
+        switch endpoint {
+        case .hostPort(let host, let port):
+            let hostText: String
+            switch host {
+            case .name(let name, _): hostText = name
+            case .ipv4(let address): hostText = "\(address)"
+            case .ipv6(let address): hostText = "\(address)"
+            @unknown default: hostText = "\(host)"
             }
-            self.startPacketCounter()
+            return Target(host: hostText.trimmingCharacters(in: CharacterSet(charactersIn: "[]")),
+                          port: port.rawValue)
+        default:
+            return Target(host: "\(endpoint)", port: 443)
         }
     }
 
-    private func startLeakWatchdog() {
-        watchdogTimer?.cancel()
-        let started = Date()
-        let timer = DispatchSource.makeTimerSource(queue: DispatchQueue(label: "com.zaka.baidudirect.leakwatch"))
-        timer.schedule(deadline: .now() + Self.leakCheckInterval, repeating: Self.leakCheckInterval)
-        timer.setEventHandler { [weak self] in
-            guard let self else { return }
-            guard Date().timeIntervalSince(started) >= Self.leakGraceSeconds else { return }
-            self.checkLeak()
+    /// 从首包判断主机名：443 走 TLS ClientHello 的 SNI，80 走 Host 头。
+    static func hostName(in data: Data, port: UInt16) -> String? {
+        guard !data.isEmpty else { return nil }
+        if port == 80 || data.first != 0x16 {
+            if let host = httpHost(in: data) { return host }
         }
-        timer.resume()
-        watchdogTimer = timer
+        return tlsServerName(in: data) ?? httpHost(in: data)
     }
 
-    private func checkLeak(force: Bool = false) {
-        guard routingEnabled, !autoReverted else { return }
-        let connections = proxyServer?.connectionCount ?? 0
-        // 旧判据要求「代理 0 连接」，结果接管后 3 条连接进来了、32 个网页 SYN 还是落进隧道，
-        // 判据永远不成立，手机就一直是「半通半死」。改成看比例：泄漏显著多于代理连接就认输。
-        let leaked = webSynCount >= Self.leakSynThreshold
-        let dominated = webSynCount > max(2, connections * 3)
-        guard force || (leaked && dominated) else { return }
+    static func httpHost(in data: Data) -> String? {
+        guard data.count >= 5 else { return nil }
+        let head = String(decoding: data.prefix(4096), as: UTF8.self)
+        for line in head.split(separator: "\r\n") {
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            guard trimmed.lowercased().hasPrefix("host:") else { continue }
+            let value = trimmed.dropFirst(5).trimmingCharacters(in: .whitespaces)
+            let host = value.split(separator: ":").first.map(String.init) ?? value
+            return host.isEmpty ? nil : host
+        }
+        return nil
+    }
 
-        autoReverted = true
-        routingEnabled = false
-        ProxyLog.error("AUTO_REVERT 隧道里出现 \(webSynCount) 个发往网页端口的 TCP SYN、代理只有 \(connections) 条连接：系统只把一部分流量交给了代理，其余全丢。已回退为不接管路由，设备照常上网（代理不生效）")
-        applySettings(proxyHost: proxyAddressInUse) { error in
-            if let error {
-                ProxyLog.error("回退设置下发失败：\(error.localizedDescription)")
-            } else {
-                ProxyLog.info("已回退：不再接管路由，代理仍是 \(self.proxyAddressInUse):\(TunnelConstants.listenPort)")
+    /// 解析 TLS ClientHello 的 server_name 扩展。解析失败返回 nil（按直连处理）。
+    static func tlsServerName(in data: Data) -> String? {
+        let bytes = [UInt8](data)
+        guard bytes.count > 5, bytes[0] == 0x16 else { return nil }
+        let recordLength = Int(bytes[3]) << 8 | Int(bytes[4])
+        guard bytes.count >= 5 + min(recordLength, bytes.count - 5) else { return nil }
+        guard bytes.count > 9, bytes[5] == 0x01 else { return nil }   // ClientHello
+
+        var offset = 9
+        func need(_ count: Int) -> Bool { offset + count <= bytes.count }
+        guard need(2 + 32) else { return nil }
+        offset += 2 + 32                                              // client_version + random
+        guard need(1) else { return nil }
+        let sessionIDLength = Int(bytes[offset]); offset += 1
+        guard need(sessionIDLength) else { return nil }
+        offset += sessionIDLength
+        guard need(2) else { return nil }
+        let cipherLength = Int(bytes[offset]) << 8 | Int(bytes[offset + 1]); offset += 2
+        guard need(cipherLength) else { return nil }
+        offset += cipherLength
+        guard need(1) else { return nil }
+        let compressionLength = Int(bytes[offset]); offset += 1
+        guard need(compressionLength) else { return nil }
+        offset += compressionLength
+        guard need(2) else { return nil }
+        let extensionsLength = Int(bytes[offset]) << 8 | Int(bytes[offset + 1]); offset += 2
+        let extensionsEnd = min(bytes.count, offset + extensionsLength)
+
+        while offset + 4 <= extensionsEnd {
+            let type = Int(bytes[offset]) << 8 | Int(bytes[offset + 1])
+            let length = Int(bytes[offset + 2]) << 8 | Int(bytes[offset + 3])
+            offset += 4
+            guard offset + length <= extensionsEnd else { return nil }
+            if type == 0x0000 {                                       // server_name
+                var cursor = offset
+                guard cursor + 2 <= offset + length else { return nil }
+                let listLength = Int(bytes[cursor]) << 8 | Int(bytes[cursor + 1])
+                cursor += 2
+                let listEnd = min(cursor + listLength, offset + length)
+                while cursor + 3 <= listEnd {
+                    let nameType = bytes[cursor]
+                    let nameLength = Int(bytes[cursor + 1]) << 8 | Int(bytes[cursor + 2])
+                    cursor += 3
+                    guard cursor + nameLength <= listEnd, nameType == 0 else {
+                        cursor += nameLength
+                        continue
+                    }
+                    let name = String(decoding: bytes[cursor..<(cursor + nameLength)], as: UTF8.self)
+                    return name.isEmpty ? nil : name
+                }
             }
+            offset += length
         }
-    }
-
-    /// 判断一个 IPv4 包是不是「发往 80/443 的 TCP SYN」——那是本该被代理接走的连接。
-    static func isWebSyn(_ packet: Data) -> Bool {
-        guard packet.count >= 40 else { return false }
-        let bytes = [UInt8](packet.prefix(40))
-        guard bytes[0] >> 4 == 4 else { return false }
-        let headerLength = Int(bytes[0] & 0x0F) * 4
-        guard headerLength >= 20, bytes.count >= headerLength + 20 else { return false }
-        guard bytes[9] == 6 else { return false }           // TCP
-        let tcpOffset = headerLength
-        let destinationPort = Int(bytes[tcpOffset + 2]) << 8 | Int(bytes[tcpOffset + 3])
-        guard destinationPort == 443 || destinationPort == 80 else { return false }
-        let flags = bytes[tcpOffset + 13]
-        let syn = flags & 0x02 != 0
-        let ack = flags & 0x10 != 0
-        return syn && !ack
+        return nil
     }
 }
 
-/// `startTunnel` 的 completionHandler 只能调用一次，这里做一次性保护。
-final class CompletionOnce {
-    private let handler: (Error?) -> Void
-    private let lock = NSLock()
-    private var done = false
+enum TunnelError: LocalizedError {
+    case invalidConfig([String])
 
-    init(_ handler: @escaping (Error?) -> Void) {
-        self.handler = handler
-    }
-
-    func call(_ error: Error?) {
-        lock.lock()
-        if done {
-            lock.unlock()
-            return
+    var errorDescription: String? {
+        switch self {
+        case .invalidConfig(let issues):
+            return "配置校验未通过：\n" + issues.joined(separator: "\n")
         }
-        done = true
-        lock.unlock()
-        handler(error)
     }
 }

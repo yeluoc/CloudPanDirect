@@ -78,12 +78,12 @@ scripts/push-signing-secrets.sh --p12 ~/Downloads/CloudPanDirect.p12 --p12-passw
 ### workflow 会做这几件事
 
 1. `Detect signing assets` 判模式：`manual`（p12 + 两份 profile）/ `apikey`（p12 + API Key）/ `none`（都没有，出未签名包）；材料半齐直接报错退出，不会产出半个包。
-2. `Validate signing assets`：调 `scripts/check-signing-assets.sh` 校验材料——证书身份与有效期、证书 OU 是否等于 Team、两份 profile 的 Team/Bundle ID/App Group/`packet-tunnel-provider`、profile 类型与导出方式是否匹配。任一项不对就当场失败，不会等到装到手机上才发现「App Group 可用：否」。
+2. `Validate signing assets`：调 `scripts/check-signing-assets.sh` 校验材料——证书身份与有效期、证书 OU 是否等于 Team、两份 profile 的 Team/Bundle ID/App Group/`app-proxy-provider`、profile 类型与导出方式是否匹配。任一项不对就当场失败，不会等到装到手机上才发现「App Group 可用：否」。
 3. `Import signing assets`：p12 导入临时钥匙串（`security import` + `set-key-partition-list`），两份 profile 解出 UUID 后放进 `~/Library/MobileDevice/Provisioning Profiles/`。
 4. `Prepare ExportOptions.plist`：拷贝模板 → 覆写 method/teamID/两个 Bundle ID 的 profile → `plutil -lint`。
 5. `Archive`：`CODE_SIGN_STYLE=Manual`，宿主与扩展分别用 `PROFILE_APP` / `PROFILE_EXT` 指定的 profile（pbxproj 里对应 `$(PROFILE_APP)` / `$(PROFILE_EXT)`），并显式指定 `--keychain`。
 6. `Export signed IPA`：`-exportArchive` 配上面的 ExportOptions，`method` 与你选的导出方式一致。
-7. `Verify IPA`：查 `Payload/*.app`、`PlugIns/*.appex` 是否都在，`codesign --verify --deep --strict`，再单独校验扩展 entitlements 里确实有 `packet-tunnel-provider`——少了这一项，装上去隧道也起不来。
+7. `Verify IPA`：查 `Payload/*.app`、`PlugIns/*.appex` 是否都在，`codesign --verify --deep --strict`，再单独校验扩展 entitlements 里确实有 `app-proxy-provider`——少了这一项，装上去隧道也起不来。
 8. `Write build summary`：在 run 页面摘要里打签名模式、导出方式、签名身份、Team、两份 profile、IPA 体积与 SHA256。
 
 ### 两份描述文件的硬要求
@@ -100,12 +100,12 @@ scripts/push-signing-secrets.sh --p12 ~/Downloads/CloudPanDirect.p12 --p12-passw
 | `xcodebuild: error: ... requires a provisioning profile` | 配了 Secrets 但材料不全（p12 与两份 profile 必须成对） | 删掉 Secrets 走未签名分支，或按 `编译成IPA与自签侧载.md` 补齐 |
 | run 里 `Detect signing assets` 报材料不完整 | 同上 | 同上 |
 | `IPA 结构不正确：缺少 Payload/*.app` | 归档没产物 | 看 `Archive` 步骤日志，多为 scheme/设备参数问题 |
-| `扩展签名里没有 packet-tunnel-provider` | 扩展的 App ID / profile 没勾 Network Extensions | 开发者后台给扩展 App ID 勾上该能力，重新生成 profile |
+| `扩展签名里没有 app-proxy-provider` | 扩展的 App ID / profile 没勾 Network Extensions | 开发者后台给扩展 App ID 勾上该能力，重新生成 profile |
 | `-exportArchive` 报 method 不匹配 | profile 类型与 `export_method` 不一致 | 换成对应类型的 profile，或改导出方式 |
 | `Verification failed` 之类签名报错 | profile 缺 `com.apple.developer.networking.networkextension` | 到开发者后台给 App 与扩展两个 App ID 勾上 Network Extensions，重下 profile |
 
 ## 五、装到手机上还要什么
 
-未签名 IPA 只是半成品：`packet-tunnel-provider` 能力只在付费 Apple Developer Program（个人
+未签名 IPA 只是半成品：`app-proxy-provider` 能力只在付费 Apple Developer Program（个人
 $99/年）里开放。免费 Apple ID 能签装，但隧道注册会失败（`NEVPNErrorDomain error 1/4`），
 免流不会生效。想让它真跑起来，付费账号是硬门槛。

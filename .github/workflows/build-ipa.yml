@@ -348,13 +348,13 @@ jobs:
           done
           codesign --verify --deep --strict "$APP_IN_IPA" || { echo "签名校验失败" >&2; exit 1; }
 
-          # 扩展必须带 packet-tunnel-provider，否则装上去也起不了隧道
+          # 扩展必须带 app-proxy-provider（逐流接管），否则装上去也起不了扩展
           ENTITLEMENTS="$RUNNER_TEMP/appex-entitlements.plist"
           codesign -d --entitlements :- "$APP_IN_IPA/PlugIns/CloudPanDirectTunnel.appex" > "$ENTITLEMENTS" 2>/dev/null || true
-          if plutil -p "$ENTITLEMENTS" | grep -q "packet-tunnel-provider"; then
-            echo "扩展 entitlements 含 packet-tunnel-provider"
+          if plutil -p "$ENTITLEMENTS" | grep -q "app-proxy-provider"; then
+            echo "扩展 entitlements 含 app-proxy-provider"
           else
-            echo "::error::扩展签名里没有 packet-tunnel-provider，profile 很可能没勾 Network Extensions"
+            echo "::error::扩展签名里没有 app-proxy-provider，profile 很可能没勾 App Proxy Provider"
             plutil -p "$ENTITLEMENTS" || true
             exit 1
           fi

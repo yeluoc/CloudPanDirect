@@ -504,21 +504,19 @@ final class AppProxyProvider: NEAppProxyProvider {
         let port: UInt16
     }
 
-    static func endpoint(of endpoint: Network.NWEndpoint) -> Target {
-        switch endpoint {
-        case .hostPort(let host, let port):
-            let hostText: String
-            switch host {
-            case .name(let name, _): hostText = name
-            case .ipv4(let address): hostText = "\(address)"
-            case .ipv6(let address): hostText = "\(address)"
-            @unknown default: hostText = "\(host)"
-            }
-            return Target(host: hostText.trimmingCharacters(in: CharacterSet(charactersIn: "[]")),
-                          port: port.rawValue)
-        default:
-            return Target(host: "\(endpoint)", port: 443)
+    /// `NEAppProxyTCPFlow.remoteEndpoint` 是 NetworkExtension 自己的 `NWEndpoint`（ObjC 类，
+    /// 实际对象是 `NWHostEndpoint`），与 Network 框架里同名的枚举不是一回事，这里单独转换。
+    static func endpoint(of raw: NetworkExtension.NWEndpoint) -> Target {
+        if let host = raw as? NWHostEndpoint {
+            let name = host.hostname.trimmingCharacters(in: CharacterSet(charactersIn: "[]"))
+            return Target(host: name, port: UInt16(host.port) ?? 443)
         }
+        let text = "\(raw)"
+        if let colon = text.lastIndex(of: ":") {
+            let name = String(text[text.startIndex..<colon]).trimmingCharacters(in: CharacterSet(charactersIn: "[]"))
+            return Target(host: name, port: UInt16(text[text.index(after: colon)...]) ?? 443)
+        }
+        return Target(host: text, port: 443)
     }
 
     /// 从首包判断主机名：443 走 TLS ClientHello 的 SNI，80 走 Host 头。

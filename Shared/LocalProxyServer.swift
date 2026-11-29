@@ -295,7 +295,8 @@ final class ProxySession {
         let label = isConnect ? "CONNECT" : head.method
         switch decision.mode {
         case .gateway:
-            ProxyLog.info("\(label) \(destination.host):\(destination.port) → 云盘网关（\(\decision.gateway?.name ?? "")）")
+            let gatewayName = decision.gateway?.name ?? ""
+            ProxyLog.info("\(label) \(destination.host):\(destination.port) → 云盘网关（\(gatewayName)）")
             startGatewayAttempt(head: head, attempt: 0)
         case .rewrite:
             ProxyLog.info("\(label) \(destination.host):\(destination.port) → 改写 \(decision.authority)")

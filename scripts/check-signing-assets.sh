@@ -10,7 +10,7 @@
 #
 # 只校验证书（自动签名模式）时可以只给 --p12/--p12-password/--team。
 # 退出码：0 全部通过；1 存在 ❌ 项。
-set -uo pipefail
+set -o pipefail
 
 APP_BUNDLE_ID="com.zaka.baidudirect"
 EXT_BUNDLE_ID="com.zaka.baidudirect.tunnel"
@@ -112,7 +112,7 @@ if [ -n "$P12" ]; then
         want_identity="Apple Distribution（历史名 iPhone Distribution）"
       fi
       if printf '%s' "$SUBJECT" | grep -qiE "$identity_re"; then
-        ok "证书身份匹配 $METHOD：$want_identity"
+        ok "证书身份匹配 ${METHOD}：$want_identity"
       else
         if printf '%s' "$SUBJECT" | grep -qiE "Apple (Development|Distribution)|iPhone (Developer|Distribution)"; then
           bad "证书是另一种身份：导出方式 $METHOD 需要 $want_identity"

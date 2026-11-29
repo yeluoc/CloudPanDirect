@@ -370,6 +370,9 @@ final class DirectDownloader: NSObject, ObservableObject, URLSessionDownloadDele
 
     private var session: URLSession?
     private var task: URLSessionDownloadTask?
+    /// 本地中继：CFNetwork 会对 CONNECT 带 Host 头，而联通网关见到 Host 一律 403。
+    /// 所以先让请求打到 127.0.0.1，由我们自己拼一条不带 Host 的 CONNECT 再转给网关。
+    private var relay: LocalProxyServer?
     private var lastBytes: Int64 = 0
     private var lastTick = Date()
 
@@ -412,14 +415,33 @@ final class DirectDownloader: NSObject, ObservableObject, URLSessionDownloadDele
         configuration.requestCachePolicy = .reloadIgnoringLocalCacheData
         configuration.timeoutIntervalForRequest = 30
         configuration.timeoutIntervalForResource = 3600
-        // iOS 上只暴露 HTTP 代理键（kCFNetworkProxiesHTTPS* 在 iOS 不可用）。
-        // 对 https 请求，CFNetwork 会先用这组设置向网关发 CONNECT，再在隧道里跑 TLS。
+        // 指向本机中继（不是网关本身）：中继负责发“不带 Host 的裸 CONNECT”。
         configuration.connectionProxyDictionary = [
             kCFNetworkProxiesHTTPEnable: true,
-            kCFNetworkProxiesHTTPProxy: gateway.host,
-            kCFNetworkProxiesHTTPPort: gateway.port
+            kCFNetworkProxiesHTTPProxy: TunnelConstants.listenHost,
+            kCFNetworkProxiesHTTPPort: Int(TunnelConstants.listenPort)
         ]
 
+        // 只给选中的这个网关建策略，其余网关不参与（用户界面上选哪个就是哪个）。
+        let policy = GatewayPolicy(name: "云盘直连", note: gateway.name,
+                                   pathHost: "hydownload.pan.wo.cn", delHost: true,
+                                   servers: [gateway])
+        let server = LocalProxyServer(config: ConfigStore.load(), gateway: policy)
+        relay?.stop()
+        relay = server
+        statusText = "正在启动本地中继…"
+        server.start { ok in
+            guard ok else {
+                self.relay = nil
+                self.running = false
+                self.statusText = "本地中继没起来（端口 \(TunnelConstants.listenPort) 被占用）"
+                return
+            }
+            self.beginDownload(url: url, gateway: gateway, configuration: configuration)
+        }
+    }
+
+    private func beginDownload(url: URL, gateway: GatewayEndpoint, configuration: URLSessionConfiguration) {
         let session = URLSession(configuration: configuration, delegate: self, delegateQueue: nil)
         self.session = session
 
@@ -444,6 +466,8 @@ final class DirectDownloader: NSObject, ObservableObject, URLSessionDownloadDele
         session?.invalidateAndCancel()
         session = nil
         task = nil
+        relay?.stop()
+        relay = nil
         running = false
         statusText = "已取消"
     }
@@ -495,6 +519,8 @@ final class DirectDownloader: NSObject, ObservableObject, URLSessionDownloadDele
                 self.progress = 1
                 self.running = false
                 self.statusText = "下载完成：\(suggested)（\(self.megabytes(self.receivedBytes))）"
+                self.relay?.stop()
+                self.relay = nil
             }
         } catch {
             DispatchQueue.main.async { [weak self] in
@@ -517,6 +543,8 @@ final class DirectDownloader: NSObject, ObservableObject, URLSessionDownloadDele
                 text += "。网关可能不通，换一个再试"
             }
             self.statusText = text
+            self.relay?.stop()
+            self.relay = nil
         }
     }
 

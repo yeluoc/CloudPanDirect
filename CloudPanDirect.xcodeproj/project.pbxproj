@@ -9,6 +9,8 @@
 /* Begin PBXBuildFile section */
 		C03752514565BAE405F220A7 /* CloudPanDirectApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = B3BE584026060D16FF3CB43D /* CloudPanDirectApp.swift */; };
 		A7C31E5B9D2F48061C5B0A73 /* WoShare.swift in Sources */ = {isa = PBXBuildFile; fileRef = B8D42F6C0E3A59172D6C1B84 /* WoShare.swift */; };
+		5A1E9C3D7B2F41A8CE60D101 /* HTTPMessage.swift in Sources */ = {isa = PBXBuildFile; fileRef = BC0B33A694FDDD15F480F46C /* HTTPMessage.swift */; };
+		5A1E9C3D7B2F41A8CE60D102 /* LocalProxyServer.swift in Sources */ = {isa = PBXBuildFile; fileRef = 106BD4C4FE0D1ECAA8A79C90 /* LocalProxyServer.swift */; };
 		B51B7D7F0DCE7E0DC48494A0 /* ContentView.swift in Sources */ = {isa = PBXBuildFile; fileRef = F49933B2A32D31EFCFB077CA /* ContentView.swift */; };
 		8182F760007E68954410BB93 /* TunnelController.swift in Sources */ = {isa = PBXBuildFile; fileRef = 19D611E0A5E9E6E2D44DFE38 /* TunnelController.swift */; };
 		583E336A33980A7C68DB5A62 /* ProxyConfig.swift in Sources */ = {isa = PBXBuildFile; fileRef = C27BDEFC932864E13AA474D4 /* ProxyConfig.swift */; };
@@ -282,6 +284,8 @@
 			buildActionMask = 2147483647;
 			files = (
 				A7C31E5B9D2F48061C5B0A73 /* WoShare.swift in Sources */,
+				5A1E9C3D7B2F41A8CE60D101 /* HTTPMessage.swift in Sources */,
+				5A1E9C3D7B2F41A8CE60D102 /* LocalProxyServer.swift in Sources */,
 				C03752514565BAE405F220A7 /* CloudPanDirectApp.swift in Sources */,
 				B51B7D7F0DCE7E0DC48494A0 /* ContentView.swift in Sources */,
 				8182F760007E68954410BB93 /* TunnelController.swift in Sources */,

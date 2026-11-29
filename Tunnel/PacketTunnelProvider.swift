@@ -504,9 +504,10 @@ final class AppProxyProvider: NEAppProxyProvider {
         let port: UInt16
     }
 
-    /// `NEAppProxyTCPFlow.remoteEndpoint` 是 NetworkExtension 自己的 `NWEndpoint`（ObjC 类，
-    /// 实际对象是 `NWHostEndpoint`），与 Network 框架里同名的枚举不是一回事，这里单独转换。
-    static func endpoint(of raw: NetworkExtension.NWEndpoint) -> Target {
+    /// `NEAppProxyTCPFlow.remoteEndpoint` 是 NetworkExtension 里的 `NWEndpoint`（ObjC 类，
+    /// 实际对象是 `NWHostEndpoint`）。这个类型名与 Network 框架里的同名枚举冲突、写不出显式类型，
+    /// 所以参数收 `Any`，进来先按 `NWHostEndpoint` 取主机名与端口。
+    static func endpoint(of raw: Any) -> Target {
         if let host = raw as? NWHostEndpoint {
             let name = host.hostname.trimmingCharacters(in: CharacterSet(charactersIn: "[]"))
             return Target(host: name, port: UInt16(host.port) ?? 443)

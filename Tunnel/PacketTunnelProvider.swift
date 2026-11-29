@@ -118,7 +118,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                     finish.call(error)
                     return
                 }
-                let forwarder = USForwarder { [weak self] packets in
+                let forwarder = USForwarder(gateway: self.gatewayEnabledFromProvider ? self.gatewayPolicy : nil) { [weak self] packets in
                     guard let self, !packets.isEmpty else { return }
                     self.packetFlow.writePackets(packets, withProtocols: packets.map { _ in NSNumber(value: AF_INET) })
                 }
@@ -175,6 +175,10 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             "usTcp": forwarder?.tcpOpened ?? 0,
             "usUdp": forwarder?.udpForwarded ?? 0,
             "usDropped": forwarder?.dropped ?? 0,
+            "usGwTcp": forwarder?.gwTcp ?? 0,
+            "usGwFail": forwarder?.gwTcpFail ?? 0,
+            "usDirect": forwarder?.directTcp ?? 0,
+            "usHostMiss": forwarder?.hostMiss ?? 0,
             "scope": scope.rawValue,
             "matchHosts": activeConfig.matchHosts,
             "boundHosts": proxyServer?.boundHosts ?? [],
@@ -794,6 +798,12 @@ final class USTCPSession {
     var pendingToUpstream: [Data] = []
     var unacked: [(seq: UInt32, bytes: [UInt8], at: Date, tries: Int)] = []
 
+    /// v37：等首个载荷嗅探域名；拿到后写进 gatewayHost，网关那条隧道已建成时 ready=true。
+    var waitingForHost = false
+    var hostDeadline = Date()
+    var sniffTries = 0
+    var gatewayHost: String?
+
     init(key: String, clientIP: [UInt8], clientPort: UInt16, targetIP: [UInt8], targetPort: UInt16, clientSequence: UInt32) {
         self.key = key
         self.clientIP = clientIP
@@ -827,11 +837,184 @@ final class USUDPFlow {
     }
 }
 
+
+// MARK: 域名嗅探 / DNS 反查（v37）
+
+/// 网关只认「域名:80 或 443」的 CONNECT：给纯 IP 一律超时、给别的端口一律 403，
+/// 而 CONNECT 里出现非空的 `Host:` / `User-Agent:` 又是 403。
+/// 所以用户态栈想把一条 TCP 送进网关，必须先从载荷里把域名捞出来。
+enum USHostSniffer {
+
+    static func host(from bytes: [UInt8], port: UInt16) -> String? {
+        if port == 443 { return tlsSNI(bytes) ?? httpHost(bytes) }
+        if port == 80 { return httpHost(bytes) ?? tlsSNI(bytes) }
+        return nil
+    }
+
+    /// 明文 HTTP：取请求头里的 `Host:`（隧道里的数据不受网关限制，这里只是拿来当 CONNECT 目标）。
+    static func httpHost(_ bytes: [UInt8]) -> String? {
+        let limit = min(bytes.count, 4096)
+        guard limit > 6 else { return nil }
+        var line: [UInt8] = []
+        var lines: [[UInt8]] = []
+        var i = 0
+        while i < limit {
+            let b = bytes[i]
+            if b == 0x0A {
+                lines.append(line)
+                line = []
+                if lines.count >= 80 { break }
+            } else if b != 0x0D {
+                line.append(b)
+            }
+            i += 1
+        }
+        if !line.isEmpty { lines.append(line) }
+        for raw in lines {
+            let text = String(decoding: raw, as: UTF8.self).trimmingCharacters(in: .whitespaces)
+            guard text.lowercased().hasPrefix("host:") else { continue }
+            var value = text.dropFirst(5).trimmingCharacters(in: .whitespaces)
+            if let colon = value.lastIndex(of: ":") {
+                let tail = value[value.index(after: colon)...]
+                if !tail.isEmpty, tail.allSatisfy({ $0.isNumber }) {
+                    value = String(value[..<colon])
+                }
+            }
+            if value.isEmpty { return nil }
+            if value.allSatisfy({ $0.isNumber || $0 == "." }) { return nil }   // 纯 IP 对网关没用
+            return value
+        }
+        return nil
+    }
+
+    /// TLS ClientHello 的 server_name 扩展。
+    static func tlsSNI(_ bytes: [UInt8]) -> String? {
+        guard bytes.count > 44, bytes[0] == 0x16, bytes[5] == 0x01 else { return nil }
+        let recordLen = Int(bytes[3]) << 8 | Int(bytes[4])
+        guard bytes.count >= 5 + recordLen else { return nil }
+        var i = 5 + 4 + 2 + 32
+        guard i < bytes.count else { return nil }
+        let sidLen = Int(bytes[i]); i += 1 + sidLen
+        guard i + 2 <= bytes.count else { return nil }
+        let cipherLen = Int(bytes[i]) << 8 | Int(bytes[i + 1]); i += 2 + cipherLen
+        guard i < bytes.count else { return nil }
+        let compLen = Int(bytes[i]); i += 1 + compLen
+        guard i + 2 <= bytes.count else { return nil }
+        let extTotal = Int(bytes[i]) << 8 | Int(bytes[i + 1]); i += 2
+        let extEnd = min(bytes.count, i + extTotal)
+        while i + 4 <= extEnd {
+            let type = Int(bytes[i]) << 8 | Int(bytes[i + 1])
+            let len = Int(bytes[i + 2]) << 8 | Int(bytes[i + 3])
+            i += 4
+            guard i + len <= bytes.count else { return nil }
+            if type == 0, len >= 5 {
+                var j = i + 2
+                guard j + 3 <= bytes.count else { return nil }
+                let nlen = Int(bytes[j + 1]) << 8 | Int(bytes[j + 2])
+                j += 3
+                guard nlen > 0, j + nlen <= bytes.count else { return nil }
+                let name = String(decoding: bytes[j..<(j + nlen)], as: UTF8.self)
+                return name.isEmpty ? nil : name
+            }
+            i += len
+        }
+        return nil
+    }
+}
+
+/// 隧道里能看到的 DNS 应答 → `IP → 域名` 反查表。
+/// 有些连接的第一包拿不到 SNI（连接复用、明文、私有协议），这张表兜底。
+enum USDNSMap {
+
+    private static let lock = NSLock()
+    private static var table: [String: (host: String, at: Date)] = [:]
+
+    static func record(ip: String, host: String) {
+        guard !ip.isEmpty, !host.isEmpty else { return }
+        lock.lock(); defer { lock.unlock() }
+        table[ip] = (host.lowercased(), Date())
+        if table.count > 4096 {
+            let cut = Date().addingTimeInterval(-120)
+            table = table.filter { $0.value.at > cut }
+        }
+    }
+
+    static func host(for ip: String) -> String? {
+        lock.lock(); defer { lock.unlock() }
+        guard let entry = table[ip], Date().timeIntervalSince(entry.at) < 300 else { return nil }
+        return entry.host
+    }
+
+    static func parse(_ bytes: [UInt8]) {
+        guard bytes.count >= 12 else { return }
+        let qd = Int(bytes[4]) << 8 | Int(bytes[5])
+        let an = Int(bytes[6]) << 8 | Int(bytes[7])
+        guard an > 0, an < 64 else { return }
+        var i = 12
+        var q = 0
+        while q < qd {
+            guard let (_, next) = readName(bytes, i) else { return }
+            i = next + 4
+            q += 1
+        }
+        var n = 0
+        while n < an {
+            guard let (name, afterName) = readName(bytes, i) else { return }
+            i = afterName
+            guard i + 10 <= bytes.count else { return }
+            let type = Int(bytes[i]) << 8 | Int(bytes[i + 1])
+            let rdlen = Int(bytes[i + 8]) << 8 | Int(bytes[i + 9])
+            i += 10
+            guard rdlen > 0, i + rdlen <= bytes.count else { return }
+            if type == 1, rdlen == 4 {
+                record(ip: "\(bytes[i]).\(bytes[i + 1]).\(bytes[i + 2]).\(bytes[i + 3])", host: name)
+            }
+            i += rdlen
+            n += 1
+        }
+    }
+
+    private static func readName(_ b: [UInt8], _ start: Int) -> (String, Int)? {
+        var labels: [String] = []
+        var i = start
+        var nextReturn = start
+        var jumped = false
+        var hops = 0
+        while i < b.count, hops < 24 {
+            let len = Int(b[i])
+            if len == 0 {
+                if !jumped { nextReturn = i + 1 }
+                break
+            }
+            if len & 0xC0 == 0xC0 {
+                guard i + 1 < b.count else { return nil }
+                let ptr = (len & 0x3F) << 8 | Int(b[i + 1])
+                if !jumped { nextReturn = i + 2 }
+                jumped = true
+                i = ptr
+                hops += 1
+                continue
+            }
+            guard i + 1 + len <= b.count else { return nil }
+            labels.append(String(decoding: b[(i + 1)..<(i + 1 + len)], as: UTF8.self))
+            i += 1 + len
+            hops += 1
+        }
+        guard !labels.isEmpty else { return nil }
+        return (labels.joined(separator: "."), nextReturn)
+    }
+}
+
 /// 用户态转发器：解包 → 交给 socket → 回包写回隧道。
+/// v37 起 TCP 也走网关：先从首包嗅探域名，再发裸 CONNECT（网关只认域名 + 禁 Host/UA）。
 final class USForwarder {
 
     private let queue = DispatchQueue(label: "com.zaka.baidudirect.usstack")
     private let write: ([Data]) -> Void
+    private let gateway: GatewayPolicy?
+    private var gatewayCursor = 0
+    private var gwFailStreak = 0
+    private var gwCooldownUntil: Date?
     private var tcpSessions: [String: USTCPSession] = [:]
     private var udpFlows: [String: USUDPFlow] = [:]
     private var timer: DispatchSourceTimer?
@@ -841,12 +1024,18 @@ final class USForwarder {
     private static let udpIdle: TimeInterval = 60
     private static let retransmitAfter: TimeInterval = 0.6
     private static let maxRetries = 6
+    private static let hostWait: TimeInterval = 4
 
     private(set) var tcpOpened = 0
     private(set) var udpForwarded = 0
     private(set) var dropped = 0
+    private(set) var gwTcp = 0
+    private(set) var gwTcpFail = 0
+    private(set) var directTcp = 0
+    private(set) var hostMiss = 0
 
-    init(write: @escaping ([Data]) -> Void) {
+    init(gateway: GatewayPolicy?, write: @escaping ([Data]) -> Void) {
+        self.gateway = gateway
         self.write = write
     }
 
@@ -920,7 +1109,7 @@ final class USForwarder {
             ProxyLog.info("US TCP \(key) 接管：SYN 已回应，开始连目标")
             emitTCP(session: session, flags: USFlag.syn | USFlag.ack,
                     seq: session.ourISN, ack: session.clientNext, payload: [])
-            connectUpstream(session)
+            beginUpstream(session)
             return
         }
 
@@ -950,6 +1139,7 @@ final class USForwarder {
                     connection.send(content: Data(tcp.payload), completion: .contentProcessed { _ in })
                 } else {
                     session.pendingToUpstream.append(Data(tcp.payload))
+                    if session.waitingForHost { self.trySniff(session) }
                 }
             } else if Int32(bitPattern: tcp.seq &- session.clientNext) < 0 {
                 // 重复段：只补一个 ACK，不重复转发
@@ -973,7 +1163,152 @@ final class USForwarder {
         }
     }
 
-    private func connectUpstream(_ session: USTCPSession) {
+    // MARK: 向上游建连（v37：有域名就走网关裸 CONNECT，否则直连）
+
+    private func beginUpstream(_ session: USTCPSession) {
+        guard !session.closed, session.connection == nil else { return }
+        let webPort = session.targetPort == 443 || session.targetPort == 80
+        if gateway != nil, webPort, !isGatewayCoolingDown() {
+            // 先不建连：等客户端第一个载荷，从里面取域名。
+            // 网关只认「域名:80/443」，拿 IP 去 CONNECT 一律超时，没域名就没有免流的可能。
+            session.waitingForHost = true
+            session.hostDeadline = Date().addingTimeInterval(Self.hostWait)
+            return
+        }
+        directTcp += 1
+        connectDirect(session)
+    }
+
+    private func trySniff(_ session: USTCPSession) {
+        guard session.waitingForHost, !session.closed else { return }
+        session.sniffTries += 1
+        let buffered = Array(session.pendingToUpstream.joined().prefix(8192))
+        if let host = USHostSniffer.host(from: buffered, port: session.targetPort) {
+            session.waitingForHost = false
+            connectViaGateway(session, host: host)
+            return
+        }
+        if buffered.count >= 8192 || session.sniffTries >= 24 {
+            session.waitingForHost = false
+            if let host = USDNSMap.host(for: usDescription(session.targetIP)) {
+                connectViaGateway(session, host: host)
+                return
+            }
+            hostMiss += 1
+            directTcp += 1
+            connectDirect(session)
+        }
+    }
+
+    private func isGatewayCoolingDown() -> Bool {
+        if let until = gwCooldownUntil, Date() < until { return true }
+        return false
+    }
+
+    private func noteGatewayResult(_ ok: Bool, name: String, target: String, detail: String) {
+        if ok {
+            gwFailStreak = 0
+            gwCooldownUntil = nil
+            gwTcp += 1
+            ProxyLog.info("USGATEWAY 成功 \(name) → CONNECT \(target)")
+        } else {
+            gwTcpFail += 1
+            gwFailStreak += 1
+            if gwFailStreak >= 3 {
+                gwCooldownUntil = Date().addingTimeInterval(60)
+                gwFailStreak = 0
+                ProxyLog.error("USGATEWAY 连续失败，60 秒内不再走网关（\(detail)）")
+            } else {
+                ProxyLog.info("USGATEWAY 失败 \(name) → \(detail)")
+            }
+        }
+    }
+
+    private func connectViaGateway(_ session: USTCPSession, host: String) {
+        guard let gateway, !gateway.servers.isEmpty,
+              let gwPort = NWEndpoint.Port(rawValue: 443) else {
+            directTcp += 1
+            connectDirect(session)
+            return
+        }
+        let endpoint = gateway.servers[gatewayCursor % gateway.servers.count]
+        gatewayCursor += 1
+        session.gatewayHost = host
+        let parameters = NWParameters.tcp
+        parameters.allowLocalEndpointReuse = true
+        let connection = NWConnection(host: NWEndpoint.Host(endpoint.host), port: gwPort, using: parameters)
+        session.connection = connection
+        connection.stateUpdateHandler = { [weak self, weak session] state in
+            guard let self, let session else { return }
+            self.queue.async {
+                switch state {
+                case .ready:
+                    // 裸 CONNECT：不带 Host、不带 User-Agent —— 网关见这两个头（非空）一律 403
+                    let line = "CONNECT \(host):\(session.targetPort) HTTP/1.1\r\n\r\n"
+                    connection.send(content: line.data(using: .utf8), completion: .contentProcessed { _ in })
+                    self.readGatewayReply(session, connection: connection, endpointName: endpoint.name, host: host)
+                case .failed, .cancelled:
+                    guard !session.closed, session.connection === connection else { return }
+                    self.noteGatewayResult(false, name: endpoint.name, target: host, detail: "连不上网关")
+                    session.connection = nil
+                    self.directTcp += 1
+                    self.connectDirect(session)
+                default:
+                    break
+                }
+            }
+        }
+        connection.start(queue: queue)
+    }
+
+    private func readGatewayReply(_ session: USTCPSession, connection: NWConnection, endpointName: String, host: String) {
+        var buffer = Data()
+        func readHead() {
+            connection.receive(minimumIncompleteLength: 1, maximumLength: 4096) { [weak self, weak session] data, _, isComplete, error in
+                guard let self, let session else { return }
+                self.queue.async {
+                    guard !session.closed, session.connection === connection else { return }
+                    if let data, !data.isEmpty { buffer.append(data) }
+                    if let range = buffer.range(of: Data("\r\n\r\n".utf8)) {
+                        let head = String(decoding: buffer[buffer.startIndex..<range.lowerBound], as: UTF8.self)
+                        let first = head.split(separator: "\r\n").first.map(String.init) ?? ""
+                        if first.contains(" 200") {
+                            session.ready = true
+                            self.noteGatewayResult(true, name: endpointName, target: "\(host):\(session.targetPort)", detail: first)
+                            for chunk in session.pendingToUpstream {
+                                connection.send(content: chunk, completion: .contentProcessed { _ in })
+                            }
+                            session.pendingToUpstream.removeAll()
+                            let rest = buffer[range.upperBound...]
+                            if !rest.isEmpty { self.sendToClient(session, payload: [UInt8](rest)) }
+                            self.pumpUpstream(session)
+                            return
+                        }
+                        // 非 200：这条网关不通，回退直连（目标数据还没开始，安全）
+                        self.noteGatewayResult(false, name: endpointName, target: host, detail: first)
+                        session.connection = nil
+                        connection.cancel()
+                        self.directTcp += 1
+                        self.connectDirect(session)
+                        return
+                    }
+                    if isComplete || error != nil || buffer.count > 8192 {
+                        self.noteGatewayResult(false, name: endpointName, target: host, detail: error?.localizedDescription ?? "应答断开")
+                        session.connection = nil
+                        connection.cancel()
+                        self.directTcp += 1
+                        self.connectDirect(session)
+                        return
+                    }
+                    readHead()
+                }
+            }
+        }
+        readHead()
+    }
+
+    private func connectDirect(_ session: USTCPSession) {
+        guard !session.closed, session.connection == nil else { return }
         guard let port = NWEndpoint.Port(rawValue: session.targetPort) else {
             resetSession(session)
             return
@@ -1134,6 +1469,7 @@ final class USForwarder {
             self.queue.async {
                 if let data, !data.isEmpty {
                     flow.lastActive = Date()
+                    if flow.targetPort == 53 { USDNSMap.parse([UInt8](data)) }
                     let udpBytes = USUDP.build(src: flow.targetIP, srcPort: flow.targetPort,
                                                dst: flow.clientIP, dstPort: flow.clientPort,
                                                payload: [UInt8](data))
@@ -1157,6 +1493,17 @@ final class USForwarder {
         for session in Array(tcpSessions.values) {
             if now.timeIntervalSince(session.lastActive) > Self.tcpIdle {
                 resetSession(session)
+                continue
+            }
+            if session.waitingForHost, now > session.hostDeadline {
+                session.waitingForHost = false
+                if let host = USDNSMap.host(for: usDescription(session.targetIP)) {
+                    connectViaGateway(session, host: host)
+                } else {
+                    hostMiss += 1
+                    directTcp += 1
+                    connectDirect(session)
+                }
                 continue
             }
             guard !session.unacked.isEmpty else { continue }

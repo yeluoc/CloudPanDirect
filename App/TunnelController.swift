@@ -488,6 +488,10 @@ struct TunnelDiagnostics: Decodable {
     let usTcp: Int?
     let usUdp: Int?
     let usDropped: Int?
+    let usGwTcp: Int?
+    let usGwFail: Int?
+    let usDirect: Int?
+    let usHostMiss: Int?
     /// 扩展自身出网自检结果。
     let extProbe: String?
     /// 扩展侧网关探测：白名单域名 vs 真实目标 的 CONNECT 状态。
@@ -564,6 +568,10 @@ struct TunnelDiagnostics: Decodable {
             usTcp: nil,
             usUdp: nil,
             usDropped: nil,
+            usGwTcp: nil,
+            usGwFail: nil,
+            usDirect: nil,
+            usHostMiss: nil,
             extProbe: nil,
             gatewayProbe: nil,
             apkExitProbe: nil,

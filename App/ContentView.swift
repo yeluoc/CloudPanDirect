@@ -107,12 +107,27 @@ struct ContentView: View {
                     Button("自检：请求是否走了代理") {
                         Task { await controller.runSelfTest() }
                     }
+                    Button("直连测试：五个网关是否可用（不经隧道）") {
+                        Task { await controller.runGatewayProbe() }
+                    }
                     if let text = controller.selfTestText {
                         Text(text)
                             .font(.footnote)
                             .foregroundStyle(.secondary)
                     }
+                    if let text = controller.gatewayProbeText {
+                        Text(text)
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                    }
+                    ForEach(controller.gatewayProbeResults) { result in
+                        Text(result.summary)
+                            .font(.system(.caption2, design: .monospaced))
+                            .foregroundStyle(result.reachable ? .green : .secondary)
+                    }
                     if let d = controller.diagnostics {
+                        Text("App Group 可用：\(controller.appGroupAvailable ? "是" : "否")（否则扩展日志写不进也读不到）")
+                        Text("本地日志条数：\(controller.logLineCount)")
                         Text("扩展运行：\(d.running ? "是" : "否")")
                         Text("网络设置下发：\(d.settingsApplied ? "成功" : "未完成")")
                         Text("代理范围：\(d.scopeText)")

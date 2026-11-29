@@ -14,6 +14,8 @@ final class TunnelController: ObservableObject {
     @Published private(set) var gatewayEnabled: Bool = GatewayPreference.enabled
     @Published private(set) var proxyAddressMode: ProxyAddressMode = ProxyAddressModePreference.current
     @Published private(set) var selfTestText: String?
+    @Published private(set) var gatewayProbeText: String?
+    @Published private(set) var gatewayProbeResults: [GatewayProbeResult] = []
 
     private var manager: NETunnelProviderManager?
     private var statusObserver: NSObjectProtocol?
@@ -198,6 +200,103 @@ final class TunnelController: ObservableObject {
         } catch {
             errorMessage = describe(error)
         }
+    }
+
+    /// App Group 是否可用：免费 Apple ID 自签时这一项通常是「否」，
+    /// 连带 `proxy.log` 写不进也读不到，扩展日志永远是空的。
+    var appGroupAvailable: Bool {
+        ConfigStore.containerURL() != nil
+    }
+
+    var logLineCount: Int {
+        ProxyLog.recentLines(limit: 400).count
+    }
+
+    /// 直连测试：App 自己连 5 个网关并发 `CONNECT hydownload.pan.wo.cn:443`，
+    /// 完全不经过隧道，所以不依赖网络扩展能力，能单独验证「网关与免流握手」这一段。
+    func runGatewayProbe() async {
+        isBusy = true
+        defer { isBusy = false }
+        let policy = GatewayPolicy.cloudPanDirect
+        gatewayProbeText = "正在直连 \(policy.servers.count) 个网关（不经隧道）…"
+        var results: [GatewayProbeResult] = []
+        for endpoint in policy.servers {
+            let result = await probe(endpoint: endpoint,
+                                     pathHost: policy.pathHost,
+                                     port: policy.servers.first?.port ?? 443,
+                                     delHost: policy.delHost)
+            results.append(result)
+        }
+        gatewayProbeResults = results
+        let ok = results.filter { $0.reachable }.count
+        if ok > 0 {
+            gatewayProbeText = "\(ok)/\(results.count) 个网关握手成功：\(results.filter { $0.reachable }.map { $0.name }.joined(separator: "、"))"
+        } else {
+            gatewayProbeText = "\(results.count) 个网关全部失败：要么不在联通网络内，要么网关已下线"
+        }
+    }
+
+    private func probe(endpoint: GatewayEndpoint,
+                       pathHost: String,
+                       port: Int,
+                       delHost: Bool) async -> GatewayProbeResult {
+        let started = Date()
+        let queue = DispatchQueue(label: "com.zaka.baidudirect.probe.\(endpoint.host)")
+        let outcome: (reachable: Bool, status: Int?, detail: String) = await withCheckedContinuation { (cont: CheckedContinuation<(reachable: Bool, status: Int?, detail: String), Never>) in
+            let once = ProbeOnce()
+            guard let nwPort = NWEndpoint.Port(rawValue: UInt16(truncatingIfNeeded: endpoint.port)) else {
+                cont.resume(returning: (false, nil, "端口非法"))
+                return
+            }
+            let parameters = NWParameters.tcp
+            parameters.allowLocalEndpointReuse = true
+            let connection = NWConnection(host: NWEndpoint.Host(endpoint.host), port: nwPort, using: parameters)
+
+            func finish(_ reachable: Bool, _ status: Int?, _ detail: String) {
+                guard once.claim() else { return }
+                connection.cancel()
+                cont.resume(returning: (reachable, status, detail))
+            }
+
+            connection.stateUpdateHandler = { state in
+                switch state {
+                case .ready:
+                    let request = GatewayHandshake.connectRequest(pathHost: pathHost, port: port, delHost: delHost)
+                    connection.send(content: request, completion: .contentProcessed { error in
+                        if let error {
+                            finish(false, nil, "握手发送失败：\(error.localizedDescription)")
+                            return
+                        }
+                        connection.receive(minimumIncompleteLength: 1, maximumLength: 4096) { data, _, isComplete, error in
+                            if let data, let status = GatewayHandshake.statusCode(in: data) {
+                                finish(status == 200, status, status == 200 ? "CONNECT 200，隧道可建" : "网关回 \(status)")
+                            } else if let error {
+                                finish(false, nil, "读响应失败：\(error.localizedDescription)")
+                            } else {
+                                finish(false, nil, isComplete ? "网关未回状态行就断开" : "响应不是 HTTP")
+                            }
+                        }
+                    })
+                case .failed(let error):
+                    finish(false, nil, "连接失败：\(error.localizedDescription)")
+                case .waiting(let error):
+                    finish(false, nil, "等待中：\(error.localizedDescription)")
+                default:
+                    break
+                }
+            }
+            connection.start(queue: queue)
+            queue.asyncAfter(deadline: .now() + 8) {
+                finish(false, nil, "8 秒超时")
+            }
+        }
+        let elapsed = Int(Date().timeIntervalSince(started) * 1000)
+        return GatewayProbeResult(name: endpoint.name,
+                                  host: endpoint.host,
+                                  reachable: outcome.reachable,
+                                  status: outcome.status,
+                                  detail: outcome.detail,
+                                  milliseconds: elapsed)
     }
 
     // MARK: - 诊断
@@ -397,6 +496,35 @@ struct TunnelDiagnostics: Decodable {
             activeGateway: nil,
             proxyAddressMode: nil
         )
+    }
+}
+
+struct GatewayProbeResult: Identifiable {
+    let id = UUID()
+    let name: String
+    let host: String
+    let reachable: Bool
+    let status: Int?
+    let detail: String
+    let milliseconds: Int
+
+    var summary: String {
+        let flag = reachable ? "通" : "不通"
+        let code = status.map { "\($0)" } ?? "-"
+        return "\(name) \(host) · \(flag)（\(code)，\(milliseconds)ms）· \(detail)"
+    }
+}
+
+final class ProbeOnce {
+    private let lock = NSLock()
+    private var done = false
+
+    func claim() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        if done { return false }
+        done = true
+        return true
     }
 }
 

@@ -4,7 +4,7 @@
 
 ## 一、必须先知道的两个前提
 
-**1. 签名必须用付费开发者账号。** `app-proxy-provider` 属于 Network Extensions 能力，Apple
+**1. 签名必须用付费开发者账号。** `packet-tunnel-provider` 属于 Network Extensions 能力，Apple
 只在付费 Apple Developer Program（个人 $99/年）里开放。免费 Apple ID 生成的证书无法为 App ID
 启用该能力，签出来的包会装不上、或装上后 VPN 配置注册失败（报 `NEVPNErrorDomain error 1/4`）。
 免费账号的 7 天自签只适用于不含扩展的普通 App，不适用于本工程。

@@ -1,4 +1,3 @@
-import CFNetwork
 import Foundation
 import Network
 import NetworkExtension
@@ -16,8 +15,6 @@ final class TunnelController: ObservableObject {
     @Published private(set) var gatewayEnabled: Bool = GatewayPreference.enabled
     @Published private(set) var proxyAddressMode: ProxyAddressMode = ProxyAddressModePreference.current
     @Published private(set) var selfTestText: String?
-    /// 系统代理设置（App 侧读 CFNetwork）：显示成 `198.18.0.1:7078` 说明系统收下了，显示「未设置」就是没生效。
-    @Published private(set) var systemProxyText: String?
     @Published private(set) var gatewayProbeText: String?
     @Published private(set) var gatewayProbeResults: [GatewayProbeResult] = []
 
@@ -63,11 +60,11 @@ final class TunnelController: ObservableObject {
 
     func refresh() async {
         do {
-            let manager = try await withTimeout(12, label: "读取 VPN 配置") { try await self.loadOrCreateManager() }
+            let manager = try await loadOrCreateManager()
             self.manager = manager
             refreshStatus()
         } catch {
-            errorMessage = describe(error)
+            errorMessage = error.localizedDescription
         }
     }
 
@@ -75,15 +72,12 @@ final class TunnelController: ObservableObject {
         isBusy = true
         defer { isBusy = false }
         do {
-            _ = try await withTimeout(20, label: "建立 VPN 会话") {
-                let manager = try await self.loadOrCreateManager()
-                manager.isEnabled = true
-                try await manager.saveToPreferences()
-                try await manager.loadFromPreferences()
-                self.manager = manager
-                try manager.connection.startVPNTunnel()
-                return manager
-            }
+            let manager = try await loadOrCreateManager()
+            manager.isEnabled = true
+            try await manager.saveToPreferences()
+            try await manager.loadFromPreferences()
+            self.manager = manager
+            try manager.connection.startVPNTunnel()
             refreshStatus()
         } catch {
             errorMessage = describe(error)
@@ -93,30 +87,6 @@ final class TunnelController: ObservableObject {
     func stop() {
         manager?.connection.stopVPNTunnel()
         refreshStatus()
-    }
-
-    struct TunnelTimeoutError: LocalizedError {
-        let label: String
-        let seconds: Double
-        var errorDescription: String? { "\(label) 超过 \(Int(seconds)) 秒没有回应" }
-    }
-
-    /// 系统在「保存/读取 VPN 配置」这一步可能长时间不回调——尤其当扩展签名与描述文件对不上时。
-    /// 不设超时的话界面会永远转圈、按钮全灰，用户连「重装」都点不了。
-    private func withTimeout<T>(_ seconds: Double, label: String,
-                                operation: @escaping () async throws -> T) async throws -> T {
-        try await withThrowingTaskGroup(of: T.self) { group in
-            group.addTask { try await operation() }
-            group.addTask {
-                try await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000))
-                throw TunnelTimeoutError(label: label, seconds: seconds)
-            }
-            guard let result = try await group.next() else {
-                throw TunnelTimeoutError(label: label, seconds: seconds)
-            }
-            group.cancelAll()
-            return result
-        }
     }
 
     /// 保存配置文本；成功后同步刷新界面上的规则摘要。
@@ -137,62 +107,8 @@ final class TunnelController: ObservableObject {
         status = manager?.connection.status ?? .invalid
     }
 
-    /// 换扩展类型（packet-tunnel → app-proxy）后，系统里那条旧配置必须删掉重建，
-    /// 否则会拿旧的隧道配置去起一个新的 App 代理，表现就是「配置无效 / 连不上」。
-    static let schemeVersion = 23
-    private static let schemeVersionKey = "proxySchemeVersion"
-
-    private func purgeStaleManagersIfNeeded() async throws {
-        guard UserDefaults.standard.integer(forKey: Self.schemeVersionKey) < Self.schemeVersion else { return }
-        let all = try await NETunnelProviderManager.loadAllFromPreferences()
-        var removed = 0
-        for manager in all {
-            guard let proto = manager.protocolConfiguration as? NETunnelProviderProtocol,
-                  proto.providerBundleIdentifier == TunnelConstants.providerBundleIdentifier else { continue }
-            try? await manager.removeFromPreferences()
-            removed += 1
-        }
-        self.manager = nil
-        UserDefaults.standard.set(Self.schemeVersion, forKey: Self.schemeVersionKey)
-        if removed > 0 {
-            errorMessage = "已删除 \(removed) 条旧隧道配置（换成逐流接管后必须重建），请重新连接"
-        }
-    }
-
-    /// 手动重装：删掉本 App 的所有 VPN 配置后重新建一条。签名换过、能力换过都该点一次。
-    func resetConfiguration() async {
-        isBusy = true
-        defer { isBusy = false }
-        do {
-            let removed = try await withTimeout(20, label: "重装 VPN 配置") { try await self.performReset() }
-            errorMessage = "已删除 \(removed) 条旧配置并重新安装，重新连接试试"
-        } catch {
-            errorMessage = describe(error)
-        }
-    }
-
-    private func performReset() async throws -> Int {
-        let all = try await NETunnelProviderManager.loadAllFromPreferences()
-        var removed = 0
-        for manager in all {
-            guard let proto = manager.protocolConfiguration as? NETunnelProviderProtocol,
-                  proto.providerBundleIdentifier == TunnelConstants.providerBundleIdentifier else { continue }
-            try? await manager.removeFromPreferences()
-            removed += 1
-        }
-        self.manager = nil
-        refreshStatus()
-        let created = try await loadOrCreateManager()
-        self.manager = created
-        refreshStatus()
-        return removed
-    }
-
     private func loadOrCreateManager() async throws -> NETunnelProviderManager {
-        try await purgeStaleManagersIfNeeded()
-        let managers = try await withTimeout(10, label: "读取已有 VPN 配置") {
-            try await NEAppProxyProviderManager.loadAllFromPreferences()
-        }
+        let managers = try await NETunnelProviderManager.loadAllFromPreferences()
         if let existing = managers.first(where: { manager in
             guard let proto = manager.protocolConfiguration as? NETunnelProviderProtocol else { return false }
             return proto.providerBundleIdentifier == TunnelConstants.providerBundleIdentifier
@@ -205,14 +121,12 @@ final class TunnelController: ObservableObject {
         proto.serverAddress = TunnelConstants.tunnelAddress
         proto.providerConfiguration = providerConfiguration(scope: scope)
 
-        let manager = NEAppProxyProviderManager()
+        let manager = NETunnelProviderManager()
         manager.protocolConfiguration = proto
         manager.localizedDescription = config.name
         manager.isEnabled = true
-        try await withTimeout(12, label: "保存 VPN 配置") {
-            try await manager.saveToPreferences()
-            try await manager.loadFromPreferences()
-        }
+        try await manager.saveToPreferences()
+        try await manager.loadFromPreferences()
         return manager
     }
 
@@ -242,8 +156,8 @@ final class TunnelController: ObservableObject {
             try await manager.saveToPreferences()
             try await manager.loadFromPreferences()
             errorMessage = newValue == .all
-                ? "已切换为「全部站点走免流网关」，重新连接后生效。"
-                : "已切换为「只有规则域名走网关」，重新连接后生效。其余站点经代理直连。"
+                ? "已切换为「全部网页流量」，重新连接后生效。路由不会被接管，未命中规则的请求直连。"
+                : "已切换为「仅规则域名」，重新连接后生效。其它 App 完全不受影响。"
         } catch {
             errorMessage = describe(error)
         }
@@ -428,24 +342,10 @@ final class TunnelController: ObservableObject {
                 note: describe(error)
             )
         }
-        refreshSystemProxy()
     }
 
     /// 自检：发一个走系统网络的请求，再看扩展的代理连接数有没有涨。
     /// 涨了 = 系统代理确实作用到了请求上；没涨 = 请求绕过了代理。
-    /// 读一遍系统代理设置。这是判断「代理没生效」卡在哪一层最快的信号：
-    /// 读不到地址 = 系统没接受 tunnel 的 proxySettings；读到了但连接数不涨 = 请求没被路由到代理。
-    func refreshSystemProxy() {
-        guard let raw = CFNetworkCopySystemProxySettings()?.takeRetainedValue() as? [String: Any] else {
-            systemProxyText = "读不到系统代理设置"
-            return
-        }
-        let enabled = raw[kCFNetworkProxiesHTTPEnable as String] as? Bool ?? false
-        let host = raw[kCFNetworkProxiesHTTPProxy as String] as? String ?? ""
-        let port = raw[kCFNetworkProxiesHTTPPort as String] as? Int ?? 0
-        systemProxyText = (enabled && !host.isEmpty) ? "\(host):\(port)" : "未设置（系统没有收下代理配置）"
-    }
-
     func runSelfTest() async {
         guard isActive else {
             selfTestText = "隧道未连接，先打开「启用隧道」"
@@ -500,15 +400,12 @@ final class TunnelController: ObservableObject {
     /// 把 NEVPNError 的裸错误码翻成人话。
     private func describe(_ error: Error) -> String {
         let ns = error as NSError
-        if let timeout = error as? TunnelTimeoutError {
-            return "\(timeout.label) 超过 \(Int(timeout.seconds)) 秒没有回应：多半是扩展签名与描述文件对不上（app-proxy-provider 缺失时保存配置会卡住或被拒）。确认签名后点「重装 VPN 配置」。"
-        }
         if ns.domain == NEVPNErrorDomain {
             switch ns.code {
-            case 1: return "配置无效：多半是扩展的描述文件没带 app-proxy-provider 能力，或系统里还留着旧的隧道配置。点「重装 VPN 配置」；仍报这句就是签名缺能力。"
-            case 2: return "配置已存在但不可用：点「重装 VPN 配置」删掉重建"
-            case 3: return "扩展未启用：设置 → 通用 → VPN 与设备管理 里看是否有报错"
-            case 4: return "配置未就绪：描述文件与扩展能力不匹配（需要 app-proxy-provider）"
+            case 1: return "配置无效：扩展缺少 packet-tunnel-provider 能力（免费证书签的包必然如此）"
+            case 2: return "配置已存在，先删掉系统 VPN 列表里的旧条目"
+            case 3: return "扩展未启用"
+            case 4: return "配置未就绪：描述文件与能力不匹配"
             case 5: return "权限不足：需在弹窗里允许添加 VPN 配置"
             default: return "隧道错误 \(ns.code)：\(ns.localizedDescription)"
             }
@@ -539,19 +436,6 @@ struct TunnelDiagnostics: Decodable {
     let gatewayServers: [String]?
     let activeGateway: String?
     let proxyAddressMode: String?
-    /// 是否因为「系统没采纳代理」自动回退过路由。
-    let autoReverted: Bool?
-    /// 隧道内收到的、发往 80/443 的 TCP SYN 数量（正常应为 0）。
-    let webSynLeaked: Int?
-    /// 扩展自身出网自检结果。
-    let extProbe: String?
-    /// 逐流接管：TCP / UDP 流计数与出口分布。
-    let tcpFlows: Int?
-    let udpFlows: Int?
-    let gatewayFlows: Int?
-    let directFlows: Int?
-    let failedFlows: Int?
-    let uptimeSeconds: Int?
 
     var scopeText: String {
         ProxyScope(rawValue: scope ?? "")?.displayName ?? "未知"
@@ -611,16 +495,7 @@ struct TunnelDiagnostics: Decodable {
             gatewayPathHost: nil,
             gatewayServers: nil,
             activeGateway: nil,
-            proxyAddressMode: nil,
-            autoReverted: nil,
-            webSynLeaked: nil,
-            extProbe: nil,
-            tcpFlows: nil,
-            udpFlows: nil,
-            gatewayFlows: nil,
-            directFlows: nil,
-            failedFlows: nil,
-            uptimeSeconds: nil
+            proxyAddressMode: nil
         )
     }
 }

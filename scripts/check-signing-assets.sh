@@ -236,10 +236,10 @@ if kind == "ext":
     caps = ent.get("com.apple.developer.networking.networkextension", [])
     if isinstance(caps, str):
         caps = [caps]
-    if "app-proxy-provider" in caps:
-        ok("包含 Network Extensions → app-proxy-provider")
+    if "packet-tunnel-provider" in caps:
+        ok("包含 Network Extensions → packet-tunnel-provider")
     else:
-        bad(f"缺 app-proxy-provider（当前：{', '.join(caps) or '无'}）→ 逐流接管起不来")
+        bad(f"缺 packet-tunnel-provider（当前：{', '.join(caps) or '无'}）→ 隧道起不来")
 
 exp = p.get("ExpirationDate")
 if isinstance(exp, datetime.datetime):

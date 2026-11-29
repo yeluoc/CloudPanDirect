@@ -222,10 +222,6 @@ final class ProxySession {
     private var targetDescription = ""
     private var realHost = ""
     private var realPort = 443
-    /// 这条连接是什么时候进来的，用于流量日志里的耗时。
-    private let startedAt = Date()
-    /// 同一连接只记一条 TRAFFIC，避免网关重试导致重复。
-    private var loggedTraffic = false
 
     /// 上游建连超时：免流 IP 在非联通网络里往往不可达，没有超时会一直挂着。
     private static let connectTimeout: TimeInterval = 10
@@ -430,7 +426,6 @@ final class ProxySession {
                     self.selector?.markGood(endpoint)
                     self.onGatewaySuccess(endpoint.name)
                     ProxyLog.info("网关 \(endpoint.name) 隧道建立成功")
-                    self.logTraffic(exit: "网关 \(endpoint.name)")
                     self.finishGatewayTunnel(consumedBytes: length)
                 } else {
                     ProxyLog.error("网关 \(endpoint.name) 拒绝 CONNECT（状态 \((status.map(String.init)) ?? "无法解析")），换下一个")
@@ -462,16 +457,6 @@ final class ProxySession {
             }
             self.sendLeftover(Data(leftover), to: upstream)
         })
-    }
-
-    /// 界面上那条「走了哪个网页、代理到哪个网关」就是这条。
-    /// 格式：`TRAFFIC 目标host:port → 出口 耗时ms`
-    private func logTraffic(exit: String) {
-        guard !loggedTraffic else { return }
-        loggedTraffic = true
-        let ms = Int(Date().timeIntervalSince(startedAt) * 1000)
-        let method = targetDescription.isEmpty ? "CONNECT" : targetDescription
-        ProxyLog.info("TRAFFIC \(realHost):\(realPort) → \(exit) \(ms)ms（\(method)）")
     }
 
     private func cancelUpstream() {
@@ -531,14 +516,6 @@ final class ProxySession {
 
     private func handleUpstreamReady(decision: RoutingDecision, head: HTTPRequestHead, isConnect: Bool) {
         guard let upstream else { return }
-
-        logTraffic(exit: {
-            switch decision.mode {
-            case .gateway: return "网关 \(decision.gateway?.name ?? "-")"
-            case .rewrite: return "改写 \(decision.authority)"
-            case .passthrough: return "直连"
-            }
-        }())
 
         let leftover = pending.dropFirst(head.byteCount)
         pending.removeAll(keepingCapacity: false)

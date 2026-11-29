@@ -4,89 +4,16 @@ import SwiftUI
 struct ContentView: View {
 
     @StateObject private var controller = TunnelController()
+    @StateObject private var downloader = DirectDownloader()
+    @State private var downloadURL = ""
+    @State private var shareCode = ""
+    @State private var gatewayIndex = 3
     @State private var showingEditor = false
     @State private var alertMessage: String?
-    /// 代理流量日志（TRAFFIC 行）：哪条连接、走了哪个出口。
-    @State private var trafficLines: [String] = []
-    @StateObject private var downloader = InAppDownloader()
-    @State private var downloadInput = ""
-    @State private var downloadCode = ""
 
     var body: some View {
         NavigationStack {
             List {
-                Section {
-                    if trafficLines.isEmpty {
-                        Text(controller.scope == .all
-                             ? "全局代理已开启，但还没有流量经过。用 Safari 随便开个网页，这里会逐条出现：哪个站点 → 走了哪个网关、花了多少毫秒。"
-                             : "当前是「仅规则域名」模式，只有命中规则的连接会进代理。打开下面「接管全部网页流量」，整机流量才会逐条记在这里。")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    } else {
-                        ForEach(trafficLines, id: \.self) { line in
-                            Text(line)
-                                .font(.caption.monospaced())
-                                .textSelection(.enabled)
-                        }
-                    }
-                } header: {
-                    HStack {
-                        Text(controller.scope == .all ? "全局代理日志（最近 30 条）" : "代理日志（最近 30 条）")
-                        Spacer()
-                        Button("刷新") { refreshTrafficLog() }
-                            .font(.caption)
-                        Button("清空") {
-                            ProxyLog.clearFile()
-                            controller.refreshSystemProxy()
-                    refreshTrafficLog()
-                        }
-                        .font(.caption)
-                    }
-                }
-
-                Section("App 内下载（不需要隧道）") {
-                    TextField("粘贴云盘分享链接、提取码或下载直链", text: $downloadInput)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
-                    TextField("提取码（分享链接里带的话可留空）", text: $downloadCode)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
-                    HStack {
-                        Button("解析并下载") {
-                            Task { await downloader.start(input: downloadInput, code: downloadCode) }
-                        }
-                        .disabled(downloader.isRunning || downloadInput.isEmpty)
-                        if downloader.isRunning {
-                            Button("取消") { downloader.cancel() }
-                                .foregroundStyle(.red)
-                        }
-                    }
-                    if downloader.isRunning || downloader.progress > 0 {
-                        ProgressView(value: min(max(downloader.progress, 0), 1))
-                        Text(downloader.speedText)
-                            .font(.system(.caption, design: .monospaced))
-                            .foregroundStyle(.secondary)
-                    }
-                    Text(downloader.statusText)
-                        .font(.footnote)
-                        .foregroundStyle(.secondary)
-                    if let file = downloader.savedFile {
-                        Text("已保存：\(file.lastPathComponent)（「文件」App → 我的 iPhone → 云盘直连）")
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
-                    }
-                    if !downloader.logLines.isEmpty {
-                        ForEach(Array(downloader.logLines.suffix(6).enumerated()), id: \.offset) { _, line in
-                            Text(line)
-                                .font(.system(.caption2, design: .monospaced))
-                                .foregroundStyle(.secondary)
-                        }
-                    }
-                    Text("这条链路不依赖 VPN，也不需要扩展权限：App 自己在 127.0.0.1:7078 起中继，把裸 CONNECT 交给联通网关，TLS 端到端。")
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                }
-
                 Section("状态") {
                     HStack(spacing: 12) {
                         Circle()
@@ -123,19 +50,63 @@ struct ContentView: View {
                     Button("重新读取配置") {
                         controller.reloadConfig()
                     }
-                    Button("重装 VPN 配置（删掉重建）") {
-                        Task { await controller.resetConfiguration() }
+                }
+
+                Section("直连下载（不经隧道）") {
+                    TextField("粘贴分享链接或下载直链", text: $downloadURL)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                        .keyboardType(.URL)
+                    TextField("提取码（可选，分享需要时才填）", text: $shareCode)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                    Picker("网关", selection: $gatewayIndex) {
+                        ForEach(Array(GatewayPolicy.cloudPanDirect.servers.enumerated()), id: \.offset) { item in
+                            Text("\(item.element.name)  \(item.element.host)").tag(item.offset)
+                        }
                     }
-                    if controller.isBusy {
-                        Text("正在与系统协商 VPN 配置…（超过 20 秒会自动放弃并给出原因）")
-                            .font(.caption2)
+                    HStack {
+                        Button("解析并下载") {
+                            let servers = GatewayPolicy.cloudPanDirect.servers
+                            guard servers.indices.contains(gatewayIndex) else { return }
+                            downloader.startSmart(input: downloadURL,
+                                                  shareCode: shareCode,
+                                                  gateway: servers[gatewayIndex])
+                        }
+                        .disabled(downloader.running || downloadURL.isEmpty)
+                        Spacer()
+                        Button("取消") { downloader.cancel() }
+                            .disabled(!downloader.running)
+                    }
+                    if !downloader.resolveLog.isEmpty {
+                        Text("解析日志")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        ForEach(Array(downloader.resolveLog.enumerated()), id: \.offset) { _, line in
+                            Text(line)
+                                .font(.system(.caption2, design: .monospaced))
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    if downloader.running || downloader.progress > 0 {
+                        ProgressView(value: downloader.progress)
+                    }
+                    Text(downloader.statusText)
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                    if downloader.speedText != "-" {
+                        Text(downloader.speedText)
+                            .font(.system(.caption2, design: .monospaced))
                             .foregroundStyle(.secondary)
                     }
-                    if let text = controller.errorMessage {
-                        Text(text)
-                            .font(.footnote)
-                            .foregroundStyle(.orange)
+                    if let saved = downloader.savedURL {
+                        ShareLink(item: saved) {
+                            Text("分享 / 导出文件")
+                        }
                     }
+                    Text("这条路不走 VPN 扩展：App 用系统的 HTTP 代理能力把请求交给联通网关（CONNECT \(GatewayPolicy.cloudPanDirect.pathHost):443），所以不受签名权限影响。实测苏州、北京等四个网关都能回 200。\n分享链接会自动解析成直链：QueryShareInfo → ShareFileDetail → GetDownloadUrl，每一步都会写在上面「解析日志」里，失败时看它就知道卡在哪。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
                 }
 
                 Section("免流出口") {
@@ -157,19 +128,34 @@ struct ContentView: View {
                         .foregroundStyle(.secondary)
                 }
 
+                Section("代理地址") {
+                    Toggle("用隧道地址 198.18.0.1（实验）", isOn: Binding(
+                        get: { controller.proxyAddressMode == .tunnel },
+                        set: { newValue in
+                            Task { await controller.applyProxyAddressMode(newValue ? .tunnel : .loopback) }
+                        }
+                    ))
+                    .disabled(controller.isBusy)
+                    Text(controller.proxyAddressMode == .tunnel
+                         ? "系统代理指向 198.18.0.1:7078，并把该地址的 /32 纳入隧道路由——让系统认为「代理就在隧道里」。绑定失败会自动回落到 127.0.0.1。"
+                         : "系统代理指向 127.0.0.1:7078，不接管任何路由。若自检显示代理没生效，切到隧道地址再试。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Text("切换后需重新连接隧道。")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+
                 Section("代理范围") {
-                    Toggle("全部站点走免流网关", isOn: Binding(
+                    Toggle("接管全部网页流量", isOn: Binding(
                         get: { controller.scope == .all },
                         set: { newValue in Task { await controller.applyScope(newValue ? .all : .matched) } }
                     ))
                     .disabled(controller.isBusy)
                     Text(controller.scope == .all
-                         ? "每一条 TCP 流只要拿得到主机名就交给联通网关（全站免流尝试；网关全失败自动直连）。"
-                         : "只有规则点名的域名（\(controller.config.matchHosts.isEmpty ? "当前未配置" : controller.config.matchHosts.joined(separator: "、"))）交给联通网关，其余流直连原目标。")
+                         ? "所有 App 的 HTTP/HTTPS 都交给本地代理：命中规则的改写后走免流通道，没命中的按原样直连。"
+                         : "只代理规则里点名的域名（\(controller.config.matchHosts.isEmpty ? "当前未配置" : controller.config.matchHosts.joined(separator: "、"))），其它 App 完全不受影响。")
                         .font(.caption)
-                        .foregroundStyle(.secondary)
-                    Text("逐流接管：不接管任何 IP 路由，微信/游戏/语音都不受影响；UDP 原样透传，只有能拿到主机名的 TCP 才可能走免流网关。")
-                        .font(.caption2)
                         .foregroundStyle(.secondary)
                     Text("隧道不接管任何 IP 路由，所以打开这个开关也不会断网。代价是绕过系统代理的流量（HTTP/3、自定义协议）不会免流，仍然按原样直连。")
                         .font(.caption2)
@@ -210,12 +196,12 @@ struct ContentView: View {
                         Text("免流出口：\(d.gatewayText)")
                         Text("网关列表：\(d.gatewayServersText)")
                         Text("当前网关：\(d.activeGatewayText)")
-                        Text("接管方式：逐流（NEAppProxyProvider · 不接管任何路由）")
-                        Text("TCP 流：\(d.tcpFlows ?? 0)｜UDP 流：\(d.udpFlows ?? 0)｜运行 \(d.uptimeSeconds ?? 0) 秒")
-                        Text("出口：网关 \(d.gatewayFlows ?? 0) 条｜直连 \(d.directFlows ?? 0) 条｜失败 \(d.failedFlows ?? 0) 条")
-                        Text("扩展出网：\(d.extProbe ?? "未测")（扩展自己的连接能不能出去）")
+                        Text("代理地址：\(d.listenHost):\(d.listenPort)")
+                        Text("代理地址走法：\(d.addressModeText)")
+                        Text("已绑定监听：\(d.boundHostsText)")
                         Text("改写域名：\(d.matchHostsText)")
-                        Text("流总数：\(d.proxyConnections)")
+                        Text("代理连接数：\(d.proxyConnections)")
+                        Text("隧道内 IP 包：\(d.packetCount)（正常应为 0）")
                         if !d.lastError.isEmpty {
                             Text("\(d.running ? "最近错误" : "扩展响应")：\(d.lastError)")
                         }
@@ -237,7 +223,7 @@ struct ContentView: View {
                 }
 
                 Section("使用说明") {
-                    Text("这一版换成 App 代理（NEAppProxyProvider）：系统把每一条 TCP/UDP 流交给扩展，扩展逐条决定走联通网关还是直连，不接管任何路由，所以不会再出现「一开就全网没网」。代价：只有能从流量里认出主机名的连接（HTTPS 的 SNI、HTTP 的 Host）才可能走免流网关，认不出来的按原目标直连。首次使用需在系统设置里允许 VPN 配置，并在开发者证书处信任本应用；扩展的签名描述文件必须含 app-proxy-provider 能力，否则扩展起不来。")
+                    Text("隧道只下发系统代理，不接管任何 IP 路由，因此打开后设备照常有网。免流改写只作用在规则点名的域名上，命中后改投免流 IP；没命中的请求原样直连。首次使用需在系统设置里允许 VPN 配置，并在开发者证书处信任本应用。")
                         .font(.footnote)
                         .foregroundStyle(.secondary)
                 }
@@ -268,29 +254,7 @@ struct ContentView: View {
                     controller.errorMessage = nil
                 }
             }
-            .task {
-                while !Task.isCancelled {
-                    refreshTrafficLog()
-                    try? await Task.sleep(nanoseconds: 2_000_000_000)
-                }
-            }
         }
-    }
-
-    /// 从 App Group 的 proxy.log 里挑出 TRAFFIC 行，转成「时间 目标 → 出口」。
-    private func refreshTrafficLog() {
-        let lines = ProxyLog.recentLines(limit: 300)
-        var out: [String] = []
-        for line in lines where line.contains(" TRAFFIC ") {
-            let parts = line.split(separator: " ", maxSplits: 2, omittingEmptySubsequences: true)
-            if parts.count == 3 {
-                let body = parts[2].replacingOccurrences(of: "TRAFFIC ", with: "")
-                out.append("\(parts[0])  \(body)")
-            } else {
-                out.append(line)
-            }
-        }
-        trafficLines = Array(out.suffix(30).reversed())
     }
 
     private var tunnelBinding: Binding<Bool> {
@@ -375,69 +339,89 @@ struct ContentView_Previews: PreviewProvider {
     }
 }
 
+/// App 内的直连下载器：不依赖网络扩展与 App Group。
+/// 用 `URLSessionConfiguration.connectionProxyDictionary` 把请求交给联通 HTTP 网关，
+/// 由系统先对网关发 `CONNECT <域名>:443`，再在隧道里跑 TLS。
+final class DirectDownloader: NSObject, ObservableObject, URLSessionDownloadDelegate {
 
-// MARK: - App 内下载器
-
-/// 不走系统代理、也不需要 VPN：App 自己起本地中继（127.0.0.1:7078），
-/// URLSession 通过 `connectionProxyDictionary` 把请求交给中继，中继再发给联通网关。
-/// 之所以要有这一层：网关对带 `Host:` 头的 CONNECT 一律 403，而 CFNetwork 一定会带，
-/// 所以必须由中继把 CONNECT 重写成裸请求。
-final class InAppDownloader: NSObject, ObservableObject {
-
-    @Published private(set) var statusText = "粘贴分享链接或下载直链，再点「解析并下载」"
+    @Published private(set) var statusText = "未开始"
     @Published private(set) var progress: Double = 0
-    @Published private(set) var speedText = ""
-    @Published private(set) var logLines: [String] = []
-    @Published private(set) var savedFile: URL?
-    @Published private(set) var isRunning = false
+    @Published private(set) var receivedBytes: Int64 = 0
+    @Published private(set) var totalBytes: Int64 = 0
+    @Published private(set) var speedText = "-"
+    @Published private(set) var savedURL: URL?
+    @Published private(set) var running = false
+    @Published private(set) var gatewayText = ""
+    @Published private(set) var resolveLog: [String] = []
 
-    private var server: LocalProxyServer?
     private var session: URLSession?
     private var task: URLSessionDownloadTask?
-    private var lastStamp = Date()
     private var lastBytes: Int64 = 0
+    private var lastTick = Date()
 
-    func start(input: String, code: String) async {
-        guard !isRunning else { return }
-        await MainActor.run {
-            self.isRunning = true
-            self.progress = 0
-            self.speedText = ""
-            self.savedFile = nil
-            self.logLines = []
-            self.statusText = "解析中…"
+    /// 先解析分享链接，再下载。解析失败只写日志，不会发起下载。
+    func startSmart(input: String, shareCode: String, gateway: GatewayEndpoint) {
+        guard !running else { return }
+        statusText = "正在解析链接…"
+        resolveLog = []
+        Task { [weak self] in
+            let outcome = await WoShareResolver.resolve(input: input, manualCode: shareCode)
+            await MainActor.run {
+                guard let self else { return }
+                self.resolveLog = outcome.log
+                if let url = outcome.url {
+                    self.download(url: url, gateway: gateway)
+                } else {
+                    self.statusText = "解析没拿到直链，看「解析日志」最后几行"
+                }
+            }
         }
+    }
 
-        let outcome = await WoShareResolver.resolve(input: input, manualCode: code)
-        appendLogs(outcome.log)
-        guard let url = outcome.url else {
-            finish("解析失败：\(outcome.log.last ?? "没有拿到直链")")
+    func start(urlText: String, gateway: GatewayEndpoint) {
+        guard !running else { return }
+        let trimmed = urlText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let url = URL(string: trimmed),
+              let scheme = url.scheme?.lowercased(),
+              scheme == "https" || scheme == "http",
+              url.host != nil else {
+            statusText = "链接不合法：需要完整的 http(s) 地址"
             return
         }
-        appendLog("直链：\(url.absoluteString)")
+        download(url: url, gateway: gateway)
+    }
 
-        let relayStarted = await startRelay()
-        guard relayStarted else {
-            finish("本地中继没起来（端口 \(TunnelConstants.listenPort) 被占用？）先把上一次下载取消再试")
-            return
-        }
-        appendLog("本地中继已监听 \(TunnelConstants.listenHost):\(TunnelConstants.listenPort)，出口=云盘直连网关")
+    private func download(url: URL, gateway: GatewayEndpoint) {
+        guard !running else { return }
 
         let configuration = URLSessionConfiguration.default
+        configuration.requestCachePolicy = .reloadIgnoringLocalCacheData
         configuration.timeoutIntervalForRequest = 30
         configuration.timeoutIntervalForResource = 3600
+        // iOS 上只暴露 HTTP 代理键（kCFNetworkProxiesHTTPS* 在 iOS 不可用）。
+        // 对 https 请求，CFNetwork 会先用这组设置向网关发 CONNECT，再在隧道里跑 TLS。
         configuration.connectionProxyDictionary = [
-            kCFNetworkProxiesHTTPEnable as String: true,
-            kCFNetworkProxiesHTTPProxy as String: TunnelConstants.listenHost,
-            kCFNetworkProxiesHTTPPort as String: Int(TunnelConstants.listenPort)
+            kCFNetworkProxiesHTTPEnable: true,
+            kCFNetworkProxiesHTTPProxy: gateway.host,
+            kCFNetworkProxiesHTTPPort: gateway.port
         ]
+
         let session = URLSession(configuration: configuration, delegate: self, delegateQueue: nil)
         self.session = session
+
+        gatewayText = "\(gateway.name) \(gateway.host):\(gateway.port)"
+        statusText = "正在经 \(gateway.name) 建立隧道…"
+        progress = 0
+        receivedBytes = 0
+        totalBytes = 0
+        speedText = "-"
+        savedURL = nil
+        lastBytes = 0
+        lastTick = Date()
+        running = true
+
         let task = session.downloadTask(with: url)
         self.task = task
-        lastStamp = Date()
-        lastBytes = 0
-        await MainActor.run { self.statusText = "连接网关中…" }
         task.resume()
     }
 
@@ -446,115 +430,83 @@ final class InAppDownloader: NSObject, ObservableObject {
         session?.invalidateAndCancel()
         session = nil
         task = nil
-        server?.stop()
-        server = nil
-        finish("已取消")
+        running = false
+        statusText = "已取消"
     }
 
-    private func startRelay() async -> Bool {
-        if server != nil { return true }
-        let config = ConfigStore.load()
-        let gateway = ConfigStore.loadGateway()
-        let server = LocalProxyServer(config: config, gateway: gateway, gatewayForAll: true)
-        let ok = await withCheckedContinuation { (continuation: CheckedContinuation<Bool, Never>) in
-            server.start { started in
-                continuation.resume(returning: started)
-            }
-        }
-        if ok { self.server = server } else { server.stop() }
-        return ok
-    }
-
-    private func exitName() -> String {
-        guard let server else { return "本地中继" }
-        let name = server.activeGatewayName
-        return name.isEmpty ? "本地中继" : "网关 \(name)"
-    }
-
-    private func appendLog(_ line: String) {
-        DispatchQueue.main.async {
-            self.logLines.append(line)
-            if self.logLines.count > 40 { self.logLines.removeFirst(self.logLines.count - 40) }
-        }
-    }
-
-    private func appendLogs(_ lines: [String]) {
-        for line in lines { appendLog(line) }
-    }
-
-    private func finish(_ text: String) {
-        DispatchQueue.main.async {
-            self.isRunning = false
-            self.statusText = text
-            self.session?.invalidateAndCancel()
-            self.session = nil
-            self.task = nil
-            self.server?.stop()
-            self.server = nil
-        }
-    }
-
-    static func human(_ bytes: Int64) -> String {
-        let units = ["B", "KB", "MB", "GB"]
-        var value = Double(max(bytes, 0))
-        var index = 0
-        while value >= 1024 && index < units.count - 1 {
-            value /= 1024
-            index += 1
-        }
-        return String(format: index == 0 ? "%.0f %@" : "%.1f %@", value, units[index])
-    }
-}
-
-extension InAppDownloader: URLSessionDownloadDelegate {
-
-    func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask,
-                    didWriteData bytesWritten: Int64, totalBytesWritten: Int64,
+    func urlSession(_ session: URLSession,
+                    downloadTask: URLSessionDownloadTask,
+                    didWriteData bytesWritten: Int64,
+                    totalBytesWritten: Int64,
                     totalBytesExpectedToWrite: Int64) {
         let now = Date()
-        let elapsed = now.timeIntervalSince(lastStamp)
-        var speed: Int64 = 0
-        if elapsed >= 0.5 {
-            speed = Int64(Double(totalBytesWritten - lastBytes) / elapsed)
-            lastStamp = now
+        let interval = now.timeIntervalSince(lastTick)
+        var speed = ""
+        if interval >= 0.5 {
+            let delta = Double(totalBytesWritten - lastBytes)
+            speed = String(format: "%.1f MB/s", delta / interval / 1_048_576)
             lastBytes = totalBytesWritten
+            lastTick = now
         }
-        let exit = exitName()
-        DispatchQueue.main.async {
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.receivedBytes = totalBytesWritten
             if totalBytesExpectedToWrite > 0 {
+                self.totalBytes = totalBytesExpectedToWrite
                 self.progress = Double(totalBytesWritten) / Double(totalBytesExpectedToWrite)
-                self.speedText = "\(Self.human(totalBytesWritten)) / \(Self.human(totalBytesExpectedToWrite))" + (speed > 0 ? "  ·  \(Self.human(speed))/s" : "")
-            } else {
-                self.speedText = "\(Self.human(totalBytesWritten))" + (speed > 0 ? "  ·  \(Self.human(speed))/s" : "")
             }
-            self.statusText = "下载中…（出口：\(exit)）"
+            if !speed.isEmpty {
+                let total = self.totalBytes > 0 ? self.megabytes(self.totalBytes) : "未知"
+                self.speedText = "\(speed) · \(self.megabytes(totalBytesWritten)) / \(total)"
+            }
+            self.statusText = "下载中（经 \(self.gatewayText)）"
         }
     }
 
-    func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask,
+    func urlSession(_ session: URLSession,
+                    downloadTask: URLSessionDownloadTask,
                     didFinishDownloadingTo location: URL) {
+        let suggested = downloadTask.response?.suggestedFilename
+            ?? "wo-pan-\(Int(Date().timeIntervalSince1970)).bin"
         let directory = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
-        let name = downloadTask.response?.suggestedFilename ?? "download.bin"
-        let destination = directory.appendingPathComponent(name)
-        try? FileManager.default.removeItem(at: destination)
-        var message = "下载完成：\(name)"
+            .appendingPathComponent("Downloads", isDirectory: true)
+        try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let target = directory.appendingPathComponent(suggested)
+        try? FileManager.default.removeItem(at: target)
         do {
-            try FileManager.default.moveItem(at: location, to: destination)
-            DispatchQueue.main.async {
+            try FileManager.default.moveItem(at: location, to: target)
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                self.savedURL = target
                 self.progress = 1
-                self.savedFile = destination
+                self.running = false
+                self.statusText = "下载完成：\(suggested)（\(self.megabytes(self.receivedBytes))）"
             }
         } catch {
-            message = "文件保存失败：\(error.localizedDescription)"
+            DispatchQueue.main.async { [weak self] in
+                self?.running = false
+                self?.statusText = "保存失败：\(error.localizedDescription)"
+            }
         }
-        appendLog(message)
-        finish(message)
     }
 
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
         guard let error else { return }
-        if (error as NSError).code == NSURLErrorCancelled { return }
-        appendLog("失败：\(error.localizedDescription)")
-        finish("下载失败：\(error.localizedDescription)")
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.running = false
+            let ns = error as NSError
+            var text = "失败：\(ns.localizedDescription)（code \(ns.code)）"
+            if ns.code == NSURLErrorCannotConnectToHost
+                || ns.code == NSURLErrorTimedOut
+                || ns.code == NSURLErrorNetworkConnectionLost {
+                text += "。网关可能不通，换一个再试"
+            }
+            self.statusText = text
+        }
+    }
+
+    private func megabytes(_ bytes: Int64) -> String {
+        String(format: "%.2f MB", Double(bytes) / 1_048_576)
     }
 }

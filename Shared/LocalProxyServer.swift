@@ -74,6 +74,11 @@ public final class LocalProxyServer {
     /// 最近一次握手成功的网关名。
     private(set) var activeGatewayName = ""
 
+    /// 启动预热/诊断也能点亮「当前网关」。
+    public func markActiveGateway(_ name: String) {
+        queue.async { [weak self] in self?.activeGatewayName = name }
+    }
+
     public init(config: ProxyConfig, gateway: GatewayPolicy? = nil, gatewayForAll: Bool = false) {
         self.config = config
         self.gateway = gateway
@@ -162,6 +167,7 @@ public final class LocalProxyServer {
             client: connection,
             config: config,
             gateway: gateway,
+            gatewayForAll: gatewayForAll,
             selector: selector,
             onClose: { [weak self] id in
                 self?.queue.async { self?.sessions.removeValue(forKey: id) }
@@ -204,6 +210,8 @@ final class ProxySession {
     private let selector: GatewaySelector?
     private let onClose: (UUID) -> Void
     private let onGatewaySuccess: (String) -> Void
+    /// 代理范围=全部网页流量时，任何 CONNECT 都交给网关。
+    private let gatewayForAll: Bool
     private let queue = DispatchQueue(label: "com.zaka.baidudirect.proxy.session")
 
     private var upstream: NWConnection?
@@ -221,12 +229,14 @@ final class ProxySession {
     init(client: NWConnection,
          config: ProxyConfig,
          gateway: GatewayPolicy?,
+         gatewayForAll: Bool,
          selector: GatewaySelector?,
          onClose: @escaping (UUID) -> Void,
          onGatewaySuccess: @escaping (String) -> Void) {
         self.client = client
         self.config = config
         self.gateway = gateway
+        self.gatewayForAll = gatewayForAll
         self.selector = selector
         self.onClose = onClose
         self.onGatewaySuccess = onGatewaySuccess

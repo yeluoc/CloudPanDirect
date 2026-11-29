@@ -1,0 +1,29 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<!-- 模板：CI 里由 PlistBuddy 覆写 method / teamID / provisioningProfiles；
+	     本机手动导出时按自己的 Team 与描述文件名改这三个键即可。 -->
+	<key>method</key>
+	<string>development</string>
+	<key>signingStyle</key>
+	<string>manual</string>
+	<key>teamID</key>
+	<string>YOURTEAMID</string>
+	<key>destination</key>
+	<string>export</string>
+	<key>compileBitcode</key>
+	<false/>
+	<key>stripSwiftSymbols</key>
+	<true/>
+	<key>manageAppVersionAndBuildNumber</key>
+	<false/>
+	<key>provisioningProfiles</key>
+	<dict>
+		<key>com.zaka.baidudirect</key>
+		<string>CloudPanDirect_App_Profile</string>
+		<key>com.zaka.baidudirect.tunnel</key>
+		<string>CloudPanDirect_Tunnel_Profile</string>
+	</dict>
+</dict>
+</plist>

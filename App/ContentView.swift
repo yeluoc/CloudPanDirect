@@ -34,7 +34,8 @@ struct ContentView: View {
                             .font(.caption)
                         Button("清空") {
                             ProxyLog.clearFile()
-                            refreshTrafficLog()
+                            controller.refreshSystemProxy()
+                    refreshTrafficLog()
                         }
                         .font(.caption)
                     }
@@ -172,6 +173,7 @@ struct ContentView: View {
                         Text("当前网关：\(d.activeGatewayText)")
                         Text("代理地址：\(d.listenHost):\(d.listenPort)")
                         Text("代理地址走法：\(d.addressModeText)")
+                        Text("系统代理：\(controller.systemProxyText ?? "读取中…")")
                         Text("已绑定监听：\(d.boundHostsText)")
                         Text("改写域名：\(d.matchHostsText)")
                         Text("代理连接数：\(d.proxyConnections)")

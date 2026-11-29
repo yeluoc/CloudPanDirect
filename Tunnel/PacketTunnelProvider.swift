@@ -242,7 +242,10 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
 
         switch scope {
         case .all:
-            proxy.matchDomains = []
+            // 关键：matchDomains 保持 nil（= 所有域名都走代理）。
+            // 早先赋的是空数组，按 Apple 文档那是「没有任何域名匹配」，
+            // 于是系统代理形同虚设：请求成功、扩展一条连接都收不到（22:20 截图就是这个现象）。
+            break
         case .matched:
             // 只把规则点名的域名交给代理；空列表时同样留空，代理层对未命中请求直连透传。
             proxy.matchDomains = config.matchHosts

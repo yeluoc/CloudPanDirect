@@ -1,3 +1,4 @@
+import CFNetwork
 import Foundation
 import Network
 import NetworkExtension
@@ -15,6 +16,8 @@ final class TunnelController: ObservableObject {
     @Published private(set) var gatewayEnabled: Bool = GatewayPreference.enabled
     @Published private(set) var proxyAddressMode: ProxyAddressMode = ProxyAddressModePreference.current
     @Published private(set) var selfTestText: String?
+    /// 系统代理设置（App 侧读 CFNetwork）：显示成 `198.18.0.1:7078` 说明系统收下了，显示「未设置」就是没生效。
+    @Published private(set) var systemProxyText: String?
     @Published private(set) var gatewayProbeText: String?
     @Published private(set) var gatewayProbeResults: [GatewayProbeResult] = []
 
@@ -346,6 +349,19 @@ final class TunnelController: ObservableObject {
 
     /// 自检：发一个走系统网络的请求，再看扩展的代理连接数有没有涨。
     /// 涨了 = 系统代理确实作用到了请求上；没涨 = 请求绕过了代理。
+    /// 读一遍系统代理设置。这是判断「代理没生效」卡在哪一层最快的信号：
+    /// 读不到地址 = 系统没接受 tunnel 的 proxySettings；读到了但连接数不涨 = 请求没被路由到代理。
+    func refreshSystemProxy() {
+        guard let raw = CFNetworkCopySystemProxySettings()?.takeRetainedValue() as? [String: Any] else {
+            systemProxyText = "读不到系统代理设置"
+            return
+        }
+        let enabled = raw[kCFNetworkProxiesHTTPEnable as String] as? Bool ?? false
+        let host = raw[kCFNetworkProxiesHTTPProxy as String] as? String ?? ""
+        let port = raw[kCFNetworkProxiesHTTPPort as String] as? Int ?? 0
+        systemProxyText = (enabled && !host.isEmpty) ? "\(host):\(port)" : "未设置（系统没有收下代理配置）"
+    }
+
     func runSelfTest() async {
         guard isActive else {
             selfTestText = "隧道未连接，先打开「启用隧道」"

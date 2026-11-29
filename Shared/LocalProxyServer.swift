@@ -162,6 +162,29 @@ public final class LocalProxyServer {
         listeners.append(listener)
     }
 
+    /// 网关出口统计：成功建隧道的条数、最近一次成功时间。
+    private(set) var gatewaySuccessCount = 0
+    private(set) var gatewayFailureCount = 0
+    private(set) var lastGatewayOKAt: Date?
+
+    /// 诊断文案：这条唯一的网关通道现在归谁、用过几次。
+    var gatewaySlotText: String {
+        let snap = GatewaySlot.shared.snapshot()
+        return snap.busy ? "占用中（\(snap.label)，已 \(snap.seconds)s）" : "空闲"
+    }
+
+    var gatewayExitsText: String {
+        let last: String
+        if let at = lastGatewayOKAt {
+            let f = DateFormatter()
+            f.dateFormat = "HH:mm:ss"
+            last = f.string(from: at)
+        } else {
+            last = "无"
+        }
+        return "成功 \(gatewaySuccessCount) / 失败 \(gatewayFailureCount)，最近成功 \(last)"
+    }
+
     private func accept(_ connection: NWConnection) {
         let session = ProxySession(
             client: connection,
@@ -173,7 +196,14 @@ public final class LocalProxyServer {
                 self?.queue.async { self?.sessions.removeValue(forKey: id) }
             },
             onGatewaySuccess: { [weak self] name in
-                self?.queue.async { self?.activeGatewayName = name }
+                self?.queue.async {
+                    self?.activeGatewayName = name
+                    self?.gatewaySuccessCount += 1
+                    self?.lastGatewayOKAt = Date()
+                }
+            },
+            onGatewayFailure: { [weak self] in
+                self?.queue.async { self?.gatewayFailureCount += 1 }
             }
         )
         connectionCount += 1
@@ -237,9 +267,19 @@ final class GatewaySlot {
     private let lock = NSLock()
     private var holder: UUID?
     private var lastMatchedAt: Date?
+    private var holderLabel = ""
+    private var holderSince: Date?
+
+    /// 诊断用：当前是谁占着这条唯一的网关通道、占了多久。
+    func snapshot() -> (busy: Bool, label: String, seconds: Int) {
+        lock.lock()
+        defer { lock.unlock() }
+        guard holder != nil, let since = holderSince else { return (false, "空闲", 0) }
+        return (true, holderLabel, Int(Date().timeIntervalSince(since)))
+    }
 
     /// `matched` = 这条连接是规则域名（云盘）本来的出口。
-    func tryAcquire(_ id: UUID, matched: Bool) -> Bool {
+    func tryAcquire(_ id: UUID, matched: Bool, label: String) -> Bool {
         lock.lock()
         defer { lock.unlock() }
         if matched { lastMatchedAt = Date() }
@@ -247,13 +287,19 @@ final class GatewaySlot {
         // 云盘刚用过通道的 3 秒内，别让普通站点把这条唯一通道占走。
         if !matched, let at = lastMatchedAt, Date().timeIntervalSince(at) < 3 { return false }
         holder = id
+        holderLabel = label
+        holderSince = Date()
         return true
     }
 
     func release(_ id: UUID) {
         lock.lock()
         defer { lock.unlock() }
-        if holder == id { holder = nil }
+        if holder == id {
+            holder = nil
+            holderLabel = ""
+            holderSince = nil
+        }
     }
 }
 
@@ -268,6 +314,7 @@ final class ProxySession {
     private let selector: GatewaySelector?
     private let onClose: (UUID) -> Void
     private let onGatewaySuccess: (String) -> Void
+    private let onGatewayFailure: () -> Void
     /// 代理范围=全部网页流量时，任何 CONNECT 都交给网关。
     private let gatewayForAll: Bool
     /// 这条连接在规则表里本来就走网关（云盘域名）：这类连接失败时不能污染「网关不接外站」的判断。
@@ -307,7 +354,8 @@ final class ProxySession {
          gatewayForAll: Bool,
          selector: GatewaySelector?,
          onClose: @escaping (UUID) -> Void,
-         onGatewaySuccess: @escaping (String) -> Void) {
+         onGatewaySuccess: @escaping (String) -> Void,
+         onGatewayFailure: @escaping () -> Void) {
         self.client = client
         self.config = config
         self.gateway = gateway
@@ -315,6 +363,7 @@ final class ProxySession {
         self.selector = selector
         self.onClose = onClose
         self.onGatewaySuccess = onGatewaySuccess
+        self.onGatewayFailure = onGatewayFailure
     }
 
     func start() {
@@ -413,7 +462,8 @@ final class ProxySession {
 
         // 网关通道只有一条（硬限制），排队占用；占不到就直接直连，别拿 5 次 503 去换。
         if decision.mode == .gateway {
-            if GatewaySlot.shared.tryAcquire(id, matched: ruleMatchedGateway) {
+            if GatewaySlot.shared.tryAcquire(id, matched: ruleMatchedGateway,
+                                             label: "\(realHost):\(realPort)") {
                 holdsGatewaySlot = true
             } else {
                 holdsGatewaySlot = false
@@ -474,6 +524,7 @@ final class ProxySession {
             if !ruleMatchedGateway {
                 GatewayHealth.shared.noteRejected(reason)
             }
+            onGatewayFailure()
             ProxyLog.error("\(gateway.name) 的 \(candidates.count) 个网关都连不上（\(reason)），回退直连 \(self.realHost):\(self.realPort)")
             connectPassthrough(head: head)
             return

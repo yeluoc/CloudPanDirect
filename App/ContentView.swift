@@ -150,6 +150,8 @@ struct ContentView: View {
                         Text("代理范围：\(d.scopeText)")
                         Text("免流出口：\(d.gatewayText)")
                         Text("网关探测：\(d.gatewayProbe ?? "未测")（白名单域名 / 真实目标）")
+                        Text("网关出口：\(d.gatewayExits ?? "未测")（真正建成隧道的条数）")
+                        Text("网关通道：\(d.gatewaySlot ?? "未测")（同时只允许 1 条）")
                         Text("网关列表：\(d.gatewayServersText)")
                         Text("当前网关：\(d.activeGatewayText)")
                         Text("代理地址：\(d.listenHost):\(d.listenPort)")

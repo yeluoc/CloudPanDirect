@@ -149,6 +149,8 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             "autoReverted": autoReverted,
             "extProbe": extProbeText,
             "gatewayProbe": gatewayProbeText,
+            "gatewaySlot": proxyServer?.gatewaySlotText ?? "未就绪",
+            "gatewayExits": proxyServer?.gatewayExitsText ?? "未就绪",
             "webSynLeaked": webSynCount,
             "scope": scope.rawValue,
             "matchHosts": activeConfig.matchHosts,

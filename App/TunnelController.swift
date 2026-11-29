@@ -461,6 +461,10 @@ struct TunnelDiagnostics: Decodable {
     let extProbe: String?
     /// 扩展侧网关探测：白名单域名 vs 真实目标 的 CONNECT 状态。
     let gatewayProbe: String?
+    /// 那条唯一的网关通道当前归谁占用。
+    let gatewaySlot: String?
+    /// 网关建隧道成功 / 失败的条数。
+    let gatewayExits: String?
 
     var scopeText: String {
         ProxyScope(rawValue: scope ?? "")?.displayName ?? "未知"
@@ -524,7 +528,9 @@ struct TunnelDiagnostics: Decodable {
             autoReverted: nil,
             webSynLeaked: nil,
             extProbe: nil,
-            gatewayProbe: nil
+            gatewayProbe: nil,
+            gatewaySlot: nil,
+            gatewayExits: nil
         )
     }
 }

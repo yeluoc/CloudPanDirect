@@ -60,6 +60,9 @@ public final class LocalProxyServer {
 
     private let config: ProxyConfig
     private let gateway: GatewayPolicy?
+    /// 代理范围选「全部网页流量」时置 true：任何 CONNECT 都先走网关（整机出口），
+    /// 不再只对 `svpn.json` 点名的域名生效。失败仍会回退直连。
+    private let gatewayForAll: Bool
     private let selector: GatewaySelector?
     private let queue = DispatchQueue(label: "com.zaka.baidudirect.proxy.listener")
     private var listeners: [NWListener] = []
@@ -71,9 +74,10 @@ public final class LocalProxyServer {
     /// 最近一次握手成功的网关名。
     private(set) var activeGatewayName = ""
 
-    public init(config: ProxyConfig, gateway: GatewayPolicy? = nil) {
+    public init(config: ProxyConfig, gateway: GatewayPolicy? = nil, gatewayForAll: Bool = false) {
         self.config = config
         self.gateway = gateway
+        self.gatewayForAll = gatewayForAll
         self.selector = gateway.map { GatewaySelector(servers: $0.servers) }
     }
 
@@ -294,11 +298,21 @@ final class ProxySession {
         realHost = destination.host
         realPort = destination.port
 
-        let decision = RuleEngine.decide(host: destination.host,
+        var decision = RuleEngine.decide(host: destination.host,
                                         port: destination.port,
                                         isConnect: isConnect,
                                         config: config,
                                         gateway: gateway)
+        // 全局代理模式：没命中规则的 CONNECT 也交给网关（网关实测接受任意目标的裸 CONNECT）。
+        if decision.mode == .passthrough, isConnect, gatewayForAll, let gateway {
+            decision = RoutingDecision(upstreamHost: destination.host,
+                                       upstreamPort: destination.port,
+                                       template: config.core.https.first,
+                                       deletedHeaderNames: [],
+                                       scheme: .https,
+                                       mode: .gateway,
+                                       gateway: gateway)
+        }
 
         let label = isConnect ? "CONNECT" : head.method
         switch decision.mode {

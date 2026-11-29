@@ -1,4 +1,5 @@
 import Foundation
+import Network
 import NetworkExtension
 
 enum TunnelError: LocalizedError {
@@ -64,7 +65,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             ProxyLog.info("免流出口：未启用网关，走 svpn.json 改头直连")
         }
 
-        let server = LocalProxyServer(config: config, gateway: gatewayPolicy)
+        let server = LocalProxyServer(config: config, gateway: gatewayPolicy, gatewayForAll: scope == .all)
         proxyServer = server
 
         server.start { [weak self] ok in
@@ -81,6 +82,9 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             self.addressMode = self.addressModeFromProvider
         self.applySettings(proxyHost: self.addressMode.proxyHost) { error in
                 watchdog.cancel()
+                if error == nil {
+                    self.warmUpGateway()
+                }
                 if let error {
                     self.lastErrorText = error.localizedDescription
                     ProxyLog.error("隧道设置下发失败：\(error.localizedDescription)")
@@ -149,6 +153,57 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         ]
         let data = try? JSONSerialization.data(withJSONObject: payload)
         completionHandler?(data)
+    }
+
+    // MARK: - 网关预热
+
+    /// 隧道一起来就先跟网关握一次手：让「当前网关」不再显示「尚未建立隧道」，
+    /// 顺便把延迟记进日志。失败不影响隧道，只是这一行显示没建起来。
+    private func warmUpGateway() {
+        guard let policy = gatewayPolicy, let endpoint = policy.servers.first else { return }
+        guard let port = NWEndpoint.Port(rawValue: UInt16(endpoint.port)) else { return }
+        let connection = NWConnection(host: NWEndpoint.Host(endpoint.host), port: port, using: .tcp)
+        let started = Date()
+        var finished = false
+        let queue = DispatchQueue(label: "com.zaka.baidudirect.warmup")
+
+        func finish(_ ok: Bool, _ note: String) {
+            guard !finished else { return }
+            finished = true
+            connection.cancel()
+            ProxyLog.info("网关预热 \(endpoint.name)：\(note)")
+            if ok { self.proxyServer?.markActiveGateway(endpoint.name) }
+        }
+
+        queue.asyncAfter(deadline: .now() + 8) { finish(false, "8 秒无响应") }
+
+        connection.stateUpdateHandler = { state in
+            switch state {
+            case .ready:
+                let handshake = "CONNECT \(policy.pathHost):443 HTTP/1.1\r\n\r\n"
+                connection.send(content: Data(handshake.utf8), completion: .contentProcessed { error in
+                    if error != nil { finish(false, "握手发送失败"); return }
+                    connection.receive(minimumIncompleteLength: 1, maximumLength: 4096) { data, _, _, error in
+                        guard let data, error == nil else { finish(false, "没有应答"); return }
+                        let text = String(decoding: data, as: UTF8.self)
+                        let ms = Int(Date().timeIntervalSince(started) * 1000)
+                        if text.contains(" 200 ") {
+                            finish(true, "200（\(ms)ms）")
+                        } else {
+                            let line = text.split(separator: "\r\n").first.map(String.init) ?? "?"
+                            finish(false, "非 200：\(line)")
+                        }
+                    }
+                })
+            case .failed(let error):
+                finish(false, "连接失败 \(error.localizedDescription)")
+            case .waiting(let error):
+                finish(false, "等待中 \(error.localizedDescription)")
+            default:
+                break
+            }
+        }
+        connection.start(queue: queue)
     }
 
     // MARK: - 隧道网络设置

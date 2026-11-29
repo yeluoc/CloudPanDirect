@@ -1,4 +1,5 @@
 import Foundation
+import Network
 import NetworkExtension
 
 /// App 侧对隧道的控制：安装/更新 VPN 配置、启动与停止、观察连接状态。

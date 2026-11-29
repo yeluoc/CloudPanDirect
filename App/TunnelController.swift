@@ -482,8 +482,12 @@ struct TunnelDiagnostics: Decodable {
     let autoReverted: Bool?
     /// 隧道内收到的、发往 80/443 的 TCP SYN 数量（正常应为 0）。
     let webSynLeaked: Int?
-    /// 隧道内收到的 UDP 包数：腾讯视频离线下载、QUIC、语音都在这类，隧道接不住只能丢。
+    /// 隧道内收到的 UDP 包数：腾讯视频离线下载、QUIC、语音都在这类。
     let udpPackets: Int?
+    /// 用户态栈接管的 TCP 连接数 / 转发的 UDP 数据报数 / 丢弃数。
+    let usTcp: Int?
+    let usUdp: Int?
+    let usDropped: Int?
     /// 扩展自身出网自检结果。
     let extProbe: String?
     /// 扩展侧网关探测：白名单域名 vs 真实目标 的 CONNECT 状态。
@@ -557,6 +561,9 @@ struct TunnelDiagnostics: Decodable {
             autoReverted: nil,
             webSynLeaked: nil,
             udpPackets: nil,
+            usTcp: nil,
+            usUdp: nil,
+            usDropped: nil,
             extProbe: nil,
             gatewayProbe: nil,
             apkExitProbe: nil,

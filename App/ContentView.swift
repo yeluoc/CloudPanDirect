@@ -156,6 +156,7 @@ struct ContentView: View {
                         Text("系统代理：\(controller.systemProxyText ?? "读取中…")")
                         Text("接管默认路由：\(d.fullTunnel ? "是" : "否")\(d.autoReverted == true ? "（已自动回退：系统没采纳代理）" : "")")
                         Text("隧道内网页 SYN：\(d.webSynLeaked ?? 0)（正常应为 0，非 0 说明 HTTP 连接绕过了代理）")
+                        Text("扩展出网：\(d.extProbe ?? "未测")（接管路由后扩展自己还能不能出网）")
                         Text("已绑定监听：\(d.boundHostsText)")
                         Text("改写域名：\(d.matchHostsText)")
                         Text("代理连接数：\(d.proxyConnections)")

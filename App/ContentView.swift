@@ -1,8 +1,12 @@
+import CFNetwork
 import SwiftUI
 
 struct ContentView: View {
 
     @StateObject private var controller = TunnelController()
+    @StateObject private var downloader = DirectDownloader()
+    @State private var downloadURL = ""
+    @State private var gatewayIndex = 3
     @State private var showingEditor = false
     @State private var alertMessage: String?
 
@@ -45,6 +49,48 @@ struct ContentView: View {
                     Button("重新读取配置") {
                         controller.reloadConfig()
                     }
+                }
+
+                Section("直连下载（不经隧道）") {
+                    TextField("粘贴文件链接（https://hydownload.pan.wo.cn/…）", text: $downloadURL)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                        .keyboardType(.URL)
+                    Picker("网关", selection: $gatewayIndex) {
+                        ForEach(Array(GatewayPolicy.cloudPanDirect.servers.enumerated()), id: \.offset) { item in
+                            Text("\(item.element.name)  \(item.element.host)").tag(item.offset)
+                        }
+                    }
+                    HStack {
+                        Button("开始下载") {
+                            let servers = GatewayPolicy.cloudPanDirect.servers
+                            guard servers.indices.contains(gatewayIndex) else { return }
+                            downloader.start(urlText: downloadURL, gateway: servers[gatewayIndex])
+                        }
+                        .disabled(downloader.running || downloadURL.isEmpty)
+                        Spacer()
+                        Button("取消") { downloader.cancel() }
+                            .disabled(!downloader.running)
+                    }
+                    if downloader.running || downloader.progress > 0 {
+                        ProgressView(value: downloader.progress)
+                    }
+                    Text(downloader.statusText)
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                    if downloader.speedText != "-" {
+                        Text(downloader.speedText)
+                            .font(.system(.caption2, design: .monospaced))
+                            .foregroundStyle(.secondary)
+                    }
+                    if let saved = downloader.savedURL {
+                        ShareLink(item: saved) {
+                            Text("分享 / 导出文件")
+                        }
+                    }
+                    Text("这条路不走 VPN 扩展：App 用系统的 HTTP 代理能力把请求交给联通网关（CONNECT \(GatewayPolicy.cloudPanDirect.pathHost):443），所以不受签名权限影响。实测苏州、北京两个网关都能回 200。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
                 }
 
                 Section("免流出口") {
@@ -274,5 +320,153 @@ struct ConfigEditorView: View {
 struct ContentView_Previews: PreviewProvider {
     static var previews: some View {
         ContentView()
+    }
+}
+
+/// App 内的直连下载器：不依赖网络扩展与 App Group。
+/// 用 `URLSessionConfiguration.connectionProxyDictionary` 把请求交给联通 HTTP 网关，
+/// 由系统先对网关发 `CONNECT <域名>:443`，再在隧道里跑 TLS。
+final class DirectDownloader: NSObject, ObservableObject, URLSessionDownloadDelegate {
+
+    @Published private(set) var statusText = "未开始"
+    @Published private(set) var progress: Double = 0
+    @Published private(set) var receivedBytes: Int64 = 0
+    @Published private(set) var totalBytes: Int64 = 0
+    @Published private(set) var speedText = "-"
+    @Published private(set) var savedURL: URL?
+    @Published private(set) var running = false
+    @Published private(set) var gatewayText = ""
+
+    private var session: URLSession?
+    private var task: URLSessionDownloadTask?
+    private var lastBytes: Int64 = 0
+    private var lastTick = Date()
+
+    func start(urlText: String, gateway: GatewayEndpoint) {
+        guard !running else { return }
+        let trimmed = urlText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let url = URL(string: trimmed),
+              let scheme = url.scheme?.lowercased(),
+              scheme == "https" || scheme == "http",
+              url.host != nil else {
+            statusText = "链接不合法：需要完整的 http(s) 地址"
+            return
+        }
+
+        let configuration = URLSessionConfiguration.default
+        configuration.requestCachePolicy = .reloadIgnoringLocalCacheData
+        configuration.timeoutIntervalForRequest = 30
+        configuration.timeoutIntervalForResource = 3600
+        configuration.connectionProxyDictionary = [
+            kCFNetworkProxiesHTTPEnable: true,
+            kCFNetworkProxiesHTTPProxy: gateway.host,
+            kCFNetworkProxiesHTTPPort: gateway.port,
+            kCFNetworkProxiesHTTPSEnable: true,
+            kCFNetworkProxiesHTTPSProxy: gateway.host,
+            kCFNetworkProxiesHTTPSPort: gateway.port
+        ]
+
+        let session = URLSession(configuration: configuration, delegate: self, delegateQueue: nil)
+        self.session = session
+
+        gatewayText = "\(gateway.name) \(gateway.host):\(gateway.port)"
+        statusText = "正在经 \(gateway.name) 建立隧道…"
+        progress = 0
+        receivedBytes = 0
+        totalBytes = 0
+        speedText = "-"
+        savedURL = nil
+        lastBytes = 0
+        lastTick = Date()
+        running = true
+
+        let task = session.downloadTask(with: url)
+        self.task = task
+        task.resume()
+    }
+
+    func cancel() {
+        task?.cancel()
+        session?.invalidateAndCancel()
+        session = nil
+        task = nil
+        running = false
+        statusText = "已取消"
+    }
+
+    func urlSession(_ session: URLSession,
+                    downloadTask: URLSessionDownloadTask,
+                    didWriteData bytesWritten: Int64,
+                    totalBytesWritten: Int64,
+                    totalBytesExpectedToWrite: Int64) {
+        let now = Date()
+        let interval = now.timeIntervalSince(lastTick)
+        var speed = ""
+        if interval >= 0.5 {
+            let delta = Double(totalBytesWritten - lastBytes)
+            speed = String(format: "%.1f MB/s", delta / interval / 1_048_576)
+            lastBytes = totalBytesWritten
+            lastTick = now
+        }
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.receivedBytes = totalBytesWritten
+            if totalBytesExpectedToWrite > 0 {
+                self.totalBytes = totalBytesExpectedToWrite
+                self.progress = Double(totalBytesWritten) / Double(totalBytesExpectedToWrite)
+            }
+            if !speed.isEmpty {
+                let total = self.totalBytes > 0 ? self.megabytes(self.totalBytes) : "未知"
+                self.speedText = "\(speed) · \(self.megabytes(totalBytesWritten)) / \(total)"
+            }
+            self.statusText = "下载中（经 \(self.gatewayText)）"
+        }
+    }
+
+    func urlSession(_ session: URLSession,
+                    downloadTask: URLSessionDownloadTask,
+                    didFinishDownloadingTo location: URL) {
+        let suggested = downloadTask.response?.suggestedFilename
+            ?? "wo-pan-\(Int(Date().timeIntervalSince1970)).bin"
+        let directory = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("Downloads", isDirectory: true)
+        try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let target = directory.appendingPathComponent(suggested)
+        try? FileManager.default.removeItem(at: target)
+        do {
+            try FileManager.default.moveItem(at: location, to: target)
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                self.savedURL = target
+                self.progress = 1
+                self.running = false
+                self.statusText = "下载完成：\(suggested)（\(self.megabytes(self.receivedBytes))）"
+            }
+        } catch {
+            DispatchQueue.main.async { [weak self] in
+                self?.running = false
+                self?.statusText = "保存失败：\(error.localizedDescription)"
+            }
+        }
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        guard let error else { return }
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.running = false
+            let ns = error as NSError
+            var text = "失败：\(ns.localizedDescription)（code \(ns.code)）"
+            if ns.code == NSURLErrorCannotConnectToHost
+                || ns.code == NSURLErrorTimedOut
+                || ns.code == NSURLErrorNetworkConnectionLost {
+                text += "。网关可能不通，换一个再试"
+            }
+            self.statusText = text
+        }
+    }
+
+    private func megabytes(_ bytes: Int64) -> String {
+        String(format: "%.2f MB", Double(bytes) / 1_048_576)
     }
 }

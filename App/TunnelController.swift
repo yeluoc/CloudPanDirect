@@ -63,11 +63,11 @@ final class TunnelController: ObservableObject {
 
     func refresh() async {
         do {
-            let manager = try await loadOrCreateManager()
+            let manager = try await withTimeout(12, label: "读取 VPN 配置") { try await self.loadOrCreateManager() }
             self.manager = manager
             refreshStatus()
         } catch {
-            errorMessage = error.localizedDescription
+            errorMessage = describe(error)
         }
     }
 
@@ -75,12 +75,15 @@ final class TunnelController: ObservableObject {
         isBusy = true
         defer { isBusy = false }
         do {
-            let manager = try await loadOrCreateManager()
-            manager.isEnabled = true
-            try await manager.saveToPreferences()
-            try await manager.loadFromPreferences()
-            self.manager = manager
-            try manager.connection.startVPNTunnel()
+            _ = try await withTimeout(20, label: "建立 VPN 会话") {
+                let manager = try await self.loadOrCreateManager()
+                manager.isEnabled = true
+                try await manager.saveToPreferences()
+                try await manager.loadFromPreferences()
+                self.manager = manager
+                try manager.connection.startVPNTunnel()
+                return manager
+            }
             refreshStatus()
         } catch {
             errorMessage = describe(error)
@@ -90,6 +93,30 @@ final class TunnelController: ObservableObject {
     func stop() {
         manager?.connection.stopVPNTunnel()
         refreshStatus()
+    }
+
+    struct TunnelTimeoutError: LocalizedError {
+        let label: String
+        let seconds: Double
+        var errorDescription: String? { "\(label) 超过 \(Int(seconds)) 秒没有回应" }
+    }
+
+    /// 系统在「保存/读取 VPN 配置」这一步可能长时间不回调——尤其当扩展签名与描述文件对不上时。
+    /// 不设超时的话界面会永远转圈、按钮全灰，用户连「重装」都点不了。
+    private func withTimeout<T>(_ seconds: Double, label: String,
+                                operation: @escaping () async throws -> T) async throws -> T {
+        try await withThrowingTaskGroup(of: T.self) { group in
+            group.addTask { try await operation() }
+            group.addTask {
+                try await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000))
+                throw TunnelTimeoutError(label: label, seconds: seconds)
+            }
+            guard let result = try await group.next() else {
+                throw TunnelTimeoutError(label: label, seconds: seconds)
+            }
+            group.cancelAll()
+            return result
+        }
     }
 
     /// 保存配置文本；成功后同步刷新界面上的规则摘要。
@@ -137,28 +164,35 @@ final class TunnelController: ObservableObject {
         isBusy = true
         defer { isBusy = false }
         do {
-            let all = try await NETunnelProviderManager.loadAllFromPreferences()
-            var removed = 0
-            for manager in all {
-                guard let proto = manager.protocolConfiguration as? NETunnelProviderProtocol,
-                      proto.providerBundleIdentifier == TunnelConstants.providerBundleIdentifier else { continue }
-                try? await manager.removeFromPreferences()
-                removed += 1
-            }
-            self.manager = nil
-            refreshStatus()
-            let created = try await loadOrCreateManager()
-            self.manager = created
-            refreshStatus()
+            let removed = try await withTimeout(20, label: "重装 VPN 配置") { try await self.performReset() }
             errorMessage = "已删除 \(removed) 条旧配置并重新安装，重新连接试试"
         } catch {
             errorMessage = describe(error)
         }
     }
 
+    private func performReset() async throws -> Int {
+        let all = try await NETunnelProviderManager.loadAllFromPreferences()
+        var removed = 0
+        for manager in all {
+            guard let proto = manager.protocolConfiguration as? NETunnelProviderProtocol,
+                  proto.providerBundleIdentifier == TunnelConstants.providerBundleIdentifier else { continue }
+            try? await manager.removeFromPreferences()
+            removed += 1
+        }
+        self.manager = nil
+        refreshStatus()
+        let created = try await loadOrCreateManager()
+        self.manager = created
+        refreshStatus()
+        return removed
+    }
+
     private func loadOrCreateManager() async throws -> NETunnelProviderManager {
         try await purgeStaleManagersIfNeeded()
-        let managers = try await NEAppProxyProviderManager.loadAllFromPreferences()
+        let managers = try await withTimeout(10, label: "读取已有 VPN 配置") {
+            try await NEAppProxyProviderManager.loadAllFromPreferences()
+        }
         if let existing = managers.first(where: { manager in
             guard let proto = manager.protocolConfiguration as? NETunnelProviderProtocol else { return false }
             return proto.providerBundleIdentifier == TunnelConstants.providerBundleIdentifier
@@ -175,8 +209,10 @@ final class TunnelController: ObservableObject {
         manager.protocolConfiguration = proto
         manager.localizedDescription = config.name
         manager.isEnabled = true
-        try await manager.saveToPreferences()
-        try await manager.loadFromPreferences()
+        try await withTimeout(12, label: "保存 VPN 配置") {
+            try await manager.saveToPreferences()
+            try await manager.loadFromPreferences()
+        }
         return manager
     }
 
@@ -464,6 +500,9 @@ final class TunnelController: ObservableObject {
     /// 把 NEVPNError 的裸错误码翻成人话。
     private func describe(_ error: Error) -> String {
         let ns = error as NSError
+        if let timeout = error as? TunnelTimeoutError {
+            return "\(timeout.label) 超过 \(Int(timeout.seconds)) 秒没有回应：多半是扩展签名与描述文件对不上（app-proxy-provider 缺失时保存配置会卡住或被拒）。确认签名后点「重装 VPN 配置」。"
+        }
         if ns.domain == NEVPNErrorDomain {
             switch ns.code {
             case 1: return "配置无效：多半是扩展的描述文件没带 app-proxy-provider 能力，或系统里还留着旧的隧道配置。点「重装 VPN 配置」；仍报这句就是签名缺能力。"

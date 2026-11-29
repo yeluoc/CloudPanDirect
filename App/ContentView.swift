@@ -77,6 +77,15 @@ struct ContentView: View {
                     Button("重新读取配置") {
                         controller.reloadConfig()
                     }
+                    Button("重装 VPN 配置（删掉重建）") {
+                        Task { await controller.resetConfiguration() }
+                    }
+                    .disabled(controller.isBusy)
+                    if let text = controller.errorMessage {
+                        Text(text)
+                            .font(.footnote)
+                            .foregroundStyle(.orange)
+                    }
                 }
 
                 Section("免流出口") {

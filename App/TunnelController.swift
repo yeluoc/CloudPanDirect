@@ -67,7 +67,7 @@ final class TunnelController: ObservableObject {
             try await manager.saveToPreferences()
             try await manager.loadFromPreferences()
             self.manager = manager
-            manager.connection.startVPNTunnel()
+            try manager.connection.startVPNTunnel()
             refreshStatus()
         } catch {
             errorMessage = error.localizedDescription

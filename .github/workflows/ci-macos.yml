@@ -1,8 +1,0 @@
-name: ci-macos
-on:
-  workflow_dispatch:
-jobs:
-  probe:
-    runs-on: macos-15
-    steps:
-      - run: sw_vers; xcodebuild -version

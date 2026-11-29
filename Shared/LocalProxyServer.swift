@@ -248,6 +248,11 @@ final class ProxySession {
     private var exitReason = ""
     /// 上一次网关失败的具体原因（拒绝码 / 无响应 / 超时）。
     private var lastGatewayNote = ""
+    /// 网关应答单独缓冲：`pending` 里存着客户端自己的请求头，
+    /// 两个缓冲混在一起会把「客户端头」当成「网关应答」来解析（状态永远解析不出来）。
+    private var gatewayInbox = Data()
+    /// 走网关前已把客户端请求头从 `pending` 摘掉，回退直连时不能再按 head.byteCount 再切一次。
+    private var headTrimmedFromPending = false
     private let queue = DispatchQueue(label: "com.zaka.baidudirect.proxy.session")
 
     private var upstream: NWConnection?
@@ -376,6 +381,7 @@ final class ProxySession {
         case .gateway:
             let gatewayName = decision.gateway?.name ?? ""
             ProxyLog.info("\(label) \(destination.host):\(destination.port) → 云盘网关（\(gatewayName)）")
+            trimHeadFromPending(head)
             startGatewayAttempt(head: head, attempt: 0)
         case .rewrite:
             ProxyLog.info("\(label) \(destination.host):\(destination.port) → 改写 \(decision.authority)")
@@ -388,7 +394,15 @@ final class ProxySession {
 
     // MARK: - 免流网关
 
+    /// 把客户端请求头从 `pending` 摘掉，只留下头之后可能已经到达的字节（如管线化的 TLS 首包）。
+    private func trimHeadFromPending(_ head: HTTPRequestHead) {
+        guard !headTrimmedFromPending, pending.count >= head.byteCount else { return }
+        pending = Data(pending.dropFirst(head.byteCount))
+        headTrimmedFromPending = true
+    }
+
     private func startGatewayAttempt(head: HTTPRequestHead, attempt: Int) {
+        gatewayInbox.removeAll(keepingCapacity: true)
         guard let gateway, let selector else {
             exitReason = "网关未启用"
             ProxyLog.error("网关配置缺失，回退直连")
@@ -475,10 +489,10 @@ final class ProxySession {
         upstream.receive(minimumIncompleteLength: 1, maximumLength: 8 * 1024) { [weak self] data, _, isComplete, error in
             guard let self, !self.isClosed else { return }
             if let data, !data.isEmpty {
-                self.pending.append(data)
+                self.gatewayInbox.append(data)
             }
-            if let length = HTTPHeadParser.headerBlockLength(in: self.pending) {
-                let reply = self.pending.prefix(length)
+            if let length = HTTPHeadParser.headerBlockLength(in: self.gatewayInbox) {
+                let reply = self.gatewayInbox.prefix(length)
                 let status = GatewayHandshake.statusCode(in: reply)
                 if status == 200 {
                     self.selector?.markGood(endpoint)
@@ -495,7 +509,7 @@ final class ProxySession {
                 }
                 return
             }
-            if isComplete || error != nil || self.pending.count > 16 * 1024 {
+            if isComplete || error != nil || self.gatewayInbox.count > 16 * 1024 {
                 self.lastGatewayNote = "网关握手无响应"
                 ProxyLog.error("网关 \(endpoint.name) 握手无响应，换下一个")
                 self.cancelUpstream()
@@ -508,7 +522,9 @@ final class ProxySession {
 
     private func finishGatewayTunnel(consumedBytes: Int) {
         guard let upstream else { return }
-        let leftover = pending.dropFirst(consumedBytes)
+        let leftover = gatewayInbox.dropFirst(consumedBytes)
+        gatewayInbox.removeAll(keepingCapacity: false)
+        let clientLeftover = pending
         pending.removeAll(keepingCapacity: false)
         client.send(content: HTTPRewriter.connectEstablishedResponse, completion: .contentProcessed { [weak self] error in
             guard let self else { return }
@@ -517,6 +533,7 @@ final class ProxySession {
                 self.close()
                 return
             }
+            self.sendLeftover(clientLeftover, to: upstream)
             self.sendLeftover(Data(leftover), to: upstream)
         })
     }
@@ -597,7 +614,8 @@ final class ProxySession {
             }
         }())
 
-        let leftover = pending.dropFirst(head.byteCount)
+        let consumed = headTrimmedFromPending ? 0 : head.byteCount
+        let leftover = pending.dropFirst(consumed)
         pending.removeAll(keepingCapacity: false)
 
         if isConnect {

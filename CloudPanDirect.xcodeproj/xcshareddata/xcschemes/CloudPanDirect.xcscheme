@@ -20,20 +20,6 @@
                ReferencedContainer = "container:CloudPanDirect.xcodeproj">
             </BuildableReference>
          </BuildActionEntry>
-         <BuildActionEntry
-            buildForTesting = "YES"
-            buildForRunning = "YES"
-            buildForProfiling = "YES"
-            buildForArchiving = "YES"
-            buildForAnalyzing = "YES">
-            <BuildableReference
-               BuildableIdentifier = "primary"
-               BlueprintIdentifier = "3B349027366F684A61204B00"
-               BuildableName = "CloudPanDirectTunnel.appex"
-               BlueprintName = "CloudPanDirectTunnel"
-               ReferencedContainer = "container:CloudPanDirect.xcodeproj">
-            </BuildableReference>
-         </BuildActionEntry>
       </BuildActionEntries>
    </BuildAction>
    <TestAction

@@ -43,6 +43,8 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     private var routingEnabled = true
     /// 是否因「代理没被采纳」而自动回退过。
     private var autoReverted = false
+    /// 扩展自身的出网自检结果（接管路由时扩展的 socket 是否还能出去）。
+    private var extProbeText = "未测"
     private var watchdogTimer: DispatchSourceTimer?
 
     /// 启动阶段的看门狗：到点无论如何先让隧道就绪，避免扩展被系统判超时。
@@ -109,6 +111,9 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                 }
                 self.startPacketCounter()
                 self.startLeakWatchdog()
+                DispatchQueue.global().asyncAfter(deadline: .now() + 3) {
+                    self.probeOutbound()
+                }
                 self.logReady(proxyReady: ok)
                 finish.call(nil)
             }
@@ -137,6 +142,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             "settingsApplied": settingsApplied,
             "fullTunnel": routingEnabled,
             "autoReverted": autoReverted,
+            "extProbe": extProbeText,
             "webSynLeaked": webSynCount,
             "scope": scope.rawValue,
             "matchHosts": activeConfig.matchHosts,
@@ -291,6 +297,29 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     }
 
     // MARK: - 包计数与泄漏看门狗
+    /// 扩展自身的出网自检：接管路由后，扩展的 socket 是否还能出去。
+    /// 若这里失败而系统代理又没接到连接，说明扩展自己的连接也被吸进了隧道（环），
+    /// 那就是「一开就没网」的另一种成因，必须立刻回退。
+    private func probeOutbound() {
+        guard let url = URL(string: "https://www.baidu.com/") else { return }
+        var request = URLRequest(url: url)
+        request.httpMethod = "HEAD"
+        request.timeoutInterval = 8
+        let started = Date()
+        URLSession.shared.dataTask(with: request) { [weak self] _, response, error in
+            guard let self else { return }
+            let ms = Int(Date().timeIntervalSince(started) * 1000)
+            if let http = response as? HTTPURLResponse, error == nil {
+                self.extProbeText = "ok \(http.statusCode) \(ms)ms"
+                ProxyLog.info("SELFTEST 扩展出网：\(http.statusCode) \(ms)ms（扩展自己的连接没被吸进隧道）")
+            } else {
+                self.extProbeText = "fail " + (error?.localizedDescription ?? "无响应")
+                ProxyLog.error("SELFTEST 扩展出网失败：\(self.extProbeText)")
+                self.checkLeak(force: true)
+            }
+        }.resume()
+    }
+
 
     /// 接管路由后隧道里会收到包：正常情况下只该有 UDP 之类的边角流量，
     /// HTTP(S) 的 TCP 连接应该全部被系统交给代理。这里专门盯着发往 80/443 的 SYN。
@@ -319,15 +348,18 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         watchdogTimer = timer
     }
 
-    private func checkLeak() {
+    private func checkLeak(force: Bool = false) {
         guard routingEnabled, !autoReverted else { return }
         let connections = proxyServer?.connectionCount ?? 0
-        guard connections == 0 else { return }
-        guard webSynCount >= Self.leakSynThreshold else { return }
+        // 旧判据要求「代理 0 连接」，结果接管后 3 条连接进来了、32 个网页 SYN 还是落进隧道，
+        // 判据永远不成立，手机就一直是「半通半死」。改成看比例：泄漏显著多于代理连接就认输。
+        let leaked = webSynCount >= Self.leakSynThreshold
+        let dominated = webSynCount > max(2, connections * 3)
+        guard force || (leaked && dominated) else { return }
 
         autoReverted = true
         routingEnabled = false
-        ProxyLog.error("AUTO_REVERT 隧道里出现 \(webSynCount) 个发往网页端口的 TCP SYN，但代理 0 条连接：系统没采纳代理设置。已回退为不接管路由，设备照常上网（代理不生效）")
+        ProxyLog.error("AUTO_REVERT 隧道里出现 \(webSynCount) 个发往网页端口的 TCP SYN、代理只有 \(connections) 条连接：系统只把一部分流量交给了代理，其余全丢。已回退为不接管路由，设备照常上网（代理不生效）")
         applySettings(proxyHost: proxyAddressInUse) { error in
             if let error {
                 ProxyLog.error("回退设置下发失败：\(error.localizedDescription)")

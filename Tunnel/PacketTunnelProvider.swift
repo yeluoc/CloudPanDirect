@@ -38,7 +38,7 @@ final class AppProxyProvider: NEAppProxyProvider {
     /// 首包最多等这么久：要拿 SNI 判断走哪条出口。
     private static let peekTimeout: TimeInterval = 3
 
-    override func startProxy(options: [String: NSObject]?, completionHandler: @escaping (Error?) -> Void) {
+    override func startProxy(options: [String: Any]?, completionHandler: @escaping (Error?) -> Void) {
         config = ConfigStore.load()
         let issues = config.validationIssues()
         guard issues.isEmpty else {
@@ -185,13 +185,13 @@ final class AppProxyProvider: NEAppProxyProvider {
             return
         }
         let endpoint = ordered[index]
-        guard let port = NWEndpoint.Port(rawValue: UInt16(endpoint.port)) else {
+        guard let port = Network.NWEndpoint.Port(rawValue: UInt16(endpoint.port)) else {
             dialGateway(selector: selector, index: index + 1, flow: flow, target: target,
                         hostForConnect: hostForConnect, peeked: peeked)
             return
         }
         let started = Date()
-        let connection = NWConnection(host: NWEndpoint.Host(endpoint.host), port: port, using: .tcp)
+        let connection = NWConnection(host: Network.NWEndpoint.Host(endpoint.host), port: port, using: .tcp)
         let queue = DispatchQueue(label: "com.zaka.baidudirect.gw.\(index)")
 
         var finished = false
@@ -264,12 +264,12 @@ final class AppProxyProvider: NEAppProxyProvider {
     }
 
     private func dialDirect(_ flow: NEAppProxyTCPFlow, target: Target, peeked: Data, reason: String) {
-        guard let port = NWEndpoint.Port(rawValue: target.port) else {
+        guard let port = Network.NWEndpoint.Port(rawValue: target.port) else {
             fail(flow, "端口非法 \(target.port)")
             return
         }
         let started = Date()
-        let connection = NWConnection(host: NWEndpoint.Host(target.host), port: port, using: .tcp)
+        let connection = NWConnection(host: Network.NWEndpoint.Host(target.host), port: port, using: .tcp)
         let queue = DispatchQueue(label: "com.zaka.baidudirect.direct")
 
         var finished = false
@@ -371,6 +371,13 @@ final class AppProxyProvider: NEAppProxyProvider {
 
     // MARK: - UDP（原样透传）
 
+    private struct UDPTarget {
+        let host: String
+        let port: String
+        var hostEndpoint: NWHostEndpoint { NWHostEndpoint(hostname: host, port: port) }
+        var portValue: Network.NWEndpoint.Port { Network.NWEndpoint.Port(rawValue: UInt16(port) ?? 0) ?? .any }
+    }
+
     private func handleUDP(_ flow: NEAppProxyUDPFlow) {
         flow.open(withLocalEndpoint: nil) { [weak self] error in
             guard let self else { return }
@@ -378,11 +385,11 @@ final class AppProxyProvider: NEAppProxyProvider {
                 self.fail(flow, "UDP open 失败：\(error.localizedDescription)")
                 return
             }
-            self.pumpUDP(flow, connection: nil)
+            self.pumpUDP(flow, connection: nil, target: nil)
         }
     }
 
-    private func pumpUDP(_ flow: NEAppProxyUDPFlow, connection: NWConnection?) {
+    private func pumpUDP(_ flow: NEAppProxyUDPFlow, connection: NWConnection?, target: UDPTarget?) {
         flow.readDatagrams { [weak self] datagrams, endpoints, error in
             guard let self else { return }
             if let error {
@@ -390,39 +397,39 @@ final class AppProxyProvider: NEAppProxyProvider {
                 flow.closeReadWithError(nil)
                 return
             }
-            guard let datagrams, !datagrams.isEmpty, let endpoints, !endpoints.isEmpty else {
+            guard let datagrams, !datagrams.isEmpty,
+                  let endpoints, !endpoints.isEmpty,
+                  let first = endpoints.first as? NWHostEndpoint else {
                 flow.closeReadWithError(nil)
                 return
             }
-            let first = endpoints[0]
-            let connection = connection ?? self.udpConnection(to: first, flow: flow)
+            let resolved = target ?? UDPTarget(host: first.hostname, port: first.port)
+            let connection = connection ?? self.udpConnection(to: resolved, flow: flow)
             for (index, datagram) in datagrams.enumerated() {
-                let endpoint = endpoints.indices.contains(index) ? endpoints[index] : first
                 connection.send(content: datagram, contentContext: .defaultMessage, isComplete: true,
                                 completion: .contentProcessed { _ in
-                    if endpoint !== first {
-                        ProxyLog.error("UDP 多目标流：\(endpoint) 与 \(first) 不一致，已按首个目标发送")
+                    if index >= endpoints.count {
+                        ProxyLog.error("UDP 数据报多于目标地址，多余部分按首个目标发送")
                     }
                 })
             }
-            self.pumpUDP(flow, connection: connection)
+            self.pumpUDP(flow, connection: connection, target: resolved)
         }
     }
 
-    private func udpConnection(to endpoint: NWHostEndpoint, flow: NEAppProxyUDPFlow) -> NWConnection {
-        let port = NWEndpoint.Port(rawValue: UInt16(endpoint.port) ?? 0) ?? .any
-        let connection = NWConnection(host: NWEndpoint.Host(endpoint.hostname), port: port, using: .udp)
+    private func udpConnection(to target: UDPTarget, flow: NEAppProxyUDPFlow) -> NWConnection {
+        let connection = NWConnection(host: Network.NWEndpoint.Host(target.host), port: target.portValue, using: .udp)
         connection.stateUpdateHandler = { state in
             if case .failed(let error) = state {
                 ProxyLog.error("UDP 上游失败：\(error.localizedDescription)")
             }
         }
         connection.start(queue: DispatchQueue(label: "com.zaka.baidudirect.udp"))
-        pumpUDPBack(connection, flow: flow, endpoint: endpoint)
+        pumpUDPBack(connection, flow: flow, target: target)
         return connection
     }
 
-    private func pumpUDPBack(_ connection: NWConnection, flow: NEAppProxyUDPFlow, endpoint: NWHostEndpoint) {
+    private func pumpUDPBack(_ connection: NWConnection, flow: NEAppProxyUDPFlow, target: UDPTarget) {
         connection.receiveMessage { [weak self] data, _, _, error in
             guard let self else { return }
             if let error {
@@ -430,11 +437,11 @@ final class AppProxyProvider: NEAppProxyProvider {
                 return
             }
             if let data, !data.isEmpty {
-                flow.writeDatagrams([data], sentBy: [endpoint]) { _ in
-                    self.pumpUDPBack(connection, flow: flow, endpoint: endpoint)
+                flow.writeDatagrams([data], sentBy: [target.hostEndpoint]) { _ in
+                    self.pumpUDPBack(connection, flow: flow, target: target)
                 }
             } else {
-                self.pumpUDPBack(connection, flow: flow, endpoint: endpoint)
+                self.pumpUDPBack(connection, flow: flow, target: target)
             }
         }
     }
@@ -497,7 +504,7 @@ final class AppProxyProvider: NEAppProxyProvider {
         let port: UInt16
     }
 
-    static func endpoint(of endpoint: NWEndpoint) -> Target {
+    static func endpoint(of endpoint: Network.NWEndpoint) -> Target {
         switch endpoint {
         case .hostPort(let host, let port):
             let hostText: String

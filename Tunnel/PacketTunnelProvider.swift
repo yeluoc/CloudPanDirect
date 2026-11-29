@@ -18,27 +18,41 @@ enum TunnelError: LocalizedError {
 /// 2. 启动本地 HTTP/HTTPS 代理（规则改写与免流网关握手都在这里发生）；
 /// 3. 向系统申请隧道网络设置，把代理与 DNS 一并下发给系统。
 ///
-/// 两条硬规则：
-/// - **永不接管 IP 路由**（`includedRoutes` 空、默认路由收进 `excludedRoutes`）。
-///   扩展里没有用户态 TCP/IP 栈，接管只会把包丢进黑洞，还会连带把扩展自己的
-///   上游连接一起吸进去，表现就是「一开就全网没网」。
-/// - **`startTunnel` 必须尽快回调**。iOS 对扩展启动有时间上限，超时会被直接杀掉，
-///   App 侧看到的就是「隧道未连接或扩展未响应」。所以代理没起来、设置下发失败都
-///   不能让回调悬空；外部再挂一个看门狗兜底。
+/// v20 的两条硬结论（都是被真机截图逼出来的）：
+/// - **代理设置只对「走隧道」的流量生效**。`NEProxySettings` 挂在隧道路径上，
+///   `includedRoutes` 为空时流量根本不走隧道，系统就不会去看这份代理配置——
+///   表现就是设置下发成功、代理连接数永远 0、日志永远空。所以必须接管默认路由。
+/// - **接管默认路由就必须守住代理**：TCP 全交给本地代理（127.0.0.1），
+///   凡是绕过代理跑进隧道的 HTTP(S) SYN，都是会被丢掉的包（黑洞信号）。
+///   扩展里没有用户态 TCP/IP 栈，所以挂一个泄漏看门狗：一旦发现隧道里出现发往
+///   80/443 的 TCP SYN、而代理一条连接都没收到，就立刻回退成「不接管路由」，
+///   让设备照常上网，并把这件事写进诊断。
 final class PacketTunnelProvider: NEPacketTunnelProvider {
 
     private var proxyServer: LocalProxyServer?
     private var activeConfig: ProxyConfig = .fallback
     private var packetCount = 0
+    private var webSynCount = 0
     private var settingsApplied = false
     private var lastErrorText: String?
     private var scope: ProxyScope = .matched
     private var proxyAddressInUse = TunnelConstants.listenHost
     private var gatewayPolicy: GatewayPolicy?
     private var addressMode: ProxyAddressMode = .loopback
+    /// 是否正在接管默认路由。看门狗回退后置 false。
+    private var routingEnabled = true
+    /// 是否因「代理没被采纳」而自动回退过。
+    private var autoReverted = false
+    private var watchdogTimer: DispatchSourceTimer?
 
     /// 启动阶段的看门狗：到点无论如何先让隧道就绪，避免扩展被系统判超时。
     private static let startupDeadline: TimeInterval = 6
+    /// 泄漏看门狗的检查周期。
+    private static let leakCheckInterval: TimeInterval = 3
+    /// 判定的容忍度：给代理一点时间收连接，别抢跑。
+    private static let leakGraceSeconds: TimeInterval = 5
+    /// 隧道里出现多少个「发往网页端口」的 SYN 才算代理没被采纳。
+    private static let leakSynThreshold = 2
 
     override func startTunnel(options: [String: NSObject]?, completionHandler: @escaping (Error?) -> Void) {
         let finish = CompletionOnce(completionHandler)
@@ -68,6 +82,10 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         let server = LocalProxyServer(config: config, gateway: gatewayPolicy, gatewayForAll: scope == .all)
         proxyServer = server
 
+        // 代理地址固定用 127.0.0.1：loopback 不参与路由，任何时刻都能连上；
+        // 隧道地址 198.18.0.1 在接管默认路由后反而会被路由进隧道，投递不到监听端口。
+        addressMode = .loopback
+
         server.start { [weak self] ok in
             guard let self else {
                 watchdog.cancel()
@@ -78,9 +96,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                 self.lastErrorText = "本地代理端口 \(TunnelConstants.listenPort) 未就绪"
                 ProxyLog.error("本地代理未就绪，隧道照常启动，稍后可重连再试")
             }
-
-            self.addressMode = self.addressModeFromProvider
-        self.applySettings(proxyHost: self.addressMode.proxyHost) { error in
+            self.applySettings(proxyHost: TunnelConstants.listenHost) { error in
                 watchdog.cancel()
                 if error == nil {
                     self.warmUpGateway()
@@ -92,36 +108,17 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                     return
                 }
                 self.startPacketCounter()
+                self.startLeakWatchdog()
                 self.logReady(proxyReady: ok)
                 finish.call(nil)
-
-                // 启动完成后再绑定隧道地址：tunnel 模式下代理就指着它，绑不上必须回退 loopback 重下发。
-                server.bindTunnelAddress { alt in
-                    switch (self.addressMode, alt) {
-                    case (.tunnel, true):
-                        ProxyLog.info("代理地址 \(TunnelConstants.tunnelAddress) 已就绪，路由含该地址 /32")
-                    case (.tunnel, false):
-                        ProxyLog.error("隧道地址绑定失败，回退 \(TunnelConstants.listenHost) 并重下发设置")
-                        self.addressMode = .loopback
-                        self.applySettings(proxyHost: TunnelConstants.listenHost) { fallbackError in
-                            if let fallbackError {
-                                ProxyLog.error("回退下发也失败：\(fallbackError.localizedDescription)")
-                            } else {
-                                ProxyLog.info("已回退 \(TunnelConstants.listenHost):\(TunnelConstants.listenPort)")
-                            }
-                        }
-                    case (.loopback, true):
-                        ProxyLog.info("隧道地址 \(TunnelConstants.tunnelAddress) 可监听（当前设置用 \(TunnelConstants.listenHost)）")
-                    case (.loopback, false):
-                        ProxyLog.info("隧道地址 \(TunnelConstants.tunnelAddress) 不可监听，保持 \(TunnelConstants.listenHost)")
-                    }
-                }
             }
         }
     }
 
     override func stopTunnel(with reason: NEProviderStopReason, completionHandler: @escaping () -> Void) {
         ProxyLog.info("隧道停止，原因：\(reason.rawValue)")
+        watchdogTimer?.cancel()
+        watchdogTimer = nil
         proxyServer?.stop()
         proxyServer = nil
         completionHandler()
@@ -138,7 +135,9 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             "packetCount": packetCount,
             "proxyConnections": proxyServer?.connectionCount ?? 0,
             "settingsApplied": settingsApplied,
-            "fullTunnel": false,
+            "fullTunnel": routingEnabled,
+            "autoReverted": autoReverted,
+            "webSynLeaked": webSynCount,
             "scope": scope.rawValue,
             "matchHosts": activeConfig.matchHosts,
             "boundHosts": proxyServer?.boundHosts ?? [],
@@ -208,26 +207,25 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
 
     // MARK: - 隧道网络设置
 
-    /// 路由永远不接管：`includedRoutes` 空、`excludedRoutes` 收掉默认路由。
-    /// 代理设置单独下发，作用范围由 `scope` 决定。
+    /// 接管默认路由 + 全域名代理。差别只在「哪些 CONNECT 交给免流网关」由 `scope` 决定：
+    /// `.all` 全走网关，`.matched` 只有规则域名走网关、其余由代理直连。
     private func makeNetworkSettings(config: ProxyConfig,
                                      scope: ProxyScope,
                                      proxyHost: String,
-                                     mode: ProxyAddressMode) -> NETunnelNetworkSettings {
+                                     routing: Bool) -> NETunnelNetworkSettings {
         let settings = NEPacketTunnelNetworkSettings(tunnelRemoteAddress: TunnelConstants.tunnelAddress)
 
         let ipv4 = NEIPv4Settings(addresses: [TunnelConstants.tunnelAddress], subnetMasks: ["255.255.0.0"])
-        switch mode {
-        case .loopback:
-            ipv4.includedRoutes = []
-        case .tunnel:
-            // 只把代理自身的地址纳入隧道，其它流量一律不进：
-            // 系统只有在「目标属于隧道路由」时才会把这份 proxySettings 应用到连接上，
-            // 而发往接口地址的包由内核本地投递，不会进 packetFlow，也就不会形成黑洞。
-            ipv4.includedRoutes = [NEIPv4Route(destinationAddress: TunnelConstants.tunnelAddress,
+        if routing {
+            // 关键：代理设置挂在隧道路径上，不接管路由就永远收不到连接。
+            ipv4.includedRoutes = [NEIPv4Route.default()]
+            // DNS 单独排除：UDP 查询没法经代理转出去，留在隧道里会被丢掉。
+            ipv4.excludedRoutes = [NEIPv4Route(destinationAddress: config.core.dns.server,
                                               subnetMask: "255.255.255.255")]
+        } else {
+            ipv4.includedRoutes = []
+            ipv4.excludedRoutes = [NEIPv4Route.default()]
         }
-        ipv4.excludedRoutes = [NEIPv4Route.default()]
         settings.ipv4Settings = ipv4
 
         settings.dnsSettings = NEDNSSettings(servers: [config.core.dns.server])
@@ -239,24 +237,19 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         proxy.httpsEnabled = true
         proxy.httpsServer = NEProxyServer(address: proxyHost, port: Int(TunnelConstants.listenPort))
         proxy.exceptionList = ["localhost", "127.0.0.1", "*.local"]
-
-        switch scope {
-        case .all:
-            // 关键：matchDomains 保持 nil（= 所有域名都走代理）。
-            // 早先赋的是空数组，按 Apple 文档那是「没有任何域名匹配」，
-            // 于是系统代理形同虚设：请求成功、扩展一条连接都收不到（22:20 截图就是这个现象）。
-            break
-        case .matched:
-            // 只把规则点名的域名交给代理；空列表时同样留空，代理层对未命中请求直连透传。
-            proxy.matchDomains = config.matchHosts
-        }
+        // 两种范围都代理全部域名（matchDomains 保持 nil）。早期把它设成空数组，
+        // 按 Apple 文档那是「没有任何域名匹配」，等于把代理关掉了。
+        _ = scope
         settings.proxySettings = proxy
 
         return settings
     }
 
     private func applySettings(proxyHost: String, completion: @escaping (Error?) -> Void) {
-        let settings = makeNetworkSettings(config: activeConfig, scope: scope, proxyHost: proxyHost, mode: addressMode)
+        let settings = makeNetworkSettings(config: activeConfig,
+                                           scope: scope,
+                                           proxyHost: proxyHost,
+                                           routing: routingEnabled)
         setTunnelNetworkSettings(settings) { error in
             if error == nil {
                 self.proxyAddressInUse = proxyHost
@@ -272,7 +265,8 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
 
     private func logReady(proxyReady: Bool) {
         let gatewayText = gatewayPolicy.map { "\($0.name)/\($0.servers.count)个网关" } ?? "未启用"
-        ProxyLog.info("隧道就绪：代理=\(proxyAddressInUse):\(TunnelConstants.listenPort)（\(proxyReady ? "已监听" : "未就绪"))，走法=\(addressMode.rawValue)，范围=\(scope.displayName)，DNS=\(activeConfig.core.dns.server)，改写域名=\(activeConfig.matchHosts.joined(separator: ","))，免流出口=\(gatewayText)")
+        let routeText = routingEnabled ? "接管默认路由" : "不接管路由"
+        ProxyLog.info("隧道就绪：代理=\(proxyAddressInUse):\(TunnelConstants.listenPort)（\(proxyReady ? "已监听" : "未就绪"))，\(routeText)，范围=\(scope.displayName)，DNS=\(activeConfig.core.dns.server)，改写域名=\(activeConfig.matchHosts.joined(separator: ","))，免流出口=\(gatewayText)")
     }
 
     /// 代理范围由 App 写进 providerConfiguration；兼容 v4 的旧布尔键。
@@ -287,16 +281,6 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         return .matched
     }
 
-    /// 代理地址走法，由 App 写进 providerConfiguration，默认 loopback。
-    private var addressModeFromProvider: ProxyAddressMode {
-        let dict = (protocolConfiguration as? NETunnelProviderProtocol)?.providerConfiguration
-        if let raw = dict?[TunnelConstants.proxyAddressModeKey],
-           let value = ProxyAddressMode.decode(raw) {
-            return value
-        }
-        return .loopback
-    }
-
     /// 是否启用免流网关，由 App 写进 providerConfiguration，默认开。
     private var gatewayEnabledFromProvider: Bool {
         let dict = (protocolConfiguration as? NETunnelProviderProtocol)?.providerConfiguration
@@ -306,17 +290,68 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         return true
     }
 
-    /// 兜底计数：正常情况下永远是 0（没有任何路由进隧道）。
-    /// 一旦非 0，说明有别的东西把流量塞进了隧道，那才是断网的来源。
+    // MARK: - 包计数与泄漏看门狗
+
+    /// 接管路由后隧道里会收到包：正常情况下只该有 UDP 之类的边角流量，
+    /// HTTP(S) 的 TCP 连接应该全部被系统交给代理。这里专门盯着发往 80/443 的 SYN。
     private func startPacketCounter() {
         packetFlow.readPackets { [weak self] packets, _ in
             guard let self else { return }
             self.packetCount += packets.count
-            if self.packetCount <= 200 {
-                ProxyLog.error("隧道收到 \(self.packetCount) 个 IP 包：路由本不该接管流量")
+            for packet in packets where Self.isWebSyn(packet) {
+                self.webSynCount += 1
             }
             self.startPacketCounter()
         }
+    }
+
+    private func startLeakWatchdog() {
+        watchdogTimer?.cancel()
+        let started = Date()
+        let timer = DispatchSource.makeTimerSource(queue: DispatchQueue(label: "com.zaka.baidudirect.leakwatch"))
+        timer.schedule(deadline: .now() + Self.leakCheckInterval, repeating: Self.leakCheckInterval)
+        timer.setEventHandler { [weak self] in
+            guard let self else { return }
+            guard Date().timeIntervalSince(started) >= Self.leakGraceSeconds else { return }
+            self.checkLeak()
+        }
+        timer.resume()
+        watchdogTimer = timer
+    }
+
+    private func checkLeak() {
+        guard routingEnabled, !autoReverted else { return }
+        let connections = proxyServer?.connectionCount ?? 0
+        guard connections == 0 else { return }
+        guard webSynCount >= Self.leakSynThreshold else { return }
+
+        autoReverted = true
+        routingEnabled = false
+        ProxyLog.error("AUTO_REVERT 隧道里出现 \(webSynCount) 个发往网页端口的 TCP SYN，但代理 0 条连接：系统没采纳代理设置。已回退为不接管路由，设备照常上网（代理不生效）")
+        applySettings(proxyHost: proxyAddressInUse) { error in
+            if let error {
+                ProxyLog.error("回退设置下发失败：\(error.localizedDescription)")
+            } else {
+                ProxyLog.info("已回退：不再接管路由，代理仍是 \(self.proxyAddressInUse):\(TunnelConstants.listenPort)")
+            }
+        }
+    }
+
+    /// 判断一个 IPv4 包是不是「发往 80/443 的 TCP SYN」——那是本该被代理接走的连接。
+    static func isWebSyn(_ packet: Data) -> Bool {
+        guard packet.count >= 40 else { return false }
+        let bytes = [UInt8](packet.prefix(40))
+        guard bytes[0] >> 4 == 4 else { return false }
+        let headerLength = Int(bytes[0] & 0x0F) * 4
+        guard headerLength >= 20, bytes.count >= headerLength + 20 else { return false }
+        guard bytes[9] == 6 else { return false }           // TCP
+        let tcpOffset = headerLength
+        let destinationPort = Int(bytes[tcpOffset + 2]) << 8 | Int(bytes[tcpOffset + 3])
+        guard destinationPort == 443 || destinationPort == 80 else { return false }
+        let flags = bytes[tcpOffset + 13]
+        let syn = flags & 0x02 != 0
+        let ack = flags & 0x10 != 0
+        return syn && !ack
     }
 }
 

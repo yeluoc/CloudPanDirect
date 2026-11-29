@@ -35,6 +35,8 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     private var webSynCount = 0
     /// 隧道里收到的 UDP 包数，用来解释「App 下载/语音没网」。
     private var udpPacketCount = 0
+    /// 用户态转发器：接管默认路由后，非系统代理的流量交给它，不再丢。
+    private var forwarder: USForwarder?
     private var settingsApplied = false
     private var lastErrorText: String?
     private var scope: ProxyScope = .matched
@@ -116,6 +118,12 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                     finish.call(error)
                     return
                 }
+                let forwarder = USForwarder { [weak self] packets in
+                    guard let self, !packets.isEmpty else { return }
+                    self.packetFlow.writePackets(packets, withProtocols: packets.map { _ in NSNumber(value: AF_INET) })
+                }
+                forwarder.start()
+                self.forwarder = forwarder
                 self.startPacketCounter()
                 self.startLeakWatchdog()
                 DispatchQueue.global().asyncAfter(deadline: .now() + 3) {
@@ -139,6 +147,8 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         watchdogTimer = nil
         proxyServer?.stop()
         proxyServer = nil
+        forwarder?.stop()
+        forwarder = nil
         completionHandler()
     }
 
@@ -162,6 +172,9 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             "gatewayExits": proxyServer?.gatewayExitsText ?? "未就绪",
             "webSynLeaked": webSynCount,
             "udpPackets": udpPacketCount,
+            "usTcp": forwarder?.tcpOpened ?? 0,
+            "usUdp": forwarder?.udpForwarded ?? 0,
+            "usDropped": forwarder?.dropped ?? 0,
             "scope": scope.rawValue,
             "matchHosts": activeConfig.matchHosts,
             "boundHosts": proxyServer?.boundHosts ?? [],
@@ -491,6 +504,8 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                 if Self.isWebSyn(packet) { self.webSynCount += 1 }
                 if Self.isUDP(packet) { self.udpPacketCount += 1 }
             }
+            // 关键：以前这里只计数不处理，进隧道的包就被丢掉了。现在交给用户态栈转发。
+            self.forwarder?.handle(packets)
             self.startPacketCounter()
         }
     }
@@ -578,5 +593,598 @@ final class CompletionOnce {
         done = true
         lock.unlock()
         handler(error)
+    }
+}
+// MARK: - 用户态 TCP/IP 转发（v35）
+//
+// packet tunnel 只会读包/写包：不接管路由 → 系统代理不生效；接管路由 → 非代理流量被丢（无用户态栈）。
+// 这里补上缺的那一层，最小可用实现：
+//   TCP：扩展作为「对端」完成三次握手，载荷交给扩展自己的 socket 转发，回程数据重新封装成 TCP 段写回隧道；
+//        带基本重传、乱序丢弃与空闲回收。
+//   UDP：每个（目标 IP, 目标端口）一条 UDP socket，双向转发数据报（QUIC / 语音 / P2P 都在这类）。
+// 扩展自己的出网不经过本隧道（已由「扩展出网」自检证实），所以不会再打成环。
+
+enum USProto {
+    static let icmp: UInt8 = 1
+    static let tcp: UInt8 = 6
+    static let udp: UInt8 = 17
+}
+
+enum USFlag {
+    static let fin: UInt8 = 0x01
+    static let syn: UInt8 = 0x02
+    static let rst: UInt8 = 0x04
+    static let psh: UInt8 = 0x08
+    static let ack: UInt8 = 0x10
+}
+
+/// 一个 IPv4 包的解析结果。
+struct USIPv4 {
+    let src: [UInt8]
+    let dst: [UInt8]
+    let proto: UInt8
+    let payload: [UInt8]
+}
+
+enum USIP {
+
+    static func parse(_ data: Data) -> USIPv4? {
+        let bytes = [UInt8](data)
+        guard bytes.count >= 20, bytes[0] >> 4 == 4 else { return nil }
+        let headerLength = Int(bytes[0] & 0x0F) * 4
+        guard headerLength >= 20, bytes.count >= headerLength else { return nil }
+        let totalLength = Int(bytes[2]) << 8 | Int(bytes[3])
+        let end = min(bytes.count, totalLength == 0 ? bytes.count : totalLength)
+        guard end >= headerLength else { return nil }
+        let src = Array(bytes[12..<16])
+        let dst = Array(bytes[16..<20])
+        let proto = bytes[9]
+        let payload = Array(bytes[headerLength..<end])
+        return USIPv4(src: src, dst: dst, proto: proto, payload: payload)
+    }
+
+    static func build(src: [UInt8], dst: [UInt8], proto: UInt8, payload: [UInt8]) -> Data {
+        var header: [UInt8] = [0x45, 0x00]
+        let total = 20 + payload.count
+        header.append(UInt8((total >> 8) & 0xFF))
+        header.append(UInt8(total & 0xFF))
+        header.append(contentsOf: [0x00, 0x00])          // identification
+        header.append(contentsOf: [0x40, 0x00])          // don't fragment
+        header.append(64)                                 // ttl
+        header.append(proto)
+        header.append(contentsOf: [0x00, 0x00])          // checksum 占位
+        header.append(contentsOf: src)
+        header.append(contentsOf: dst)
+        var sum = checksum(header)
+        header[10] = UInt8((sum >> 8) & 0xFF)
+        header[11] = UInt8(sum & 0xFF)
+        _ = sum
+        return Data(header + payload)
+    }
+
+    /// 16 位反码和（用于 IP 头与 TCP/UDP 校验和）。
+    static func checksum(_ bytes: [UInt8]) -> UInt16 {
+        var sum: UInt32 = 0
+        var index = 0
+        while index + 1 < bytes.count {
+            sum += UInt32(bytes[index]) << 8 | UInt32(bytes[index + 1])
+            index += 2
+        }
+        if index < bytes.count {
+            sum += UInt32(bytes[index]) << 8
+        }
+        while sum >> 16 != 0 {
+            sum = (sum & 0xFFFF) + (sum >> 16)
+        }
+        return UInt16(~sum & 0xFFFF)
+    }
+}
+
+struct USTCP {
+    let srcPort: UInt16
+    let dstPort: UInt16
+    let seq: UInt32
+    let ack: UInt32
+    let flags: UInt8
+    let window: UInt16
+    let payload: [UInt8]
+
+    static func parse(_ payload: [UInt8]) -> USTCP? {
+        guard payload.count >= 20 else { return nil }
+        let dataOffset = Int((payload[12] >> 4) & 0x0F) * 4
+        guard dataOffset >= 20, payload.count >= dataOffset else { return nil }
+        func be16(_ index: Int) -> UInt16 { UInt16(payload[index]) << 8 | UInt16(payload[index + 1]) }
+        func be32(_ index: Int) -> UInt32 {
+            (UInt32(payload[index]) << 24) | (UInt32(payload[index + 1]) << 16)
+                | (UInt32(payload[index + 2]) << 8) | UInt32(payload[index + 3])
+        }
+        return USTCP(srcPort: be16(0),
+                     dstPort: be16(2),
+                     seq: be32(4),
+                     ack: be32(8),
+                     flags: payload[13],
+                     window: be16(14),
+                     payload: Array(payload[dataOffset...]))
+    }
+
+    /// 组一个 TCP 段（含校验和）。
+    static func build(src: [UInt8], srcPort: UInt16, dst: [UInt8], dstPort: UInt16,
+                      seq: UInt32, ack: UInt32, flags: UInt8,
+                      window: UInt16 = 65535, payload: [UInt8] = []) -> [UInt8] {
+        var header: [UInt8] = []
+        header.append(UInt8((srcPort >> 8) & 0xFF)); header.append(UInt8(srcPort & 0xFF))
+        header.append(UInt8((dstPort >> 8) & 0xFF)); header.append(UInt8(dstPort & 0xFF))
+        header.append(UInt8((seq >> 24) & 0xFF)); header.append(UInt8((seq >> 16) & 0xFF))
+        header.append(UInt8((seq >> 8) & 0xFF)); header.append(UInt8(seq & 0xFF))
+        header.append(UInt8((ack >> 24) & 0xFF)); header.append(UInt8((ack >> 16) & 0xFF))
+        header.append(UInt8((ack >> 8) & 0xFF)); header.append(UInt8(ack & 0xFF))
+        header.append(0x50)                     // data offset 5，无选项
+        header.append(flags)
+        header.append(UInt8((window >> 8) & 0xFF)); header.append(UInt8(window & 0xFF))
+        header.append(contentsOf: [0x00, 0x00])  // checksum 占位
+        header.append(contentsOf: [0x00, 0x00])  // urgent pointer
+
+        // 校验和要用伪首部：源 IP、目的 IP、0、协议号、TCP 长度
+        var pseudo: [UInt8] = src + dst
+        pseudo.append(0)
+        pseudo.append(USProto.tcp)
+        let tcpLength = header.count + payload.count
+        pseudo.append(UInt8((tcpLength >> 8) & 0xFF))
+        pseudo.append(UInt8(tcpLength & 0xFF))
+
+        let sum = USIP.checksum(pseudo + header + payload)
+        var segment = header
+        segment[16] = UInt8((sum >> 8) & 0xFF)
+        segment[17] = UInt8(sum & 0xFF)
+        return segment + payload
+    }
+}
+
+struct USUDP {
+    let srcPort: UInt16
+    let dstPort: UInt16
+    let payload: [UInt8]
+
+    static func parse(_ payload: [UInt8]) -> USUDP? {
+        guard payload.count >= 8 else { return nil }
+        func be16(_ index: Int) -> UInt16 { UInt16(payload[index]) << 8 | UInt16(payload[index + 1]) }
+        let length = Int(be16(4))
+        let end = length >= 8 ? min(payload.count, length) : payload.count
+        return USUDP(srcPort: be16(0), dstPort: be16(2), payload: Array(payload[8..<end]))
+    }
+
+    static func build(src: [UInt8], srcPort: UInt16, dst: [UInt8], dstPort: UInt16, payload: [UInt8]) -> [UInt8] {
+        let length = 8 + payload.count
+        var header: [UInt8] = []
+        header.append(UInt8((srcPort >> 8) & 0xFF)); header.append(UInt8(srcPort & 0xFF))
+        header.append(UInt8((dstPort >> 8) & 0xFF)); header.append(UInt8(dstPort & 0xFF))
+        header.append(UInt8((length >> 8) & 0xFF)); header.append(UInt8(length & 0xFF))
+        header.append(contentsOf: [0x00, 0x00])   // 校验和置 0（IPv4 允许）
+        return header + payload
+    }
+}
+
+private func usDescription(_ ip: [UInt8]) -> String {
+    ip.map(String.init).joined(separator: ".")
+}
+
+private func usRandomSequence() -> UInt32 {
+    UInt32.random(in: 1_000_000...4_000_000_000)
+}
+
+/// 一条被接管的 TCP 连接：我们扮演对端，客户端是我们 LAN 侧的真实 App。
+final class USTCPSession {
+    let key: String
+    let clientIP: [UInt8]
+    let clientPort: UInt16
+    let targetIP: [UInt8]
+    let targetPort: UInt16
+
+    var clientNext: UInt32            // 期望从客户端收到的下一个序号
+    var ourNext: UInt32               // 我们下一个要发出去的序号
+    let ourISN: UInt32
+
+    var connection: NWConnection?
+    var ready = false
+    var ourFinSent = false
+    var clientFinReceived = false
+    var closed = false
+    var startedAt = Date()
+    var lastActive = Date()
+    var pendingToUpstream: [Data] = []
+    var unacked: [(seq: UInt32, bytes: [UInt8], at: Date, tries: Int)] = []
+
+    init(key: String, clientIP: [UInt8], clientPort: UInt16, targetIP: [UInt8], targetPort: UInt16, clientSequence: UInt32) {
+        self.key = key
+        self.clientIP = clientIP
+        self.clientPort = clientPort
+        self.targetIP = targetIP
+        self.targetPort = targetPort
+        self.clientNext = clientSequence &+ 1
+        self.ourISN = usRandomSequence()
+        self.ourNext = ourISN &+ 1
+    }
+}
+
+/// 一条被接管的 UDP 流。
+final class USUDPFlow {
+    let key: String
+    let clientIP: [UInt8]
+    let clientPort: UInt16
+    let targetIP: [UInt8]
+    let targetPort: UInt16
+    var connection: NWConnection?
+    var ready = false
+    var lastActive = Date()
+    var pending: [[UInt8]] = []
+
+    init(key: String, clientIP: [UInt8], clientPort: UInt16, targetIP: [UInt8], targetPort: UInt16) {
+        self.key = key
+        self.clientIP = clientIP
+        self.clientPort = clientPort
+        self.targetIP = targetIP
+        self.targetPort = targetPort
+    }
+}
+
+/// 用户态转发器：解包 → 交给 socket → 回包写回隧道。
+final class USForwarder {
+
+    private let queue = DispatchQueue(label: "com.zaka.baidudirect.usstack")
+    private let write: ([Data]) -> Void
+    private var tcpSessions: [String: USTCPSession] = [:]
+    private var udpFlows: [String: USUDPFlow] = [:]
+    private var timer: DispatchSourceTimer?
+
+    private static let maxSegment = 1400
+    private static let tcpIdle: TimeInterval = 180
+    private static let udpIdle: TimeInterval = 60
+    private static let retransmitAfter: TimeInterval = 0.6
+    private static let maxRetries = 6
+
+    private(set) var tcpOpened = 0
+    private(set) var udpForwarded = 0
+    private(set) var dropped = 0
+
+    init(write: @escaping ([Data]) -> Void) {
+        self.write = write
+    }
+
+    func start() {
+        queue.async {
+            let timer = DispatchSource.makeTimerSource(queue: self.queue)
+            timer.schedule(deadline: .now() + 0.25, repeating: 0.25)
+            timer.setEventHandler { [weak self] in self?.tick() }
+            timer.resume()
+            self.timer = timer
+        }
+    }
+
+    func stop() {
+        queue.async {
+            self.timer?.cancel()
+            self.timer = nil
+            for session in self.tcpSessions.values { session.connection?.cancel() }
+            for flow in self.udpFlows.values { flow.connection?.cancel() }
+            self.tcpSessions.removeAll()
+            self.udpFlows.removeAll()
+        }
+    }
+
+    func handle(_ packets: [Data]) {
+        queue.async {
+            for packet in packets { self.handleOne(packet) }
+        }
+    }
+
+    private func handleOne(_ packet: Data) {
+        guard let ip = USIP.parse(packet) else { dropped += 1; return }
+        switch ip.proto {
+        case USProto.tcp:
+            handleTCP(ip)
+        case USProto.udp:
+            handleUDP(ip)
+        default:
+            dropped += 1
+        }
+    }
+
+    // MARK: TCP
+
+    private func handleTCP(_ ip: USIPv4) {
+        guard let tcp = USTCP.parse(ip.payload) else { dropped += 1; return }
+        let key = "\(usDescription(ip.src)):\(tcp.srcPort)>\(usDescription(ip.dst)):\(tcp.dstPort)"
+
+        if tcp.flags & USFlag.rst != 0 {
+            if let session = tcpSessions[key] {
+                teardown(session)
+            }
+            return
+        }
+
+        if tcp.flags & USFlag.syn != 0 && tcp.flags & USFlag.ack == 0 {
+            if let existing = tcpSessions[key] {
+                // 客户端在重传 SYN：把 SYN-ACK 再发一次
+                emitTCP(session: existing, flags: USFlag.syn | USFlag.ack,
+                        seq: existing.ourISN, ack: existing.clientNext, payload: [])
+                return
+            }
+            let session = USTCPSession(key: key,
+                                       clientIP: ip.src,
+                                       clientPort: tcp.srcPort,
+                                       targetIP: ip.dst,
+                                       targetPort: tcp.dstPort,
+                                       clientSequence: tcp.seq)
+            tcpSessions[key] = session
+            tcpOpened += 1
+            ProxyLog.info("US TCP \(key) 接管：SYN 已回应，开始连目标")
+            emitTCP(session: session, flags: USFlag.syn | USFlag.ack,
+                    seq: session.ourISN, ack: session.clientNext, payload: [])
+            connectUpstream(session)
+            return
+        }
+
+        guard let session = tcpSessions[key] else {
+            // 不认识的段：回 RST，免得客户端一直重传
+            emitTCPSegment(src: ip.dst, srcPort: tcp.dstPort, dst: ip.src, dstPort: tcp.srcPort,
+                           seq: tcp.ack, ack: tcp.seq &+ UInt32(tcp.payload.count), flags: USFlag.rst | USFlag.ack)
+            dropped += 1
+            return
+        }
+
+        session.lastActive = Date()
+
+        // 处理客户端对我们数据的确认
+        if tcp.flags & USFlag.ack != 0 {
+            session.unacked.removeAll { entry in
+                let end = entry.seq &+ UInt32(entry.bytes.count)
+                return Int32(bitPattern: tcp.ack &- end) >= 0
+            }
+        }
+
+        if !tcp.payload.isEmpty {
+            let end = tcp.seq &+ UInt32(tcp.payload.count)
+            if tcp.seq == session.clientNext {
+                session.clientNext = end
+                if session.ready, let connection = session.connection {
+                    connection.send(content: Data(tcp.payload), completion: .contentProcessed { _ in })
+                } else {
+                    session.pendingToUpstream.append(Data(tcp.payload))
+                }
+            } else if Int32(bitPattern: tcp.seq &- session.clientNext) < 0 {
+                // 重复段：只补一个 ACK，不重复转发
+            } else {
+                // 乱序：丢弃，让客户端重传
+            }
+            emitTCP(session: session, flags: USFlag.ack, seq: session.ourNext, ack: session.clientNext, payload: [])
+        }
+
+        if tcp.flags & USFlag.fin != 0 {
+            session.clientFinReceived = true
+            session.clientNext = session.clientNext &+ 1
+            emitTCP(session: session, flags: USFlag.ack, seq: session.ourNext, ack: session.clientNext, payload: [])
+            if !session.ourFinSent {
+                session.ourFinSent = true
+                emitTCP(session: session, flags: USFlag.fin | USFlag.ack, seq: session.ourNext, ack: session.clientNext, payload: [])
+                session.ourNext = session.ourNext &+ 1
+            }
+            session.connection?.cancel()
+            teardown(session)
+        }
+    }
+
+    private func connectUpstream(_ session: USTCPSession) {
+        guard let port = NWEndpoint.Port(rawValue: session.targetPort) else {
+            resetSession(session)
+            return
+        }
+        let parameters = NWParameters.tcp
+        parameters.allowLocalEndpointReuse = true
+        let connection = NWConnection(host: NWEndpoint.Host(usDescription(session.targetIP)),
+                                      port: port,
+                                      using: parameters)
+        session.connection = connection
+        connection.stateUpdateHandler = { [weak self, weak session] state in
+            guard let self, let session else { return }
+            self.queue.async {
+                switch state {
+                case .ready:
+                    session.ready = true
+                    for chunk in session.pendingToUpstream {
+                        connection.send(content: chunk, completion: .contentProcessed { _ in })
+                    }
+                    session.pendingToUpstream.removeAll()
+                    self.pumpUpstream(session)
+                case .failed, .cancelled:
+                    if !session.closed { self.resetSession(session) }
+                default:
+                    break
+                }
+            }
+        }
+        connection.start(queue: queue)
+    }
+
+    private func pumpUpstream(_ session: USTCPSession) {
+        guard let connection = session.connection, session.ready, !session.closed else { return }
+        connection.receive(minimumIncompleteLength: 1, maximumLength: 64 * 1024) { [weak self, weak session] data, _, isComplete, error in
+            guard let self, let session else { return }
+            self.queue.async {
+                if let data, !data.isEmpty {
+                    session.lastActive = Date()
+                    self.sendToClient(session, payload: [UInt8](data))
+                }
+                if isComplete || error != nil {
+                    self.sendFinToClient(session)
+                    return
+                }
+                self.pumpUpstream(session)
+            }
+        }
+    }
+
+    private func sendToClient(_ session: USTCPSession, payload: [UInt8]) {
+        var offset = 0
+        while offset < payload.count {
+            let end = min(offset + Self.maxSegment, payload.count)
+            let chunk = Array(payload[offset..<end])
+            let seq = session.ourNext
+            session.ourNext = session.ourNext &+ UInt32(chunk.count)
+            let segment = makeTCPSegment(session: session, flags: USFlag.ack | USFlag.psh,
+                                         seq: seq, ack: session.clientNext, payload: chunk)
+            session.unacked.append((seq: seq, bytes: chunk, at: Date(), tries: 0))
+            write([segment])
+            offset = end
+        }
+    }
+
+    private func sendFinToClient(_ session: USTCPSession) {
+        guard !session.ourFinSent, !session.closed else { return }
+        session.ourFinSent = true
+        emitTCP(session: session, flags: USFlag.fin | USFlag.ack, seq: session.ourNext, ack: session.clientNext, payload: [])
+        session.ourNext = session.ourNext &+ 1
+    }
+
+    private func emitTCP(session: USTCPSession, flags: UInt8, seq: UInt32, ack: UInt32, payload: [UInt8]) {
+        write([makeTCPSegment(session: session, flags: flags, seq: seq, ack: ack, payload: payload)])
+    }
+
+    private func makeTCPSegment(session: USTCPSession, flags: UInt8, seq: UInt32, ack: UInt32, payload: [UInt8]) -> Data {
+        let tcpBytes = USTCP.build(src: session.targetIP, srcPort: session.targetPort,
+                                   dst: session.clientIP, dstPort: session.clientPort,
+                                   seq: seq, ack: ack, flags: flags, payload: payload)
+        return USIP.build(src: session.targetIP, dst: session.clientIP, proto: USProto.tcp, payload: tcpBytes)
+    }
+
+    private func emitTCPSegment(src: [UInt8], srcPort: UInt16, dst: [UInt8], dstPort: UInt16,
+                                seq: UInt32, ack: UInt32, flags: UInt8) {
+        let tcpBytes = USTCP.build(src: src, srcPort: srcPort, dst: dst, dstPort: dstPort,
+                                   seq: seq, ack: ack, flags: flags, payload: [])
+        write([USIP.build(src: src, dst: dst, proto: USProto.tcp, payload: tcpBytes)])
+    }
+
+    private func resetSession(_ session: USTCPSession) {
+        guard !session.closed else { return }
+        session.closed = true
+        emitTCP(session: session, flags: USFlag.rst | USFlag.ack, seq: session.ourNext, ack: session.clientNext, payload: [])
+        session.connection?.cancel()
+        tcpSessions.removeValue(forKey: session.key)
+    }
+
+    private func teardown(_ session: USTCPSession) {
+        session.closed = true
+        session.connection?.cancel()
+        tcpSessions.removeValue(forKey: session.key)
+    }
+
+    // MARK: UDP
+
+    private func handleUDP(_ ip: USIPv4) {
+        guard let udp = USUDP.parse(ip.payload) else { dropped += 1; return }
+        let key = "\(usDescription(ip.src)):\(udp.srcPort)>\(usDescription(ip.dst)):\(udp.dstPort)"
+
+        if let flow = udpFlows[key] {
+            flow.lastActive = Date()
+            udpForwarded += 1
+            if flow.ready, let connection = flow.connection {
+                connection.send(content: Data(udp.payload), completion: .contentProcessed { _ in })
+            } else {
+                flow.pending.append(udp.payload)
+            }
+            return
+        }
+
+        guard let port = NWEndpoint.Port(rawValue: udp.dstPort) else { dropped += 1; return }
+        let parameters = NWParameters.udp
+        parameters.allowLocalEndpointReuse = true
+        let flow = USUDPFlow(key: key, clientIP: ip.src, clientPort: udp.srcPort,
+                             targetIP: ip.dst, targetPort: udp.dstPort)
+        udpFlows[key] = flow
+        udpForwarded += 1
+
+        let connection = NWConnection(host: NWEndpoint.Host(usDescription(ip.dst)), port: port, using: parameters)
+        flow.connection = connection
+        connection.stateUpdateHandler = { [weak self, weak flow] state in
+            guard let self, let flow else { return }
+            self.queue.async {
+                switch state {
+                case .ready:
+                    flow.ready = true
+                    for datagram in flow.pending {
+                        connection.send(content: Data(datagram), completion: .contentProcessed { _ in })
+                    }
+                    flow.pending.removeAll()
+                    self.pumpUDP(flow)
+                case .failed, .cancelled:
+                    flow.connection = nil
+                    self.udpFlows.removeValue(forKey: flow.key)
+                default:
+                    break
+                }
+            }
+        }
+        connection.start(queue: queue)
+        connection.send(content: Data(udp.payload), completion: .contentProcessed { _ in })
+    }
+
+    private func pumpUDP(_ flow: USUDPFlow) {
+        guard let connection = flow.connection, flow.ready else { return }
+        connection.receiveMessage { [weak self, weak flow] data, _, isComplete, error in
+            guard let self, let flow else { return }
+            self.queue.async {
+                if let data, !data.isEmpty {
+                    flow.lastActive = Date()
+                    let udpBytes = USUDP.build(src: flow.targetIP, srcPort: flow.targetPort,
+                                               dst: flow.clientIP, dstPort: flow.clientPort,
+                                               payload: [UInt8](data))
+                    self.write([USIP.build(src: flow.targetIP, dst: flow.clientIP, proto: USProto.udp, payload: udpBytes)])
+                }
+                if error != nil || isComplete {
+                    flow.connection?.cancel()
+                    flow.connection = nil
+                    self.udpFlows.removeValue(forKey: flow.key)
+                    return
+                }
+                self.pumpUDP(flow)
+            }
+        }
+    }
+
+    // MARK: 定时
+
+    private func tick() {
+        let now = Date()
+        for session in Array(tcpSessions.values) {
+            if now.timeIntervalSince(session.lastActive) > Self.tcpIdle {
+                resetSession(session)
+                continue
+            }
+            guard !session.unacked.isEmpty else { continue }
+            var remaining: [(seq: UInt32, bytes: [UInt8], at: Date, tries: Int)] = []
+            for var entry in session.unacked {
+                if now.timeIntervalSince(entry.at) >= Self.retransmitAfter {
+                    if entry.tries >= Self.maxRetries {
+                        resetSession(session)
+                        remaining.removeAll()
+                        break
+                    }
+                    entry.tries += 1
+                    entry.at = now
+                    let segment = makeTCPSegment(session: session,
+                                                 flags: USFlag.ack | USFlag.psh,
+                                                 seq: entry.seq,
+                                                 ack: session.clientNext,
+                                                 payload: entry.bytes)
+                    write([segment])
+                }
+                remaining.append(entry)
+            }
+            session.unacked = remaining
+        }
+        for flow in Array(udpFlows.values) where now.timeIntervalSince(flow.lastActive) > Self.udpIdle {
+            flow.connection?.cancel()
+            flow.connection = nil
+            udpFlows.removeValue(forKey: flow.key)
+        }
     }
 }

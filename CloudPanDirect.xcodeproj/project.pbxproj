@@ -1,0 +1,459 @@
+// !$*UTF8*$!
+{
+	archiveVersion = 1;
+	classes = {
+	};
+	objectVersion = 56;
+	objects = {
+
+/* Begin PBXBuildFile section */
+		C03752514565BAE405F220A7 /* CloudPanDirectApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = B3BE584026060D16FF3CB43D /* CloudPanDirectApp.swift */; };
+		B51B7D7F0DCE7E0DC48494A0 /* ContentView.swift in Sources */ = {isa = PBXBuildFile; fileRef = F49933B2A32D31EFCFB077CA /* ContentView.swift */; };
+		8182F760007E68954410BB93 /* TunnelController.swift in Sources */ = {isa = PBXBuildFile; fileRef = 19D611E0A5E9E6E2D44DFE38 /* TunnelController.swift */; };
+		583E336A33980A7C68DB5A62 /* ProxyConfig.swift in Sources */ = {isa = PBXBuildFile; fileRef = C27BDEFC932864E13AA474D4 /* ProxyConfig.swift */; };
+		3572F04B0827379B28F45B81 /* ConfigStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0CA0DAD2CD8E8CCF3E6A6AFF /* ConfigStore.swift */; };
+		9AFC093AB22BD85184DBCB6A /* TemplateExpander.swift in Sources */ = {isa = PBXBuildFile; fileRef = 93649DC6EFB4182F8938B9E7 /* TemplateExpander.swift */; };
+		1C33D676291D42EBFCA91101 /* RuleEngine.swift in Sources */ = {isa = PBXBuildFile; fileRef = D0F9C810CDE3946578F172F1 /* RuleEngine.swift */; };
+		21AD8B97199BC5DB4FDA837F /* PacketTunnelProvider.swift in Sources */ = {isa = PBXBuildFile; fileRef = DD25045866BC172A45CCB92E /* PacketTunnelProvider.swift */; };
+		F1F4E09747D007BE8315F2E9 /* ProxyConfig.swift in Sources */ = {isa = PBXBuildFile; fileRef = C27BDEFC932864E13AA474D4 /* ProxyConfig.swift */; };
+		6DBDC7A09355C83576007F08 /* ConfigStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0CA0DAD2CD8E8CCF3E6A6AFF /* ConfigStore.swift */; };
+		024A80A0DDD6CC5293B3852E /* TemplateExpander.swift in Sources */ = {isa = PBXBuildFile; fileRef = 93649DC6EFB4182F8938B9E7 /* TemplateExpander.swift */; };
+		178FB07E0E4AE9A5D7E01D0C /* RuleEngine.swift in Sources */ = {isa = PBXBuildFile; fileRef = D0F9C810CDE3946578F172F1 /* RuleEngine.swift */; };
+		0B1BC76F20CD46FC1F48820E /* HTTPMessage.swift in Sources */ = {isa = PBXBuildFile; fileRef = BC0B33A694FDDD15F480F46C /* HTTPMessage.swift */; };
+		3815E835E6BF94118ACF6A4B /* LocalProxyServer.swift in Sources */ = {isa = PBXBuildFile; fileRef = 106BD4C4FE0D1ECAA8A79C90 /* LocalProxyServer.swift */; };
+		9D278D8C5153901EC8945969 /* svpn.json in Resources */ = {isa = PBXBuildFile; fileRef = 6A77E73972880C46D85FC6A6 /* svpn.json */; };
+		A476ECAC6AF9E10454D29566 /* svpn.json in Resources */ = {isa = PBXBuildFile; fileRef = 6A77E73972880C46D85FC6A6 /* svpn.json */; };
+		67A5E7FF47B94634C7FFE5E5 /* NetworkExtension.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 20AA79D3D2AC43DAA95B5830 /* NetworkExtension.framework */; };
+		ECE8992D534A97D6A8E448A9 /* Network.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = D21B679CB0918C4976090BD5 /* Network.framework */; };
+		9164F1F74DDAC411DAC3F809 /* NetworkExtension.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 20AA79D3D2AC43DAA95B5830 /* NetworkExtension.framework */; };
+		1929D3335287FE9D01356095 /* CloudPanDirectTunnel.appex in Embed Foundation Extensions */ = {isa = PBXBuildFile; fileRef = 091100710234317184990ECC /* CloudPanDirectTunnel.appex */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, CodeSignOnCopy, ); }; };
+/* End PBXBuildFile section */
+
+/* Begin PBXContainerItemProxy section */
+		6332FA84B7BDEC43CA23DF4F /* PBXContainerItemProxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = 46F86FAA6BBF9AC94A7E4595 /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = 3B349027366F684A61204B00;
+			remoteInfo = CloudPanDirectTunnel;
+		};
+/* End PBXContainerItemProxy section */
+
+/* Begin PBXCopyFilesBuildPhase section */
+		496AF46EC2762DDF91F78F13 /* Embed Foundation Extensions */ = {
+			isa = PBXCopyFilesBuildPhase;
+			buildActionMask = 2147483647;
+			dstPath = "";
+			dstSubfolderSpec = 13;
+			files = (
+				1929D3335287FE9D01356095 /* CloudPanDirectTunnel.appex in Embed Foundation Extensions */,
+			);
+			name = "Embed Foundation Extensions";
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXCopyFilesBuildPhase section */
+
+/* Begin PBXFileReference section */
+		C27BDEFC932864E13AA474D4 /* ProxyConfig.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ProxyConfig.swift; sourceTree = "<group>"; };
+		0CA0DAD2CD8E8CCF3E6A6AFF /* ConfigStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ConfigStore.swift; sourceTree = "<group>"; };
+		93649DC6EFB4182F8938B9E7 /* TemplateExpander.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TemplateExpander.swift; sourceTree = "<group>"; };
+		D0F9C810CDE3946578F172F1 /* RuleEngine.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RuleEngine.swift; sourceTree = "<group>"; };
+		BC0B33A694FDDD15F480F46C /* HTTPMessage.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HTTPMessage.swift; sourceTree = "<group>"; };
+		106BD4C4FE0D1ECAA8A79C90 /* LocalProxyServer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LocalProxyServer.swift; sourceTree = "<group>"; };
+		B3BE584026060D16FF3CB43D /* CloudPanDirectApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CloudPanDirectApp.swift; sourceTree = "<group>"; };
+		F49933B2A32D31EFCFB077CA /* ContentView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ContentView.swift; sourceTree = "<group>"; };
+		19D611E0A5E9E6E2D44DFE38 /* TunnelController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TunnelController.swift; sourceTree = "<group>"; };
+		DD25045866BC172A45CCB92E /* PacketTunnelProvider.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PacketTunnelProvider.swift; sourceTree = "<group>"; };
+		97CD9990F2D1A44314E61DA8 /* CloudPanDirect.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = CloudPanDirect.entitlements; sourceTree = "<group>"; };
+		9E925261AC6E58B883B1A9CD /* CloudPanDirectTunnel.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = CloudPanDirectTunnel.entitlements; sourceTree = "<group>"; };
+		6A77E73972880C46D85FC6A6 /* svpn.json */ = {isa = PBXFileReference; lastKnownFileType = text.json; path = svpn.json; sourceTree = "<group>"; };
+		3CD2E0AF1E1AD0B3EDCC6B23 /* README.md */ = {isa = PBXFileReference; lastKnownFileType = net.daringfireball.markdown; path = README.md; sourceTree = "<group>"; };
+		C65E70546F48E23675031766 /* 编译成IPA与自签侧载.md */ = {isa = PBXFileReference; lastKnownFileType = net.daringfireball.markdown; path = "编译成IPA与自签侧载.md"; sourceTree = "<group>"; };
+		36291340F8E26B93BEB58318 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
+		9939086997285C1531E1CCE2 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
+		D21B679CB0918C4976090BD5 /* Network.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = Network.framework; path = System/Library/Frameworks/Network.framework; sourceTree = SDKROOT; };
+		20AA79D3D2AC43DAA95B5830 /* NetworkExtension.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = NetworkExtension.framework; path = System/Library/Frameworks/NetworkExtension.framework; sourceTree = SDKROOT; };
+		D5B65B60350A91967CA2623D /* CloudPanDirect.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = CloudPanDirect.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		091100710234317184990ECC /* CloudPanDirectTunnel.appex */ = {isa = PBXFileReference; explicitFileType = "wrapper.app-extension"; includeInIndex = 0; path = CloudPanDirectTunnel.appex; sourceTree = BUILT_PRODUCTS_DIR; };
+/* End PBXFileReference section */
+
+/* Begin PBXFrameworksBuildPhase section */
+		DB575B01C9EDB90A46216F71 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				67A5E7FF47B94634C7FFE5E5 /* NetworkExtension.framework in Frameworks */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		C380EA7C32F43BBFAB3A69EC /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				ECE8992D534A97D6A8E448A9 /* Network.framework in Frameworks */,
+				9164F1F74DDAC411DAC3F809 /* NetworkExtension.framework in Frameworks */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXFrameworksBuildPhase section */
+
+/* Begin PBXGroup section */
+		B9340614599AB78F485950C7 = {
+			isa = PBXGroup;
+			children = (
+				B46A6AFB1DC88CE23F6E63F1 /* Shared */,
+				D1D0524B025E57AFFF263442 /* App */,
+				AC75A3EAD62560B483B40C4C /* Tunnel */,
+				887A6F90336FF23D95C3914B /* Resources */,
+				3B534EC61D756F8D2311F047 /* docs */,
+				B687106895D06AA330DAFED5 /* Frameworks */,
+				2F3A6B1E78F896718625FF06 /* Products */,
+			);
+			sourceTree = "<group>";
+		};
+		B46A6AFB1DC88CE23F6E63F1 /* Shared */ = {
+			isa = PBXGroup;
+			children = (
+				C27BDEFC932864E13AA474D4 /* ProxyConfig.swift */,
+				0CA0DAD2CD8E8CCF3E6A6AFF /* ConfigStore.swift */,
+				93649DC6EFB4182F8938B9E7 /* TemplateExpander.swift */,
+				D0F9C810CDE3946578F172F1 /* RuleEngine.swift */,
+				BC0B33A694FDDD15F480F46C /* HTTPMessage.swift */,
+				106BD4C4FE0D1ECAA8A79C90 /* LocalProxyServer.swift */,
+			);
+			path = Shared;
+			sourceTree = "<group>";
+		};
+		D1D0524B025E57AFFF263442 /* App */ = {
+			isa = PBXGroup;
+			children = (
+				B3BE584026060D16FF3CB43D /* CloudPanDirectApp.swift */,
+				F49933B2A32D31EFCFB077CA /* ContentView.swift */,
+				19D611E0A5E9E6E2D44DFE38 /* TunnelController.swift */,
+				36291340F8E26B93BEB58318 /* Info.plist */,
+				97CD9990F2D1A44314E61DA8 /* CloudPanDirect.entitlements */,
+			);
+			path = App;
+			sourceTree = "<group>";
+		};
+		AC75A3EAD62560B483B40C4C /* Tunnel */ = {
+			isa = PBXGroup;
+			children = (
+				DD25045866BC172A45CCB92E /* PacketTunnelProvider.swift */,
+				9939086997285C1531E1CCE2 /* Info.plist */,
+				9E925261AC6E58B883B1A9CD /* CloudPanDirectTunnel.entitlements */,
+			);
+			path = Tunnel;
+			sourceTree = "<group>";
+		};
+		887A6F90336FF23D95C3914B /* Resources */ = {
+			isa = PBXGroup;
+			children = (
+				6A77E73972880C46D85FC6A6 /* svpn.json */,
+			);
+			path = Resources;
+			sourceTree = "<group>";
+		};
+		3B534EC61D756F8D2311F047 /* docs */ = {
+			isa = PBXGroup;
+			children = (
+				3CD2E0AF1E1AD0B3EDCC6B23 /* README.md */,
+				C65E70546F48E23675031766 /* 编译成IPA与自签侧载.md */,
+			);
+			path = docs;
+			sourceTree = "<group>";
+		};
+		B687106895D06AA330DAFED5 /* Frameworks */ = {
+			isa = PBXGroup;
+			children = (
+				D21B679CB0918C4976090BD5 /* Network.framework */,
+				20AA79D3D2AC43DAA95B5830 /* NetworkExtension.framework */,
+			);
+			name = Frameworks;
+			sourceTree = "<group>";
+		};
+		2F3A6B1E78F896718625FF06 /* Products */ = {
+			isa = PBXGroup;
+			children = (
+				D5B65B60350A91967CA2623D /* CloudPanDirect.app */,
+				091100710234317184990ECC /* CloudPanDirectTunnel.appex */,
+			);
+			name = Products;
+			sourceTree = "<group>";
+		};
+/* End PBXGroup section */
+
+/* Begin PBXNativeTarget section */
+		E3435DDA2687639586BF0B70 /* CloudPanDirect */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = 1D97B77EAD2380603A3F2A82 /* Build configuration list for PBXNativeTarget "CloudPanDirect" */;
+			buildPhases = (
+				25D9BA1528E55E2E0F1B2769 /* Sources */,
+				DB575B01C9EDB90A46216F71 /* Frameworks */,
+				0BC40DDAB69570E4FBE53FB5 /* Resources */,
+				496AF46EC2762DDF91F78F13 /* Embed Foundation Extensions */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+				C2DC6B12B35EDE702AA2274D /* PBXTargetDependency */,
+			);
+			name = CloudPanDirect;
+			productName = CloudPanDirect;
+			productReference = D5B65B60350A91967CA2623D /* CloudPanDirect.app */;
+			productType = "com.apple.product-type.application";
+		};
+		3B349027366F684A61204B00 /* CloudPanDirectTunnel */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = FDA4A50F4ADCDF2B4290434C /* Build configuration list for PBXNativeTarget "CloudPanDirectTunnel" */;
+			buildPhases = (
+				EF1C39D710665E17A3A25B9F /* Sources */,
+				C380EA7C32F43BBFAB3A69EC /* Frameworks */,
+				8E8ACC78AEBB48CA6947008B /* Resources */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			name = CloudPanDirectTunnel;
+			productName = CloudPanDirectTunnel;
+			productReference = 091100710234317184990ECC /* CloudPanDirectTunnel.appex */;
+			productType = "com.apple.product-type.app-extension";
+		};
+/* End PBXNativeTarget section */
+
+/* Begin PBXProject section */
+		46F86FAA6BBF9AC94A7E4595 /* Project object */ = {
+			isa = PBXProject;
+			attributes = {
+				BuildIndependentTargetsInParallel = 1;
+				LastUpgradeCheck = 1500;
+				TargetAttributes = {
+					E3435DDA2687639586BF0B70 = {
+						CreatedOnToolsVersion = 15.0;
+					};
+					3B349027366F684A61204B00 = {
+						CreatedOnToolsVersion = 15.0;
+					};
+				};
+			};
+			buildConfigurationList = 1F4E3D13C2320EDA50221924 /* Build configuration list for PBXProject "CloudPanDirect" */;
+			compatibilityVersion = "Xcode 14.0";
+			developmentRegion = zh_CN;
+			hasScannedForEncodings = 0;
+			knownRegions = (
+				zh_CN,
+				Base,
+			);
+			mainGroup = B9340614599AB78F485950C7;
+			productRefGroup = 2F3A6B1E78F896718625FF06 /* Products */;
+			projectDirPath = "";
+			projectRoot = "";
+			targets = (
+				E3435DDA2687639586BF0B70 /* CloudPanDirect */,
+				3B349027366F684A61204B00 /* CloudPanDirectTunnel */,
+			);
+		};
+/* End PBXProject section */
+
+/* Begin PBXResourcesBuildPhase section */
+		0BC40DDAB69570E4FBE53FB5 /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				9D278D8C5153901EC8945969 /* svpn.json in Resources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		8E8ACC78AEBB48CA6947008B /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				A476ECAC6AF9E10454D29566 /* svpn.json in Resources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXResourcesBuildPhase section */
+
+/* Begin PBXSourcesBuildPhase section */
+		25D9BA1528E55E2E0F1B2769 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				C03752514565BAE405F220A7 /* CloudPanDirectApp.swift in Sources */,
+				B51B7D7F0DCE7E0DC48494A0 /* ContentView.swift in Sources */,
+				8182F760007E68954410BB93 /* TunnelController.swift in Sources */,
+				583E336A33980A7C68DB5A62 /* ProxyConfig.swift in Sources */,
+				3572F04B0827379B28F45B81 /* ConfigStore.swift in Sources */,
+				9AFC093AB22BD85184DBCB6A /* TemplateExpander.swift in Sources */,
+				1C33D676291D42EBFCA91101 /* RuleEngine.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		EF1C39D710665E17A3A25B9F /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				21AD8B97199BC5DB4FDA837F /* PacketTunnelProvider.swift in Sources */,
+				F1F4E09747D007BE8315F2E9 /* ProxyConfig.swift in Sources */,
+				6DBDC7A09355C83576007F08 /* ConfigStore.swift in Sources */,
+				024A80A0DDD6CC5293B3852E /* TemplateExpander.swift in Sources */,
+				178FB07E0E4AE9A5D7E01D0C /* RuleEngine.swift in Sources */,
+				0B1BC76F20CD46FC1F48820E /* HTTPMessage.swift in Sources */,
+				3815E835E6BF94118ACF6A4B /* LocalProxyServer.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXSourcesBuildPhase section */
+
+/* Begin PBXTargetDependency section */
+		C2DC6B12B35EDE702AA2274D /* PBXTargetDependency */ = {
+			isa = PBXTargetDependency;
+			target = 3B349027366F684A61204B00 /* CloudPanDirectTunnel */;
+			targetProxy = 6332FA84B7BDEC43CA23DF4F /* PBXContainerItemProxy */;
+		};
+/* End PBXTargetDependency section */
+
+/* Begin XCBuildConfiguration section */
+		92E165A9035A603BE73D2E62 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				CLANG_ENABLE_MODULES = YES;
+				CLANG_ENABLE_OBJC_ARC = YES;
+				CODE_SIGN_STYLE = Automatic;
+				DEBUG_INFORMATION_FORMAT = dwarf;
+				ENABLE_STRICT_OBJC_MSGSEND = YES;
+				ENABLE_TESTABILITY = YES;
+				GCC_C_LANGUAGE_STANDARD = gnu11;
+				GCC_OPTIMIZATION_LEVEL = 0;
+				GCC_PREPROCESSOR_DEFINITIONS = "DEBUG=1";
+				IPHONEOS_DEPLOYMENT_TARGET = 15.0;
+				MTL_ENABLE_DEBUG_INFO = INCLUDE_SOURCE;
+				ONLY_ACTIVE_ARCH = YES;
+				SDKROOT = iphoneos;
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = DEBUG;
+				SWIFT_OPTIMIZATION_LEVEL = "-Onone";
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Debug;
+		};
+		E1D3BBA94590957B0374D6E9 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				CLANG_ENABLE_MODULES = YES;
+				CLANG_ENABLE_OBJC_ARC = YES;
+				CODE_SIGN_STYLE = Automatic;
+				DEBUG_INFORMATION_FORMAT = "dwarf-with-dsym";
+				ENABLE_NS_ASSERTIONS = NO;
+				ENABLE_STRICT_OBJC_MSGSEND = YES;
+				GCC_C_LANGUAGE_STANDARD = gnu11;
+				IPHONEOS_DEPLOYMENT_TARGET = 15.0;
+				MTL_ENABLE_DEBUG_INFO = NO;
+				SDKROOT = iphoneos;
+				SWIFT_COMPILATION_MODE = wholemodule;
+				SWIFT_OPTIMIZATION_LEVEL = "-O";
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = "1,2";
+				VALIDATE_PRODUCT = YES;
+			};
+			name = Release;
+		};
+		82000B87E0EC13AD7FD6DA43 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CODE_SIGN_ENTITLEMENTS = App/CloudPanDirect.entitlements;
+				GENERATE_INFOPLIST_FILE = NO;
+				INFOPLIST_FILE = App/Info.plist;
+				PROVISIONING_PROFILE_SPECIFIER = "$(PROFILE_APP)";
+				LD_RUNPATH_SEARCH_PATHS = "$(inherited) @executable_path/Frameworks";
+				PRODUCT_BUNDLE_IDENTIFIER = com.zaka.baidudirect;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SWIFT_EMIT_LOC_STRINGS = YES;
+				SWIFT_VERSION = 5.0;
+			};
+			name = Debug;
+		};
+		16ACE556BD5CA3C51FD3F043 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CODE_SIGN_ENTITLEMENTS = App/CloudPanDirect.entitlements;
+				GENERATE_INFOPLIST_FILE = NO;
+				INFOPLIST_FILE = App/Info.plist;
+				PROVISIONING_PROFILE_SPECIFIER = "$(PROFILE_APP)";
+				LD_RUNPATH_SEARCH_PATHS = "$(inherited) @executable_path/Frameworks";
+				PRODUCT_BUNDLE_IDENTIFIER = com.zaka.baidudirect;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SWIFT_EMIT_LOC_STRINGS = YES;
+				SWIFT_VERSION = 5.0;
+			};
+			name = Release;
+		};
+		5D9A21E4E4045E62862A88EA /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CODE_SIGN_ENTITLEMENTS = Tunnel/CloudPanDirectTunnel.entitlements;
+				GENERATE_INFOPLIST_FILE = NO;
+				INFOPLIST_FILE = Tunnel/Info.plist;
+				PROVISIONING_PROFILE_SPECIFIER = "$(PROFILE_EXT)";
+				LD_RUNPATH_SEARCH_PATHS = "$(inherited) @executable_path/Frameworks @executable_path/../../Frameworks";
+				PRODUCT_BUNDLE_IDENTIFIER = com.zaka.baidudirect.tunnel;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SKIP_INSTALL = YES;
+				SWIFT_EMIT_LOC_STRINGS = YES;
+				SWIFT_VERSION = 5.0;
+			};
+			name = Debug;
+		};
+		B8025BF305DC73BC6F1233D9 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CODE_SIGN_ENTITLEMENTS = Tunnel/CloudPanDirectTunnel.entitlements;
+				GENERATE_INFOPLIST_FILE = NO;
+				INFOPLIST_FILE = Tunnel/Info.plist;
+				PROVISIONING_PROFILE_SPECIFIER = "$(PROFILE_EXT)";
+				LD_RUNPATH_SEARCH_PATHS = "$(inherited) @executable_path/Frameworks @executable_path/../../Frameworks";
+				PRODUCT_BUNDLE_IDENTIFIER = com.zaka.baidudirect.tunnel;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SKIP_INSTALL = YES;
+				SWIFT_EMIT_LOC_STRINGS = YES;
+				SWIFT_VERSION = 5.0;
+			};
+			name = Release;
+		};
+/* End XCBuildConfiguration section */
+
+/* Begin XCConfigurationList section */
+		1F4E3D13C2320EDA50221924 /* Build configuration list for PBXProject "CloudPanDirect" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				92E165A9035A603BE73D2E62 /* Debug */,
+				E1D3BBA94590957B0374D6E9 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		1D97B77EAD2380603A3F2A82 /* Build configuration list for PBXNativeTarget "CloudPanDirect" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				82000B87E0EC13AD7FD6DA43 /* Debug */,
+				16ACE556BD5CA3C51FD3F043 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		FDA4A50F4ADCDF2B4290434C /* Build configuration list for PBXNativeTarget "CloudPanDirectTunnel" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				5D9A21E4E4045E62862A88EA /* Debug */,
+				B8025BF305DC73BC6F1233D9 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+/* End XCConfigurationList section */
+	};
+	rootObject = 46F86FAA6BBF9AC94A7E4595 /* Project object */;
+}

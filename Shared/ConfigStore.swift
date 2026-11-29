@@ -1,21 +1,6 @@
 import Foundation
 import os
 
-/// 主 App 与网络扩展共用的常量。
-public enum TunnelConstants {
-    /// 网络扩展的 Bundle Identifier，必须与工程里的 Extension target 一致。
-    public static let providerBundleIdentifier = "com.zaka.baidudirect.tunnel"
-    /// 本地代理监听地址与端口，扩展与 App 两侧都从这里取值。
-    public static let listenHost = "127.0.0.1"
-    public static let listenPort: UInt16 = 7078
-    /// 配置文件名，沿用 Android 侧的命名，方便直接复制原文件。
-    public static let configFileName = "svpn.json"
-    /// 通过 providerConfiguration 传给扩展的键。
-    public static let providerConfigKey = "configFileName"
-    /// 接管模式开关：默认路由是否进隧道。
-    public static let fullTunnelKey = "fullTunnel"
-}
-
 /// App Group，用于 App 与扩展共享配置文件。
 public enum AppGroup {
     public static let identifier = "group.com.zaka.baidudirect"
@@ -131,12 +116,18 @@ public enum ConfigError: LocalizedError {
     }
 }
 
-/// 统一日志出口，App 与扩展共用 subsystem，便于在 Console.app 里按进程过滤。
+/// 统一日志出口：os_log 给 Console.app 看，同时按行落到 App Group 里的文本文件，
+/// 这样在没有 Mac、拿不到 Console 的情况下，手机上的 App 也能直接看到扩展干了什么。
 public enum ProxyLog {
+
     private static let logger = Logger(subsystem: "com.zaka.baidudirect", category: "proxy")
+    private static let queue = DispatchQueue(label: "com.zaka.baidudirect.proxy.log")
+    private static let maxLines = 400
+    private static let fileName = "proxy.log"
 
     public static func info(_ message: String) {
         logger.info("\(message, privacy: .public)")
+        append("I", message)
     }
 
     public static func debug(_ message: String) {
@@ -145,5 +136,46 @@ public enum ProxyLog {
 
     public static func error(_ message: String) {
         logger.error("\(message, privacy: .public)")
+        append("E", message)
+    }
+
+    public static func fileURL() -> URL? {
+        FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: AppGroup.identifier)?
+            .appendingPathComponent(fileName)
+    }
+
+    /// 读最近若干条日志，供 App 诊断区展示。
+    public static func recentLines(limit: Int = 40) -> [String] {
+        guard let url = fileURL(), let text = try? String(contentsOf: url, encoding: .utf8) else { return [] }
+        let lines = text.components(separatedBy: "\n").filter { !$0.isEmpty }
+        return Array(lines.suffix(max(1, limit)))
+    }
+
+    public static func clearFile() {
+        guard let url = fileURL() else { return }
+        try? Data().write(to: url, options: .atomic)
+    }
+
+    private static func append(_ level: String, _ message: String) {
+        queue.async {
+            guard let url = fileURL() else { return }
+            let stamp = timestamp()
+            var lines = (try? String(contentsOf: url, encoding: .utf8))?
+                .components(separatedBy: "\n")
+                .filter { !$0.isEmpty } ?? []
+            lines.append("\(stamp) \(level) \(message)")
+            if lines.count > maxLines {
+                lines.removeFirst(lines.count - maxLines)
+            }
+            let text = lines.joined(separator: "\n") + "\n"
+            try? Data(text.utf8).write(to: url, options: .atomic)
+        }
+    }
+
+    private static func timestamp() -> String {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.dateFormat = "HH:mm:ss"
+        return formatter.string(from: Date())
     }
 }

@@ -105,4 +105,17 @@ public enum HTTPRewriter {
         output += "\r\n"
         return Data(output.utf8)
     }
+
+    /// 直连透传：把绝对形式目标改成 origin-form（`/path?query`），其余请求头原样保留。
+    /// 只额外丢掉代理专用头 `Proxy-Connection`，避免被上游服务器当成异常头。
+    public static func passThrough(original: HTTPRequestHead) -> Data {
+        let path = TemplateExpander.pathAndQuery(from: original.target)
+        var output = "\(original.method) \(path) \(original.version)\r\n"
+        for header in original.headers {
+            if header.name.caseInsensitiveCompare("Proxy-Connection") == .orderedSame { continue }
+            output += "\(header.name): \(header.value)\r\n"
+        }
+        output += "\r\n"
+        return Data(output.utf8)
+    }
 }

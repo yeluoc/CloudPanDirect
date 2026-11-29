@@ -10,7 +10,8 @@ final class TunnelController: ObservableObject {
     @Published private(set) var isBusy = false
     @Published var errorMessage: String?
     @Published private(set) var diagnostics: TunnelDiagnostics?
-    @Published private(set) var fullTunnelEnabled: Bool = FullTunnelPreference.enabled
+    @Published private(set) var scope: ProxyScope = ProxyScopePreference.current
+    @Published private(set) var selfTestText: String?
 
     private var manager: NETunnelProviderManager?
     private var statusObserver: NSObjectProtocol?
@@ -110,11 +111,8 @@ final class TunnelController: ObservableObject {
 
         let proto = NETunnelProviderProtocol()
         proto.providerBundleIdentifier = TunnelConstants.providerBundleIdentifier
-        proto.serverAddress = TunnelConstants.listenHost
-        proto.providerConfiguration = [
-            TunnelConstants.providerConfigKey: TunnelConstants.configFileName,
-            TunnelConstants.fullTunnelKey: FullTunnelPreference.enabled
-        ]
+        proto.serverAddress = TunnelConstants.tunnelAddress
+        proto.providerConfiguration = providerConfiguration(scope: scope)
 
         let manager = NETunnelProviderManager()
         manager.protocolConfiguration = proto
@@ -125,26 +123,32 @@ final class TunnelController: ObservableObject {
         return manager
     }
 
-    // MARK: - 接管模式
+    private func providerConfiguration(scope: ProxyScope) -> [String: Any] {
+        [
+            TunnelConstants.providerConfigKey: TunnelConstants.configFileName,
+            TunnelConstants.proxyScopeKey: scope.rawValue,
+            // v4 的旧键保留，老版本扩展读到它也不会误解成「接管路由」。
+            TunnelConstants.fullTunnelKey: scope == .all
+        ]
+    }
 
-    func applyFullTunnel(_ enabled: Bool) async {
-        FullTunnelPreference.enabled = enabled
-        fullTunnelEnabled = enabled
+    // MARK: - 代理范围
+
+    func applyScope(_ newValue: ProxyScope) async {
+        ProxyScopePreference.current = newValue
+        scope = newValue
         guard let manager, let proto = manager.protocolConfiguration as? NETunnelProviderProtocol else {
             errorMessage = "配置尚未安装，先连接一次即可保存"
             return
         }
-        proto.providerConfiguration = [
-            TunnelConstants.providerConfigKey: TunnelConstants.configFileName,
-            TunnelConstants.fullTunnelKey: enabled
-        ]
+        proto.providerConfiguration = providerConfiguration(scope: newValue)
         manager.protocolConfiguration = proto
         do {
             try await manager.saveToPreferences()
             try await manager.loadFromPreferences()
-            errorMessage = enabled
-                ? "已切到接管模式，重新连接后生效（不走代理的 App 会断网）"
-                : "已关闭接管模式，重新连接后生效"
+            errorMessage = newValue == .all
+                ? "已切换为「全部网页流量」，重新连接后生效。路由不会被接管，未命中规则的请求直连。"
+                : "已切换为「仅规则域名」，重新连接后生效。其它 App 完全不受影响。"
         } catch {
             errorMessage = describe(error)
         }
@@ -178,6 +182,47 @@ final class TunnelController: ObservableObject {
         }
     }
 
+    /// 自检：发一个走系统网络的请求，再看扩展的代理连接数有没有涨。
+    /// 涨了 = 系统代理确实作用到了请求上；没涨 = 请求绕过了代理。
+    func runSelfTest() async {
+        guard isActive else {
+            selfTestText = "隧道未连接，先打开「启用隧道」"
+            return
+        }
+        await refreshDiagnostics()
+        let before = diagnostics?.proxyConnections ?? 0
+        selfTestText = "正在通过隧道请求 https://www.baidu.com …"
+
+        var requestSucceeded = false
+        var failureText = ""
+        if let url = URL(string: "https://www.baidu.com/") {
+            var request = URLRequest(url: url)
+            request.timeoutInterval = 8
+            request.httpMethod = "HEAD"
+            do {
+                _ = try await URLSession.shared.data(for: request)
+                requestSucceeded = true
+            } catch {
+                failureText = error.localizedDescription
+            }
+        }
+
+        await refreshDiagnostics()
+        let after = diagnostics?.proxyConnections ?? 0
+        if after > before {
+            selfTestText = "代理已生效：请求前 \(before) 条连接 → 请求后 \(after) 条"
+        } else if requestSucceeded {
+            selfTestText = "代理没生效：请求成功了，但扩展没收到连接（系统代理未作用到请求上）"
+        } else {
+            selfTestText = "请求失败：\(failureText)。代理连接数 \(before) → \(after)"
+        }
+    }
+
+    func clearLog() {
+        ProxyLog.clearFile()
+        Task { await refreshDiagnostics() }
+    }
+
     /// 把 NEVPNError 的裸错误码翻成人话。
     private func describe(_ error: Error) -> String {
         let ns = error as NSError
@@ -207,12 +252,42 @@ struct TunnelDiagnostics: Decodable {
     let settingsApplied: Bool
     let fullTunnel: Bool
     let lastError: String
+    let scope: String?
+    let matchHosts: [String]?
+    let boundHosts: [String]?
+    let recentLog: [String]?
+
+    var scopeText: String {
+        ProxyScope(rawValue: scope ?? "")?.displayName ?? "未知"
+    }
+
+    var matchHostsText: String {
+        let hosts = matchHosts ?? []
+        return hosts.isEmpty ? "未配置" : hosts.joined(separator: "、")
+    }
+
+    var boundHostsText: String {
+        let hosts = boundHosts ?? []
+        return hosts.isEmpty ? "未绑定" : hosts.joined(separator: "、")
+    }
 }
 
-enum FullTunnelPreference {
-    private static let key = "fullTunnelEnabled"
-    static var enabled: Bool {
-        get { UserDefaults.standard.bool(forKey: key) }
-        set { UserDefaults.standard.set(newValue, forKey: key) }
+enum ProxyScopePreference {
+    private static let key = TunnelConstants.proxyScopeKey
+    private static let legacyKey = "fullTunnelEnabled"
+
+    static var current: ProxyScope {
+        get {
+            if let raw = UserDefaults.standard.string(forKey: key), let value = ProxyScope(rawValue: raw) {
+                return value
+            }
+            if UserDefaults.standard.object(forKey: legacyKey) != nil {
+                return UserDefaults.standard.bool(forKey: legacyKey) ? .all : .matched
+            }
+            return .matched
+        }
+        set {
+            UserDefaults.standard.set(newValue.rawValue, forKey: key)
+        }
     }
 }

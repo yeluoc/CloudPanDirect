@@ -17,9 +17,11 @@ enum TunnelError: LocalizedError {
 /// 2. 启动本地 HTTP/HTTPS 代理（规则改写都在这里发生）；
 /// 3. 向系统申请隧道网络设置，把代理与 DNS 一并下发给系统。
 ///
-/// 采用「代理接管」而不是「逐包重写」：系统把应用的 HTTP(S) 请求交给本地代理，
-/// 代理按 `core.http` / `core.https` 的规则改写请求行与请求头，再发往规则指定的目标。
-/// 这样不需要在扩展里自建用户态 TCP 协议栈，稳定性和可维护性都更好。
+/// v5 的关键改变：**隧道永不接管 IP 路由**。v4 提供过一个「默认路由进隧道」的开关，
+/// 但这个扩展里没有用户态 TCP/IP 栈，`packetFlow` 只读不写，接管的包会被直接丢掉；
+/// 更糟的是扩展自己发起的上游连接也会被默认路由捕获，于是连走系统代理的流量一起死，
+/// 表现为「一开接管模式就全网没网」。现在接管能力改为作用在代理层：
+/// 只调整系统代理的作用范围（仅规则域名 / 全部网页流量），路由始终不碰。
 final class PacketTunnelProvider: NEPacketTunnelProvider {
 
     private var proxyServer: LocalProxyServer?
@@ -27,6 +29,8 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     private var packetCount = 0
     private var settingsApplied = false
     private var lastErrorText: String?
+    private var scope: ProxyScope = .matched
+    private var proxyAddressInUse = TunnelConstants.listenHost
 
     override func startTunnel(options: [String: NSObject]?, completionHandler: @escaping (Error?) -> Void) {
         let config = ConfigStore.load()
@@ -37,33 +41,54 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             return
         }
         activeConfig = config
+        scope = scopeFromProvider
 
+        let finish = CompletionOnce(completionHandler)
         let server = LocalProxyServer(config: config)
-        do {
-            try server.start()
-        } catch {
-            ProxyLog.error("本地代理启动失败：\(error.localizedDescription)")
-            completionHandler(error)
-            return
-        }
-        proxyServer = server
 
-        let settings = makeNetworkSettings(config: config)
-        setTunnelNetworkSettings(settings) { [weak self] error in
-            guard let self else { return }
-            if let error {
-                self.lastErrorText = error.localizedDescription
-                ProxyLog.error("隧道设置下发失败：\(error.localizedDescription)")
-                self.proxyServer?.stop()
-                self.proxyServer = nil
-                completionHandler(error)
+        server.start { [weak self] ok in
+            guard let self else {
+                finish(nil)
                 return
             }
-            self.settingsApplied = true
-            self.lastErrorText = nil
-            self.startPacketCounter()
-            ProxyLog.info("隧道就绪，DNS=\(config.core.dns.server)，代理=\(TunnelConstants.listenHost):\(TunnelConstants.listenPort)，接管模式=\(self.isFullTunnelEnabled)")
-            completionHandler(nil)
+            guard ok else {
+                let error = ProxyServerError.listenerFailed
+                self.lastErrorText = "本地代理端口 \(TunnelConstants.listenPort) 监听失败"
+                ProxyLog.error("本地代理启动失败：127.0.0.1:\(TunnelConstants.listenPort)")
+                finish(error)
+                return
+            }
+            self.proxyServer = server
+
+            self.applySettings(proxyHost: TunnelConstants.listenHost) { error in
+                if let error {
+                    self.lastErrorText = error.localizedDescription
+                    ProxyLog.error("隧道设置下发失败：\(error.localizedDescription)")
+                    server.stop()
+                    self.proxyServer = nil
+                    finish(error)
+                    return
+                }
+                self.startPacketCounter()
+
+                // 隧道地址此时已存在。能绑上就把它换成代理地址：个别系统版本对
+                // 127.0.0.1 作为代理服务地址的处理不一致，换成隧道自身地址更稳。
+                server.bindTunnelAddress { alt in
+                    guard alt else {
+                        ProxyLog.info("隧道地址 \(TunnelConstants.tunnelAddress) 不可监听，代理继续使用 127.0.0.1")
+                        self.logReady()
+                        finish(nil)
+                        return
+                    }
+                    self.applySettings(proxyHost: TunnelConstants.tunnelAddress) { second in
+                        if let second {
+                            ProxyLog.error("改用隧道地址下发失败，回落 127.0.0.1：\(second.localizedDescription)")
+                        }
+                        self.logReady()
+                        finish(nil)
+                    }
+                }
+            }
         }
     }
 
@@ -77,7 +102,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     override func handleAppMessage(_ messageData: Data, completionHandler: ((Data?) -> Void)?) {
         let payload: [String: Any] = [
             "running": proxyServer != nil,
-            "listenHost": TunnelConstants.listenHost,
+            "listenHost": proxyAddressInUse,
             "listenPort": Int(TunnelConstants.listenPort),
             "dns": activeConfig.core.dns.server,
             "name": activeConfig.name,
@@ -85,7 +110,11 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             "packetCount": packetCount,
             "proxyConnections": proxyServer?.connectionCount ?? 0,
             "settingsApplied": settingsApplied,
-            "fullTunnel": isFullTunnelEnabled,
+            "fullTunnel": false,
+            "scope": scope.rawValue,
+            "matchHosts": activeConfig.matchHosts,
+            "boundHosts": proxyServer?.boundHosts ?? [],
+            "recentLog": ProxyLog.recentLines(limit: 30),
             "lastError": lastErrorText ?? ""
         ]
         let data = try? JSONSerialization.data(withJSONObject: payload)
@@ -94,33 +123,14 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
 
     // MARK: - 隧道网络设置
 
-    /// 纯代理模式下不接管 IP 报文，只下发 DNS 与系统代理。
-    /// `includedRoutes` 留空、`excludedRoutes` 覆盖默认路由，避免出现「隧道内没有
-    /// 转发实现」导致的全网断流。
-    private func makeNetworkSettings(config: ProxyConfig) -> NETunnelNetworkSettings {
-        let settings = NEPacketTunnelNetworkSettings(tunnelRemoteAddress: TunnelConstants.listenHost)
+    /// 路由永远不接管：`includedRoutes` 空、`excludedRoutes` 收掉默认路由。
+    /// 代理设置单独下发，作用范围由 `scope` 决定。
+    private func makeNetworkSettings(config: ProxyConfig, scope: ProxyScope, proxyHost: String) -> NETunnelNetworkSettings {
+        let settings = NEPacketTunnelNetworkSettings(tunnelRemoteAddress: TunnelConstants.tunnelAddress)
 
-        let ipv4 = NEIPv4Settings(addresses: ["198.18.0.1"], subnetMasks: ["255.255.0.0"])
-        if isFullTunnelEnabled {
-            // 接管模式：默认路由进隧道；排除隧道虚拟网段、私有网段、免流目标与 DNS，
-            // 避免扩展自己的上游连接被再次捕获造成环路。
-            ipv4.includedRoutes = [NEIPv4Route.default()]
-            var excluded: [NEIPv4Route] = [
-                NEIPv4Route(destinationAddress: "198.18.0.0", subnetMask: "255.254.0.0"),
-                NEIPv4Route(destinationAddress: "10.0.0.0", subnetMask: "255.0.0.0"),
-                NEIPv4Route(destinationAddress: "172.16.0.0", subnetMask: "255.240.0.0"),
-                NEIPv4Route(destinationAddress: "192.168.0.0", subnetMask: "255.255.0.0"),
-                NEIPv4Route(destinationAddress: config.core.dns.server, subnetMask: "255.255.255.255")
-            ]
-            for target in [config.core.https.ip, config.core.http.ip] where !target.isEmpty {
-                excluded.append(NEIPv4Route(destinationAddress: target, subnetMask: "255.255.255.255"))
-            }
-            ipv4.excludedRoutes = excluded
-        } else {
-            // 代理模式：不接管任何 IP 报文，只依赖系统代理设置，不影响其它 App 上网。
-            ipv4.includedRoutes = []
-            ipv4.excludedRoutes = [NEIPv4Route.default()]
-        }
+        let ipv4 = NEIPv4Settings(addresses: [TunnelConstants.tunnelAddress], subnetMasks: ["255.255.0.0"])
+        ipv4.includedRoutes = []
+        ipv4.excludedRoutes = [NEIPv4Route.default()]
         settings.ipv4Settings = ipv4
 
         settings.dnsSettings = NEDNSSettings(servers: [config.core.dns.server])
@@ -128,36 +138,87 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
 
         let proxy = NEProxySettings()
         proxy.httpEnabled = true
-        proxy.httpServer = NEProxyServer(
-            address: TunnelConstants.listenHost,
-            port: Int(TunnelConstants.listenPort)
-        )
+        proxy.httpServer = NEProxyServer(address: proxyHost, port: Int(TunnelConstants.listenPort))
         proxy.httpsEnabled = true
-        proxy.httpsServer = NEProxyServer(
-            address: TunnelConstants.listenHost,
-            port: Int(TunnelConstants.listenPort)
-        )
+        proxy.httpsServer = NEProxyServer(address: proxyHost, port: Int(TunnelConstants.listenPort))
+        proxy.exceptionList = ["localhost", "127.0.0.1", "*.local"]
+
+        switch scope {
+        case .all:
+            proxy.matchDomains = []
+        case .matched:
+            // 只把规则点名的域名交给代理；没有可匹配域名时同样留空，
+            // 代理层会对未命中规则的请求直连透传，因此不会断网。
+            proxy.matchDomains = config.matchHosts
+        }
         settings.proxySettings = proxy
 
         return settings
     }
 
-    /// 接管模式开关由 App 写进 providerConfiguration，默认关闭。
-    private var isFullTunnelEnabled: Bool {
-        let proto = protocolConfiguration as? NETunnelProviderProtocol
-        return (proto?.providerConfiguration?[TunnelConstants.fullTunnelKey] as? Bool) ?? false
+    private func applySettings(proxyHost: String, completion: @escaping (Error?) -> Void) {
+        let settings = makeNetworkSettings(config: activeConfig, scope: scope, proxyHost: proxyHost)
+        setTunnelNetworkSettings(settings) { error in
+            if error == nil {
+                self.proxyAddressInUse = proxyHost
+                self.settingsApplied = true
+                self.lastErrorText = nil
+            } else {
+                self.settingsApplied = false
+                self.lastErrorText = error?.localizedDescription
+            }
+            completion(error)
+        }
     }
 
-    /// 统计进入隧道的 IP 包数量：数字为 0 就说明流量根本没被接管。
+    private func logReady() {
+        ProxyLog.info("隧道就绪：代理=\(proxyAddressInUse):\(TunnelConstants.listenPort)，范围=\(scope.displayName)，DNS=\(activeConfig.core.dns.server)，改写域名=\(activeConfig.matchHosts.joined(separator: ","))")
+    }
+
+    /// 代理范围由 App 写进 providerConfiguration；兼容 v4 的旧布尔键。
+    private var scopeFromProvider: ProxyScope {
+        let dict = (protocolConfiguration as? NETunnelProviderProtocol)?.providerConfiguration
+        if let raw = dict?[TunnelConstants.proxyScopeKey], let value = ProxyScope.decode(raw) {
+            return value
+        }
+        if let legacy = dict?[TunnelConstants.fullTunnelKey], let value = ProxyScope.decode(legacy) {
+            return value
+        }
+        return .matched
+    }
+
+    /// 兜底计数：正常情况下永远是 0（没有任何路由进隧道）。
+    /// 一旦非 0，说明有别的东西把流量塞进了隧道，那才是断网的来源。
     private func startPacketCounter() {
         packetFlow.readPackets { [weak self] packets, _ in
             guard let self else { return }
-            let before = packetCount
-            packetCount += packets.count
-            if before / 50 != packetCount / 50 {
-                ProxyLog.info("隧道已收到 \(packetCount) 个 IP 包")
+            self.packetCount += packets.count
+            if self.packetCount <= 200 {
+                ProxyLog.error("隧道收到 \(self.packetCount) 个 IP 包：路由本不该接管流量")
             }
-            startPacketCounter()
+            self.startPacketCounter()
         }
+    }
+}
+
+/// `startTunnel` 的 completionHandler 只能调用一次，这里做一次性保护。
+final class CompletionOnce {
+    private let handler: (Error?) -> Void
+    private let lock = NSLock()
+    private var done = false
+
+    init(_ handler: @escaping (Error?) -> Void) {
+        self.handler = handler
+    }
+
+    func call(_ error: Error?) {
+        lock.lock()
+        if done {
+            lock.unlock()
+            return
+        }
+        done = true
+        lock.unlock()
+        handler(error)
     }
 }

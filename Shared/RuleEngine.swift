@@ -7,7 +7,7 @@ public enum ProxyScheme: String {
 
 /// 一条连接在规则表里命中后的完整处理结果。
 public struct RoutingDecision {
-    /// 实际要连的对端地址：规则里 `ip` 非空时就是它，否则保持原始域名。
+    /// 实际要连的对端地址：规则里 `ip` 非空且命中时就是它，否则保持原始域名。
     public let upstreamHost: String
     public let upstreamPort: Int
     /// 明文请求使用的改写模板（原样取自配置）。
@@ -15,10 +15,30 @@ public struct RoutingDecision {
     /// 需要从原始请求里删掉的请求头（小写化前的原始写法保留在配置里）。
     public let deletedHeaderNames: Set<String>
     public let scheme: ProxyScheme
+    /// true 表示没命中免流规则：按原始目标直连，不做任何改写。
+    ///
+    /// v5 起引入。v4 之前「所有 CONNECT 一律改投 `core.https.ip`」的写法只有在
+    /// 代理只处理白名单域名时才安全；一旦代理范围放开到全部流量，任意 HTTPS 都会被
+    /// 劫持到免流 IP 上，表现就是「开了隧道全网没网」。
+    public let isPassThrough: Bool
 
     /// 展开模板时替换 `[H]` 用的 authority，始终带端口，语义与 Android 侧一致。
     public var authority: String {
         "\(upstreamHost):\(upstreamPort)"
+    }
+
+    public init(upstreamHost: String,
+                upstreamPort: Int,
+                template: String,
+                deletedHeaderNames: Set<String>,
+                scheme: ProxyScheme,
+                isPassThrough: Bool) {
+        self.upstreamHost = upstreamHost
+        self.upstreamPort = upstreamPort
+        self.template = template
+        self.deletedHeaderNames = deletedHeaderNames
+        self.scheme = scheme
+        self.isPassThrough = isPassThrough
     }
 }
 
@@ -27,6 +47,10 @@ public struct RoutingDecision {
 /// - `core.http.*` 处理明文 HTTP 请求，注入模板里的 Host / X-T5-Auth 并删除指定头；
 /// - `core.https.*` 处理 443 端口（含 CONNECT 隧道）的流量，把对端改投到固定 IP，
 ///   模板里 `[H]@白名单域名` 的写法用于让报文里的目标域名保持为白名单域名。
+///
+/// 匹配边界（v5）：只有配置里点名的主机（`ProxyConfig.matchHosts`）才会被改写，
+/// 其余主机一律直连透传。这样代理范围即使放开到全部流量，也不会把无关流量
+/// 打到免流 IP 上——那是上一版「开隧道就断网」的直接原因。
 public enum RuleEngine {
 
     /// - Parameters:
@@ -39,38 +63,42 @@ public enum RuleEngine {
                               config: ProxyConfig) -> RoutingDecision {
         let httpsRule = config.core.https
         let httpRule = config.core.http
+        let matched = config.matches(host: host)
+
+        // 443、CONNECT、以及模板点名的主机都归 HTTPS 规则管；命中且规则给了 IP 才改写。
         let whitelistHost = ProxyConfig.whitelistHost(inTemplate: httpsRule.first)
-
-        let hostMatchesWhitelist: Bool
-        if let whitelistHost {
-            hostMatchesWhitelist = host.caseInsensitiveCompare(whitelistHost) == .orderedSame
-        } else {
-            hostMatchesWhitelist = false
+        let isWhitelistHost = whitelistHost.map { host.caseInsensitiveCompare($0) == .orderedSame } ?? false
+        if isConnect || port == httpsRule.port || (isWhitelistHost && !httpsRule.ip.isEmpty) {
+            if matched, !httpsRule.ip.isEmpty {
+                return RoutingDecision(upstreamHost: httpsRule.ip,
+                                       upstreamPort: httpsRule.port,
+                                       template: httpsRule.first,
+                                       deletedHeaderNames: httpsRule.deletedHeaderNames,
+                                       scheme: .https,
+                                       isPassThrough: false)
+            }
+            return RoutingDecision(upstreamHost: host,
+                                   upstreamPort: port > 0 ? port : httpsRule.port,
+                                   template: httpsRule.first,
+                                   deletedHeaderNames: [],
+                                   scheme: .https,
+                                   isPassThrough: true)
         }
 
-        // 命中 HTTPS 规则的条件：CONNECT 隧道、目标端口等于 https.port，
-        // 或目标域名就是模板里写死的白名单域名。
-        let useHTTPSRule = isConnect || port == httpsRule.port || hostMatchesWhitelist
-
-        if useHTTPSRule {
-            let upstreamHost = httpsRule.ip.isEmpty ? host : httpsRule.ip
-            return RoutingDecision(
-                upstreamHost: upstreamHost,
-                upstreamPort: httpsRule.port,
-                template: httpsRule.first,
-                deletedHeaderNames: httpsRule.deletedHeaderNames,
-                scheme: .https
-            )
+        if matched, !httpRule.ip.isEmpty {
+            return RoutingDecision(upstreamHost: httpRule.ip,
+                                   upstreamPort: httpRule.port,
+                                   template: httpRule.first,
+                                   deletedHeaderNames: httpRule.deletedHeaderNames,
+                                   scheme: .http,
+                                   isPassThrough: false)
         }
-
-        let upstreamHost = httpRule.ip.isEmpty ? host : httpRule.ip
-        return RoutingDecision(
-            upstreamHost: upstreamHost,
-            upstreamPort: httpRule.port,
-            template: httpRule.first,
-            deletedHeaderNames: httpRule.deletedHeaderNames,
-            scheme: .http
-        )
+        return RoutingDecision(upstreamHost: host,
+                               upstreamPort: port > 0 ? port : 80,
+                               template: httpRule.first,
+                               deletedHeaderNames: [],
+                               scheme: .http,
+                               isPassThrough: true)
     }
 
     /// 解析绝对形式请求目标 `http://[user@]host[:port]/path`。
@@ -93,6 +121,8 @@ public enum RuleEngine {
         let httpRule = config.core.http
         var lines: [String] = []
         lines.append("DNS：\(config.core.dns.server)")
+        let hosts = config.matchHosts
+        lines.append("改写域名：\(hosts.isEmpty ? "未配置（全部直连）" : hosts.joined(separator: "、"))")
         let httpTarget = httpRule.ip.isEmpty ? "原始域名" : httpRule.ip
         lines.append("HTTP → \(httpTarget):\(httpRule.port)，删除 \(httpRule.del.isEmpty ? "无" : httpRule.del)")
         let httpsTarget = httpsRule.ip.isEmpty ? "原始域名" : httpsRule.ip

@@ -1,5 +1,51 @@
 import Foundation
 
+/// 主 App 与网络扩展共用的常量。
+public enum TunnelConstants {
+    /// 网络扩展的 Bundle Identifier，必须与工程里的 Extension target 一致。
+    public static let providerBundleIdentifier = "com.zaka.baidudirect.tunnel"
+    /// 本地代理监听地址与端口，扩展与 App 两侧都从这里取值。
+    /// 127.0.0.1 任何时刻都存在，隧道设置下发之前就能绑定。
+    public static let listenHost = "127.0.0.1"
+    /// 隧道自身的虚拟地址：隧道设置生效后才存在，作为代理地址的备选（也是首选）。
+    public static let tunnelAddress = "198.18.0.1"
+    public static let listenPort: UInt16 = 7078
+    /// 配置文件名，沿用 Android 侧的命名，方便直接复制原文件。
+    public static let configFileName = "svpn.json"
+    /// 通过 providerConfiguration 传给扩展的键。
+    public static let providerConfigKey = "configFileName"
+    /// 代理范围（v5）："matched" 只代理规则域名，"all" 代理全部网页流量。
+    public static let proxyScopeKey = "proxyScope"
+    /// v4 的旧键：是否接管默认路由。仅作向后兼容读取，v5 起永不接管路由。
+    public static let fullTunnelKey = "fullTunnel"
+}
+
+/// 代理范围，决定系统代理作用到哪些请求上。
+public enum ProxyScope: String, CaseIterable {
+    /// 只代理 `svpn.json` 规则点名的主机（默认，最不影响其它 App）。
+    case matched
+    /// 所有 HTTP/HTTPS 都交给本地代理：命中规则改写，未命中直连透传。
+    case all
+
+    public var displayName: String {
+        switch self {
+        case .matched: return "仅规则域名"
+        case .all: return "全部网页流量"
+        }
+    }
+
+    /// 兼容 v4 的布尔语义：true = 全部，false = 仅规则域名。
+    public static func decode(_ raw: Any?) -> ProxyScope? {
+        if let text = raw as? String, let value = ProxyScope(rawValue: text) {
+            return value
+        }
+        if let flag = raw as? Bool {
+            return flag ? .all : .matched
+        }
+        return nil
+    }
+}
+
 /// 与 Android 侧 `assets/svpn.json` 完全同构的配置模型。
 ///
 /// 字段名、层级、默认值均与该 JSON 一一对应，因此可以直接把 Android 包里的
@@ -144,6 +190,57 @@ public extension ProxyConfig {
         let host = tail.split(whereSeparator: { $0 == " " || $0 == "\r" || $0 == "\n" || $0 == "/" }).first
         guard let value = host.map(String.init), !value.isEmpty else { return nil }
         return value
+    }
+
+    /// 规则点名的主机集合：只有它们会被改写，其余一律直连。
+    ///
+    /// 来源两处：HTTPS 模板里 `[H]@域名` 的白名单域名，以及两条模板中出现的域名。
+    /// 模板里的 IPv4（如 `153.3.236.22`）不作为匹配条件，它是改写后的对端而不是目标。
+    var matchHosts: [String] {
+        var hosts: [String] = []
+
+        func add(_ value: String?) {
+            guard let value, !value.isEmpty else { return }
+            guard !Self.isValidIPv4(value) else { return }
+            guard !hosts.contains(where: { $0.caseInsensitiveCompare(value) == .orderedSame }) else { return }
+            hosts.append(value.lowercased())
+        }
+
+        add(Self.whitelistHost(inTemplate: core.https.first))
+        for template in [core.http.first, core.https.first] {
+            for candidate in Self.domains(inTemplate: template) {
+                add(candidate)
+            }
+        }
+        return hosts
+    }
+
+    /// 目标主机是否命中规则（含子域名）。
+    func matches(host: String) -> Bool {
+        let target = host.lowercased()
+        guard !target.isEmpty else { return false }
+        return matchHosts.contains { rule in
+            target == rule || target.hasSuffix("." + rule)
+        }
+    }
+
+    /// 从模板文本里挑出形如 `a.b.c` 的域名：至少一个点、含字母、不是 IPv4。
+    static func domains(inTemplate template: String) -> [String] {
+        let separators = CharacterSet(charactersIn: " \r\n\t/[]@:?&=#<>\"'")
+        var result: [String] = []
+        for token in template.components(separatedBy: separators) {
+            var value = token.lowercased()
+            while value.hasSuffix(".") || value.hasSuffix(",") {
+                value.removeLast()
+            }
+            guard value.contains("."),
+                  value.count >= 4,
+                  value.rangeOfCharacter(from: CharacterSet.letters) != nil,
+                  !isValidIPv4(value),
+                  !value.contains("://") else { continue }
+            result.append(value)
+        }
+        return result
     }
 
     /// 配置自检：DNS 必须可解析、端口必须在合法区间、模板必须带请求行。

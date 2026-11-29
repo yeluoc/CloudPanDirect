@@ -47,14 +47,19 @@ struct ContentView: View {
                     }
                 }
 
-                Section("接管模式") {
-                    Toggle("默认路由进隧道", isOn: Binding(
-                        get: { controller.fullTunnelEnabled },
-                        set: { newValue in Task { await controller.applyFullTunnel(newValue) } }
+                Section("代理范围") {
+                    Toggle("接管全部网页流量", isOn: Binding(
+                        get: { controller.scope == .all },
+                        set: { newValue in Task { await controller.applyScope(newValue ? .all : .matched) } }
                     ))
                     .disabled(controller.isBusy)
-                    Text("关闭时只下发系统代理，不影响其它 App 上网；打开后默认路由进隧道，不走代理的 App 会断网。切换后需重新连接。")
+                    Text(controller.scope == .all
+                         ? "所有 App 的 HTTP/HTTPS 都交给本地代理：命中规则的改写后走免流通道，没命中的按原样直连。"
+                         : "只代理规则里点名的域名（\(controller.config.matchHosts.isEmpty ? "当前未配置" : controller.config.matchHosts.joined(separator: "、"))），其它 App 完全不受影响。")
                         .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Text("隧道不接管任何 IP 路由，所以打开这个开关也不会断网。代价是绕过系统代理的流量（HTTP/3、自定义协议）不会免流，仍然按原样直连。")
+                        .font(.caption2)
                         .foregroundStyle(.secondary)
                 }
 
@@ -62,15 +67,32 @@ struct ContentView: View {
                     Button("刷新诊断") {
                         Task { await controller.refreshDiagnostics() }
                     }
+                    Button("自检：请求是否走了代理") {
+                        Task { await controller.runSelfTest() }
+                    }
+                    if let text = controller.selfTestText {
+                        Text(text)
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                    }
                     if let d = controller.diagnostics {
                         Text("扩展运行：\(d.running ? "是" : "否")")
                         Text("网络设置下发：\(d.settingsApplied ? "成功" : "未完成")")
-                        Text("收到 IP 包：\(d.packetCount)")
+                        Text("代理范围：\(d.scopeText)")
+                        Text("代理地址：\(d.listenHost):\(d.listenPort)")
+                        Text("已绑定监听：\(d.boundHostsText)")
+                        Text("改写域名：\(d.matchHostsText)")
                         Text("代理连接数：\(d.proxyConnections)")
-                        Text("接管模式：\(d.fullTunnel ? "开" : "关")")
-                        Text("代理监听：\(d.listenHost):\(d.listenPort)")
+                        Text("隧道内 IP 包：\(d.packetCount)（正常应为 0）")
                         if !d.lastError.isEmpty {
                             Text("最近错误：\(d.lastError)")
+                        }
+                        if let log = d.recentLog, !log.isEmpty {
+                            ForEach(Array(log.enumerated()), id: \.offset) { _, line in
+                                Text(line)
+                                    .font(.system(.caption2, design: .monospaced))
+                                    .foregroundStyle(.secondary)
+                            }
                         }
                     } else {
                         Text("暂无诊断数据：隧道未连接，或扩展未响应")
@@ -79,7 +101,7 @@ struct ContentView: View {
                 }
 
                 Section("使用说明") {
-                    Text("隧道只会把 HTTP/HTTPS 请求交给本地代理并按规则改写，不接管其他 IP 流量。首次使用需在系统设置里允许 VPN 配置，并在开发者证书处信任本应用。")
+                    Text("隧道只下发系统代理，不接管任何 IP 路由，因此打开后设备照常有网。免流改写只作用在规则点名的域名上，命中后改投免流 IP；没命中的请求原样直连。首次使用需在系统设置里允许 VPN 配置，并在开发者证书处信任本应用。")
                         .font(.footnote)
                         .foregroundStyle(.secondary)
                 }

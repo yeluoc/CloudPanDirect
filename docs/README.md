@@ -41,8 +41,13 @@ App 进程 ──(NETunnelProviderManager)──► PacketTunnelProvider（扩�
                                             └── setTunnelNetworkSettings
                                                   ├── DNS = core.dns.server（119.29.29.29）
                                                   └── proxySettings = 上面的本地代理
-App 发出的 HTTP/HTTPS ──► 本地代理 ──► 按规则改写 ──► 规则指定的对端
+App 发出的 HTTP/HTTPS ──► 本地代理 ──► 命中规则：改写后发往规则对端
+                                   └──► 未命中：原样直连
 ```
+
+**路由永不接管**（`includedRoutes` 空、默认路由收进 `excludedRoutes`），隧道只负责下发
+DNS 与系统代理；「接管」通过调整代理作用范围实现（仅规则域名 / 全部网页流量）。
+这样打开隧道不会断网，代价是绕过系统代理的流量（HTTP/3、自定义协议）不会免流。
 
 采用「代理接管」而不是「逐包重写」。Android 侧用 `VpnService` 直接接管 IP 包；iOS 侧若照搬，
 需要在扩展里自己实现用户态 TCP 协议栈（握手、序号、重排），复杂度和崩溃面都远高于代理方案。

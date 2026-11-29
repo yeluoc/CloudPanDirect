@@ -16,39 +16,83 @@ public enum ProxyServerError: LocalizedError {
 }
 
 /// 本地 HTTP/HTTPS 代理。系统侧通过隧道配置的 `proxySettings` 把请求交给它，
-/// 由它按规则改写后再发往真正的目标。
+/// 由它按规则改写后再发往真正的目标；没命中规则的请求原样直连透传。
 public final class LocalProxyServer {
 
     private let config: ProxyConfig
     private let queue = DispatchQueue(label: "com.zaka.baidudirect.proxy.listener")
-    private var listener: NWListener?
+    private var listeners: [NWListener] = []
     private var sessions: [UUID: ProxySession] = [:]
-    /// 已接受的客户端连接数，仅用于诊断展示。
-    public private(set) var connectionCount = 0
+    /// 已接受的客户端连接数，用于诊断展示。
+    private(set) var connectionCount = 0
+    /// 已成功绑定的监听地址。
+    private(set) var boundHosts: [String] = []
 
     public init(config: ProxyConfig) {
         self.config = config
     }
 
-    public func start() throws {
-        guard listener == nil else { return }
+    public var activeSessions: Int {
+        queue.sync { sessions.count }
+    }
+
+    /// 先绑 `127.0.0.1`：这个地址在任何时刻都存在，隧道设置下发之前就能用。
+    public func start(completion: @escaping (Bool) -> Void) {
+        startListener(host: TunnelConstants.listenHost, completion: completion)
+    }
+
+    /// 隧道地址（198.18.0.1）要等 `setTunnelNetworkSettings` 生效后才存在，因此单独提供。
+    public func bindTunnelAddress(completion: @escaping (Bool) -> Void) {
+        startListener(host: TunnelConstants.tunnelAddress, completion: completion)
+    }
+
+    public func stop() {
+        for listener in listeners {
+            listener.cancel()
+        }
+        listeners.removeAll()
+        queue.sync {
+            for session in sessions.values {
+                session.close()
+            }
+            sessions.removeAll()
+        }
+        ProxyLog.info("本地代理已停止")
+    }
+
+    // MARK: - 监听
+
+    private func startListener(host: String, completion: @escaping (Bool) -> Void) {
         guard let port = NWEndpoint.Port(rawValue: TunnelConstants.listenPort) else {
-            throw ProxyServerError.invalidPort
+            completion(false)
+            return
         }
         let parameters = NWParameters.tcp
         parameters.allowLocalEndpointReuse = true
         parameters.requiredLocalEndpoint = NWEndpoint.hostPort(
-            host: NWEndpoint.Host(TunnelConstants.listenHost),
+            host: NWEndpoint.Host(host),
             port: port
         )
 
-        let listener = try NWListener(using: parameters)
-        listener.stateUpdateHandler = { state in
+        let listener: NWListener
+        do {
+            listener = try NWListener(using: parameters)
+        } catch {
+            ProxyLog.error("创建监听器失败 \(host):\(port)：\(error.localizedDescription)")
+            completion(false)
+            return
+        }
+
+        let once = OnceFlag()
+        listener.stateUpdateHandler = { [weak self] state in
             switch state {
             case .ready:
-                ProxyLog.info("本地代理已监听 \(TunnelConstants.listenHost):\(TunnelConstants.listenPort)")
+                self?.boundHosts.append(host)
+                ProxyLog.info("本地代理已监听 \(host):\(TunnelConstants.listenPort)")
+                once.run { completion(true) }
             case .failed(let error):
-                ProxyLog.error("本地代理监听失败：\(error.localizedDescription)")
+                ProxyLog.error("本地代理监听 \(host) 失败：\(error.localizedDescription)")
+                once.run { completion(false) }
             default:
                 break
             }
@@ -57,19 +101,7 @@ public final class LocalProxyServer {
             self?.accept(connection)
         }
         listener.start(queue: queue)
-        self.listener = listener
-    }
-
-    public func stop() {
-        listener?.cancel()
-        listener = nil
-        queue.sync {
-            for session in sessions.values {
-                session.close()
-            }
-            sessions.removeAll()
-        }
-        ProxyLog.info("本地代理已停止")
+        listeners.append(listener)
     }
 
     private func accept(_ connection: NWConnection) {
@@ -82,7 +114,24 @@ public final class LocalProxyServer {
     }
 }
 
-/// 单条客户端连接：读头 → 定位规则 → 建上游连接 → 改写/透传。
+/// 只执行一次的回调保护：NWListener 的状态可能连续变化，避免完成后重复调用。
+final class OnceFlag {
+    private let lock = NSLock()
+    private var done = false
+
+    func run(_ body: () -> Void) {
+        lock.lock()
+        if done {
+            lock.unlock()
+            return
+        }
+        done = true
+        lock.unlock()
+        body()
+    }
+}
+
+/// 单条客户端连接：读头 → 定位规则 → 建上游连接 → 改写或直连透传。
 final class ProxySession {
 
     let id = UUID()
@@ -95,6 +144,12 @@ final class ProxySession {
     private var upstream: NWConnection?
     private var pending = Data()
     private var isClosed = false
+    private var isUpstreamReady = false
+    private var timeoutWork: DispatchWorkItem?
+    private var targetDescription = ""
+
+    /// 上游建连超时：免流 IP 在非联通网络里往往不可达，没有超时会一直挂着。
+    private static let connectTimeout: TimeInterval = 10
 
     init(client: NWConnection, config: ProxyConfig, onClose: @escaping (UUID) -> Void) {
         self.client = client
@@ -118,6 +173,8 @@ final class ProxySession {
     func close() {
         guard !isClosed else { return }
         isClosed = true
+        timeoutWork?.cancel()
+        timeoutWork = nil
         client.cancel()
         upstream?.cancel()
         upstream = nil
@@ -151,47 +208,51 @@ final class ProxySession {
     // MARK: - 分流
 
     private func route(_ head: HTTPRequestHead) {
-        if head.method.uppercased() == "CONNECT" {
-            let target = TemplateExpander.splitAuthority(head.target, defaultPort: 443)
-            let decision = RuleEngine.decide(host: target.host, port: target.port, isConnect: true, config: config)
-            ProxyLog.info("CONNECT \(head.target) → \(decision.authority)")
-            connectUpstream(decision: decision, head: head, rewrite: false)
-            return
-        }
+        let isConnect = head.method.uppercased() == "CONNECT"
 
         let destination: (host: String, port: Int)
-        if let absolute = RuleEngine.parseAbsoluteForm(head.target, defaultPort: 80) {
+        if isConnect {
+            destination = TemplateExpander.splitAuthority(head.target, defaultPort: 443)
+        } else if let absolute = RuleEngine.parseAbsoluteForm(head.target, defaultPort: 80) {
             destination = absolute
         } else {
             let hostHeader = head.headers.first { $0.name.caseInsensitiveCompare("Host") == .orderedSame }?.value ?? ""
             destination = TemplateExpander.splitAuthority(hostHeader, defaultPort: 80)
         }
 
-        let decision = RuleEngine.decide(host: destination.host, port: destination.port, isConnect: false, config: config)
-        ProxyLog.info("\(head.method) \(head.target) → \(decision.authority)")
-        connectUpstream(decision: decision, head: head, rewrite: true)
+        let decision = RuleEngine.decide(host: destination.host,
+                                        port: destination.port,
+                                        isConnect: isConnect,
+                                        config: config)
+        let label = isConnect ? "CONNECT" : head.method
+        let action = decision.isPassThrough ? "直连" : "改写"
+        ProxyLog.info("\(label) \(destination.host):\(destination.port) → \(action) \(decision.authority)")
+        connectUpstream(decision: decision, head: head, isConnect: isConnect)
     }
 
     // MARK: - 上游连接
 
-    private func connectUpstream(decision: RoutingDecision, head: HTTPRequestHead, rewrite: Bool) {
+    private func connectUpstream(decision: RoutingDecision, head: HTTPRequestHead, isConnect: Bool) {
         guard let port = NWEndpoint.Port(rawValue: UInt16(truncatingIfNeeded: decision.upstreamPort)) else {
             close()
             return
         }
 
+        targetDescription = decision.authority
         let parameters = NWParameters.tcp
         parameters.allowLocalEndpointReuse = true
         let connection = NWConnection(host: NWEndpoint.Host(decision.upstreamHost), port: port, using: parameters)
         upstream = connection
+        armTimeout()
 
         connection.stateUpdateHandler = { [weak self] state in
             guard let self, !self.isClosed else { return }
             switch state {
             case .ready:
-                self.handleUpstreamReady(decision: decision, head: head, rewrite: rewrite)
+                self.disarmTimeout()
+                self.handleUpstreamReady(decision: decision, head: head, isConnect: isConnect)
             case .failed(let error):
-                ProxyLog.error("上游连接失败：\(error.localizedDescription)")
+                ProxyLog.error("上游 \(self.targetDescription) 连接失败：\(error.localizedDescription)")
                 self.close()
             case .cancelled:
                 self.close()
@@ -202,28 +263,30 @@ final class ProxySession {
         connection.start(queue: queue)
     }
 
-    private func handleUpstreamReady(decision: RoutingDecision, head: HTTPRequestHead, rewrite: Bool) {
+    private func armTimeout() {
+        let work = DispatchWorkItem { [weak self] in
+            guard let self, !self.isClosed, !self.isUpstreamReady else { return }
+            ProxyLog.error("上游 \(self.targetDescription) 连接超时（\(Int(Self.connectTimeout)) 秒）")
+            self.close()
+        }
+        timeoutWork = work
+        queue.asyncAfter(deadline: .now() + Self.connectTimeout, execute: work)
+    }
+
+    private func disarmTimeout() {
+        isUpstreamReady = true
+        timeoutWork?.cancel()
+        timeoutWork = nil
+    }
+
+    private func handleUpstreamReady(decision: RoutingDecision, head: HTTPRequestHead, isConnect: Bool) {
         guard let upstream else { return }
 
         let leftover = pending.dropFirst(head.byteCount)
         pending.removeAll(keepingCapacity: false)
 
-        if rewrite {
-            let rewritten = HTTPRewriter.rewrite(
-                original: head,
-                template: decision.template,
-                authority: decision.authority,
-                deletedHeaderNames: decision.deletedHeaderNames
-            )
-            upstream.send(content: rewritten, completion: .contentProcessed { [weak self] error in
-                if let error {
-                    ProxyLog.error("改写请求发送失败：\(error.localizedDescription)")
-                    self?.close()
-                    return
-                }
-                self?.sendLeftover(Data(leftover), to: upstream)
-            })
-        } else {
+        if isConnect {
+            // TLS 透传：改写的只是对端地址，握手报文原样转发（SNI 仍是原域名）。
             client.send(content: HTTPRewriter.connectEstablishedResponse, completion: .contentProcessed { [weak self] error in
                 if let error {
                     ProxyLog.error("CONNECT 响应发送失败：\(error.localizedDescription)")
@@ -232,7 +295,29 @@ final class ProxySession {
                 }
                 self?.sendLeftover(Data(leftover), to: upstream)
             })
+            return
         }
+
+        let payload: Data
+        if decision.isPassThrough {
+            payload = HTTPRewriter.passThrough(original: head)
+        } else {
+            payload = HTTPRewriter.rewrite(
+                original: head,
+                template: decision.template,
+                authority: decision.authority,
+                deletedHeaderNames: decision.deletedHeaderNames
+            )
+        }
+
+        upstream.send(content: payload, completion: .contentProcessed { [weak self] error in
+            if let error {
+                ProxyLog.error("请求发送失败：\(error.localizedDescription)")
+                self?.close()
+                return
+            }
+            self?.sendLeftover(Data(leftover), to: upstream)
+        })
     }
 
     private func sendLeftover(_ data: Data, to target: NWConnection) {

@@ -189,7 +189,14 @@ enum WoShareResolver {
             return Outcome(url: url, log: log)
         }
 
-        let candidates = shareCandidates(from: text, manualCode: manualCode)
+        var candidates = shareCandidates(from: text, manualCode: manualCode)
+        // `https://pan.wo.cn/s/xxxx` 是短链，路径末段不是 shareId，必须靠 302 跳转拿到真 shareId。
+        if let resolved = await resolveShortLink(text) {
+            log.append("短链 302 解析：shareId=\(resolved.shareId)，shareCode=\(resolved.shareCode ?? "（空）")")
+            candidates.insert(resolved, at: 0)
+        } else if text.contains("/s/") {
+            log.append("短链没能解析出 shareId：可能已失效，或当前网络没通")
+        }
         guard !candidates.isEmpty else {
             return Outcome(url: nil, log: log + ["链接里找不到 shareId，请直接粘贴分享链接或下载直链"])
         }
@@ -219,17 +226,23 @@ enum WoShareResolver {
                 log.append("选中文件：\(name)（fid=\(fid)）")
                 guard !fid.isEmpty else { continue }
 
-                let dlValue = try await client.call("GetDownloadUrl", [
-                    "clientId": WoShareEnv.shareClientId,
-                    "fidList": [fid],
-                    "spaceType": "-1",
-                    "isWatermarkedImage": 0
-                ])
-                if let url = extractDownloadURL(from: dlValue) {
-                    log.append("拿到直链：\(url.host ?? "")…\(url.path.suffix(24))")
-                    return Outcome(url: url, log: log)
+                // 直链接口对匿名身份不放行（实测多组参数一律 RSP_CODE=1000「请求参数错误」），
+                // 两组参数依次试，仍拿不到就如实说明，不再假装能解析。
+                let dlAttempts: [[String: Any]] = [
+                    ["clientId": WoShareEnv.shareClientId, "fidList": [fid], "spaceType": "0",
+                     "isWatermarkedImage": 0, "shareId": candidate.shareId, "shareCode": code ?? ""],
+                    ["clientId": WoShareEnv.shareClientId, "fidList": [fid], "spaceType": "-1",
+                     "isWatermarkedImage": 0]
+                ]
+                for (index, param) in dlAttempts.enumerated() {
+                    let dlValue = try? await client.call("GetDownloadUrl", param)
+                    if let dlValue, let url = extractDownloadURL(from: dlValue) {
+                        log.append("拿到直链：\(url.host ?? "")…\(url.path.suffix(24))")
+                        return Outcome(url: url, log: log)
+                    }
+                    log.append("GetDownloadUrl 第 \(index + 1) 组参数没给直链")
                 }
-                log.append("GetDownloadUrl 没有返回 downloadUrl 字段")
+                log.append("已读到文件信息，但匿名身份拿不到下载直链（该接口要登录态）；可直接在云盘 App 里下载，或把直链粘进来")
             } catch {
                 log.append("失败：\(error.localizedDescription)")
             }
@@ -253,7 +266,9 @@ enum WoShareResolver {
                 result.append((shareId, code ?? value(["sharecode", "share_code", "pwd", "code"])))
             }
             let segments = components.path.split(separator: "/").map(String.init).filter { !$0.isEmpty }
-            if let last = segments.last, last.count >= 4,
+            // `/s/xxxx` 的末段是短码不是 shareId，交给 resolveShortLink 去跳转解析。
+            let isShortLink = segments.count >= 2 && segments[segments.count - 2] == "s"
+            if !isShortLink, let last = segments.last, last.count >= 4,
                !result.contains(where: { $0.shareId == last }) {
                 result.append((last, code ?? value(["sharecode", "share_code", "pwd", "code"])))
             }
@@ -263,6 +278,25 @@ enum WoShareResolver {
             result.append((text, code))
         }
         return result
+    }
+
+    /// `https://pan.wo.cn/s/xxxx` 短链：跟随 302 读最终 URL 的 query 取 shareId/shareCode。
+    /// 实测短链会跳到 `panservice.mail.wo.cn/h5/wocloudshare/?clientId=…&shareId=…&shareCode=…`。
+    private static func resolveShortLink(_ text: String) async -> (shareId: String, shareCode: String?)? {
+        guard let url = URL(string: text), let host = url.host?.lowercased(),
+              host.contains("pan.wo.cn"), url.path.contains("/s/") else { return nil }
+        var request = URLRequest(url: url)
+        request.timeoutInterval = 12
+        request.setValue(WoShareEnv.userAgent, forHTTPHeaderField: "User-Agent")
+        guard let (_, response) = try? await URLSession.shared.data(for: request),
+              let final = response.url,
+              let components = URLComponents(url: final, resolvingAgainstBaseURL: false) else { return nil }
+        let items = components.queryItems ?? []
+        func value(_ names: [String]) -> String? {
+            items.first { names.contains($0.name.lowercased()) }?.value
+        }
+        guard let shareId = value(["shareid", "share_id"]), !shareId.isEmpty else { return nil }
+        return (shareId, value(["sharecode", "share_code", "pwd", "code"]))
     }
 
     private static func pickFile(from nodes: [[String: Any]]) -> [String: Any]? {

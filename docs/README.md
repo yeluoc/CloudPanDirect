@@ -28,8 +28,10 @@ CloudPanDirect/
 │   ├── HTTPMessage.swift               # 请求头解析与改写
 │   └── LocalProxyServer.swift          # 本地 HTTP/HTTPS 代理（CONNECT 透传 + 明文改写）
 ├── Resources/svpn.json                 # 与 APK 内文件一致的默认配置
-├── docs/                               # 编译与侧载说明
+├── docs/                               # 编译、签名与侧载说明（含《付费开发者账号签名指南.md》）
 ├── scripts/build-ipa.sh                # 本地一键：p12 + 两份 profile → IPA
+├── scripts/check-signing-assets.sh     # 签名材料一致性预检（证书/profile/Team/能力/类型）
+├── scripts/push-signing-secrets.sh      # 预检通过后编码并写入 GitHub Secrets
 └── .github/workflows/build-ipa.yml     # 手动签名 / API Key 自动签名 / 未签名三模式
 ```
 
@@ -100,6 +102,7 @@ DNS 与系统代理；「接管」通过调整代理作用范围实现（仅规�
 | 全量 `.swift` 语法解析 | `swiftc -parse` | 无语法错误 |
 | plist / entitlements / pbxproj 一致性 | 脚本核对 Bundle ID、App Group、扩展点、`.appex` 嵌入 | 全部一致 |
 | `scripts/build-ipa.sh`、workflow YAML | `bash -n`、YAML 解析 | 通过 |
+| `scripts/check-signing-assets.sh` | 合成证书 + 合成描述文件的 7 组用例（正常/错 Team/缺 NE/缺 App Group/过期/类型不匹配/p12 密码错） | 7/7 判定正确 |
 | iOS 编译、签名、真机运行 | 需要 macOS + Xcode | 未验证 |
 
 回归用例可在 macOS 上直接重跑：

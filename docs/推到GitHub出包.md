@@ -61,15 +61,30 @@ plutil 直接判非法）。
 | `CODE_SIGN_IDENTITY_OVERRIDE` | 否 | 覆盖签名身份，默认按导出方式推：development → `Apple Development`，ad-hoc/app-store-connect/enterprise → `Apple Distribution` |
 | `ASC_KEY_BASE64` / `ASC_KEY_ID` / `ASC_ISSUER_ID` | 否 | App Store Connect API Key，配了就走自动签名（`-allowProvisioningUpdates`），可省掉两份 profile |
 
+不想手工编码上传，可以用仓库里的两个脚本（都会先做一致性校验，校验不过不会写任何 Secret）：
+
+```bash
+scripts/check-signing-assets.sh --p12 ~/Downloads/CloudPanDirect.p12 --p12-password '密码' \
+  --app-profile ~/Downloads/App.mobileprovision --ext-profile ~/Downloads/Tunnel.mobileprovision \
+  --team A1B2C3D4E5 --method development          # 只自检
+
+scripts/push-signing-secrets.sh --p12 ~/Downloads/CloudPanDirect.p12 --p12-password '密码' \
+  --app-profile ~/Downloads/App.mobileprovision --ext-profile ~/Downloads/Tunnel.mobileprovision \
+  --team A1B2C3D4E5 --repo yeluoc/CloudPanDirect  # 自检 + 写入 Secrets
+```
+
+从零准备账号/证书/描述文件的完整步骤见 **《付费开发者账号签名指南.md》**。
+
 ### workflow 会做这几件事
 
 1. `Detect signing assets` 判模式：`manual`（p12 + 两份 profile）/ `apikey`（p12 + API Key）/ `none`（都没有，出未签名包）；材料半齐直接报错退出，不会产出半个包。
-2. `Import signing assets`：p12 导入临时钥匙串（`security import` + `set-key-partition-list`），两份 profile 解出 UUID 后放进 `~/Library/MobileDevice/Provisioning Profiles/`。
-3. `Prepare ExportOptions.plist`：拷贝模板 → 覆写 method/teamID/两个 Bundle ID 的 profile → `plutil -lint`。
-4. `Archive`：`CODE_SIGN_STYLE=Manual`，宿主与扩展分别用 `PROFILE_APP` / `PROFILE_EXT` 指定的 profile（pbxproj 里对应 `$(PROFILE_APP)` / `$(PROFILE_EXT)`），并显式指定 `--keychain`。
-5. `Export signed IPA`：`-exportArchive` 配上面的 ExportOptions，`method` 与你选的导出方式一致。
-6. `Verify IPA`：查 `Payload/*.app`、`PlugIns/*.appex` 是否都在，`codesign --verify --deep --strict`，再单独校验扩展 entitlements 里确实有 `packet-tunnel-provider`——少了这一项，装上去隧道也起不来。
-7. `Write build summary`：在 run 页面摘要里打签名模式、导出方式、签名身份、Team、两份 profile、IPA 体积与 SHA256。
+2. `Validate signing assets`：调 `scripts/check-signing-assets.sh` 校验材料——证书身份与有效期、证书 OU 是否等于 Team、两份 profile 的 Team/Bundle ID/App Group/`packet-tunnel-provider`、profile 类型与导出方式是否匹配。任一项不对就当场失败，不会等到装到手机上才发现「App Group 可用：否」。
+3. `Import signing assets`：p12 导入临时钥匙串（`security import` + `set-key-partition-list`），两份 profile 解出 UUID 后放进 `~/Library/MobileDevice/Provisioning Profiles/`。
+4. `Prepare ExportOptions.plist`：拷贝模板 → 覆写 method/teamID/两个 Bundle ID 的 profile → `plutil -lint`。
+5. `Archive`：`CODE_SIGN_STYLE=Manual`，宿主与扩展分别用 `PROFILE_APP` / `PROFILE_EXT` 指定的 profile（pbxproj 里对应 `$(PROFILE_APP)` / `$(PROFILE_EXT)`），并显式指定 `--keychain`。
+6. `Export signed IPA`：`-exportArchive` 配上面的 ExportOptions，`method` 与你选的导出方式一致。
+7. `Verify IPA`：查 `Payload/*.app`、`PlugIns/*.appex` 是否都在，`codesign --verify --deep --strict`，再单独校验扩展 entitlements 里确实有 `packet-tunnel-provider`——少了这一项，装上去隧道也起不来。
+8. `Write build summary`：在 run 页面摘要里打签名模式、导出方式、签名身份、Team、两份 profile、IPA 体积与 SHA256。
 
 ### 两份描述文件的硬要求
 

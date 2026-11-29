@@ -96,6 +96,33 @@ jobs:
           echo "CODE_SIGN_IDENTITY=$identity" >> "$GITHUB_ENV"
           echo "签名身份：$identity"
 
+      # 材料先校验再导入：Team / Bundle ID / 能力 / 类型 / 有效期任何一项对不上就当场失败，
+      # 不会等到装到手机上才发现「App Group 可用：否」或「隧道起不来」。
+      - name: Validate signing assets
+        if: steps.signing.outputs.mode == 'manual' || steps.signing.outputs.mode == 'apikey'
+        env:
+          MODE: ${{ steps.signing.outputs.mode }}
+          CERT_B64: ${{ secrets.BUILD_CERTIFICATE_BASE64 }}
+          P12_PASSWORD: ${{ secrets.P12_PASSWORD }}
+          APP_PROFILE_B64: ${{ secrets.PROVISIONING_PROFILE_APP_BASE64 }}
+          EXT_PROFILE_B64: ${{ secrets.PROVISIONING_PROFILE_EXT_BASE64 }}
+          DEVELOPMENT_TEAM: ${{ secrets.DEVELOPMENT_TEAM }}
+        run: |
+          set -euo pipefail
+          D="$RUNNER_TEMP/signing-check"
+          rm -rf "$D"; mkdir -p "$D"
+          printf '%s' "$CERT_B64" | openssl base64 -d -A > "$D/cert.p12"
+
+          args=(--p12 "$D/cert.p12" --p12-password "$P12_PASSWORD" --team "$DEVELOPMENT_TEAM" --method "$EXPORT_METHOD")
+          if [ "$MODE" = "manual" ]; then
+            printf '%s' "$APP_PROFILE_B64" | openssl base64 -d -A > "$D/app.mobileprovision"
+            printf '%s' "$EXT_PROFILE_B64" | openssl base64 -d -A > "$D/ext.mobileprovision"
+            args+=(--app-profile "$D/app.mobileprovision" --ext-profile "$D/ext.mobileprovision")
+          else
+            echo "自动签名模式：只校验证书与 Team，描述文件由 xcodebuild 生成"
+          fi
+          bash scripts/check-signing-assets.sh "${args[@]}"
+
       - name: Import signing assets
         if: steps.signing.outputs.mode == 'manual' || steps.signing.outputs.mode == 'apikey'
         env:

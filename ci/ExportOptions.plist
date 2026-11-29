@@ -5,11 +5,11 @@
 	<!-- 模板：CI 里由 PlistBuddy 覆写 method / teamID / provisioningProfiles；
 	     本机手动导出时按自己的 Team 与描述文件名改这三个键即可。 -->
 	<key>method</key>
-	<string>development</string>
+	<string>ad-hoc</string>
 	<key>signingStyle</key>
 	<string>manual</string>
 	<key>teamID</key>
-	<string>YOURTEAMID</string>
+	<string>J5UV7P5T5C</string>
 	<key>destination</key>
 	<string>export</string>
 	<key>compileBitcode</key>
@@ -20,10 +20,8 @@
 	<false/>
 	<key>provisioningProfiles</key>
 	<dict>
-		<key>com.zaka.baidudirect</key>
-		<string>CloudPanDirect_App_Profile</string>
-		<key>com.zaka.baidudirect.tunnel</key>
-		<string>CloudPanDirect_Tunnel_Profile</string>
+		<key>app.sapodilla5177.pomegranate3482</key>
+		<string>adc39437-c712-454e-8fe1-8b7f3382510d</string>
 	</dict>
 </dict>
 </plist>

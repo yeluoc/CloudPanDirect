@@ -11,9 +11,23 @@ struct ContentView: View {
     @State private var showingEditor = false
     @State private var alertMessage: String?
 
+    /// 单 App 签名版没有嵌入网络扩展，隧道开关点了也只会报错，先判出来。
+    private var hasTunnelExtension: Bool {
+        guard let dir = Bundle.main.builtInPlugInsURL,
+              let items = try? FileManager.default.contentsOfDirectory(atPath: dir.path) else { return false }
+        return items.contains { $0.hasSuffix(".appex") }
+    }
+
     var body: some View {
         NavigationStack {
             List {
+                if !hasTunnelExtension {
+                    Section("本版本没有网络扩展") {
+                        Text("这份包用 ad-hoc 描述文件只签了主程序，没有嵌入网络扩展，所以不能开隧道、也没有系统级免流。下面的「直连下载」照常可用：请求直接走联通网关，下载不计常规流量。")
+                            .font(.callout)
+                    }
+                }
+
                 Section("状态") {
                     HStack(spacing: 12) {
                         Circle()
@@ -32,7 +46,7 @@ struct ContentView: View {
                         }
                     }
                     Toggle("启用隧道", isOn: tunnelBinding)
-                        .disabled(controller.isBusy)
+                        .disabled(controller.isBusy || !hasTunnelExtension)
                 }
 
                 Section("生效规则") {

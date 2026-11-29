@@ -35,8 +35,12 @@ jobs:
       EXPORT_METHOD: ${{ github.event.inputs.export_method || 'development' }}
       BUILD_DIR: build
       ARCHIVE_PATH: build/CloudPanDirect.xcarchive
-      APP_BUNDLE_ID: com.zaka.baidudirect
-      EXT_BUNDLE_ID: com.zaka.baidudirect.tunnel
+      APP_BUNDLE_ID: app.sapodilla5177.pomegranate3482
+      EXT_BUNDLE_ID: app.sapodilla5177.pomegranate3482.tunnel
+      APP_GROUP: group.97e2c3b828256b4e.1
+      # 这条分支用用户上传的 ad-hoc profile 只签主程序（该 profile 只覆盖一个显式 App ID），
+      # 扩展没有自己的描述文件，所以不嵌入、不签名，隧道功能在本构建里不可用。
+      SINGLE_APP: "true"
 
     steps:
       - name: Checkout
@@ -68,7 +72,7 @@ jobs:
           [ -n "${ASC_KEY_B64:-}" ] && has_key=true
           [ -n "${TEAM_ID:-}" ] && has_team=true
 
-          if [ "$has_cert" = true ] && [ "$has_profiles" = true ]; then
+          if [ "$has_cert" = true ] && { [ "$has_profiles" = true ] || { [ "$SINGLE_APP" = "true" ] && [ -n "${APP_PROFILE_B64:-}" ]; }; }; then
             [ "$has_team" = true ] || { echo "::error::手动签名还需要 DEVELOPMENT_TEAM"; exit 1; }
             echo "mode=manual" >> "$GITHUB_OUTPUT"
             echo "签名材料完整：p12 + 宿主/扩展两份描述文件，走手动签名"
@@ -114,10 +118,16 @@ jobs:
           printf '%s' "$CERT_B64" | openssl base64 -d -A > "$D/cert.p12"
 
           args=(--p12 "$D/cert.p12" --p12-password "$P12_PASSWORD" --team "$DEVELOPMENT_TEAM" --method "$EXPORT_METHOD")
+          if [ "$SINGLE_APP" = "true" ]; then
+            args+=(--single-app --app-id "$APP_BUNDLE_ID" --group "$APP_GROUP")
+          fi
           if [ "$MODE" = "manual" ]; then
             printf '%s' "$APP_PROFILE_B64" | openssl base64 -d -A > "$D/app.mobileprovision"
-            printf '%s' "$EXT_PROFILE_B64" | openssl base64 -d -A > "$D/ext.mobileprovision"
-            args+=(--app-profile "$D/app.mobileprovision" --ext-profile "$D/ext.mobileprovision")
+            args+=(--app-profile "$D/app.mobileprovision")
+            if [ "$SINGLE_APP" != "true" ]; then
+              printf '%s' "$EXT_PROFILE_B64" | openssl base64 -d -A > "$D/ext.mobileprovision"
+              args+=(--ext-profile "$D/ext.mobileprovision")
+            fi
           else
             echo "自动签名模式：只校验证书与 Team，描述文件由 xcodebuild 生成"
           fi
@@ -168,11 +178,14 @@ jobs:
 
           if [ "$MODE" = "manual" ]; then
             APP_UUID=$(install_profile "$PROVISIONING_PROFILE_APP_BASE64" app)
-            EXT_UUID=$(install_profile "$PROVISIONING_PROFILE_EXT_BASE64" ext)
-            {
-              echo "APP_PROFILE_SPECIFIER=$APP_UUID"
-              echo "EXT_PROFILE_SPECIFIER=$EXT_UUID"
-            } >> "$GITHUB_ENV"
+            echo "APP_PROFILE_SPECIFIER=$APP_UUID" >> "$GITHUB_ENV"
+            if [ "$SINGLE_APP" != "true" ]; then
+              EXT_UUID=$(install_profile "$PROVISIONING_PROFILE_EXT_BASE64" ext)
+              echo "EXT_PROFILE_SPECIFIER=$EXT_UUID" >> "$GITHUB_ENV"
+            else
+              echo "EXT_PROFILE_SPECIFIER=" >> "$GITHUB_ENV"
+              echo "单 App 模式：不安装扩展描述文件"
+            fi
           else
             printf '%s' "$ASC_KEY_BASE64" | openssl base64 -d -A > "$RUNNER_TEMP/AuthKey.p8"
             echo "ASC_KEY_PATH=$RUNNER_TEMP/AuthKey.p8" >> "$GITHUB_ENV"
@@ -204,7 +217,9 @@ jobs:
           if [ "$MODE" = "manual" ]; then
             set_or_add signingStyle manual
             set_or_add "provisioningProfiles:$APP_BUNDLE_ID" "$APP_PROFILE_SPECIFIER"
-            set_or_add "provisioningProfiles:$EXT_BUNDLE_ID" "$EXT_PROFILE_SPECIFIER"
+            if [ "$SINGLE_APP" != "true" ]; then
+              set_or_add "provisioningProfiles:$EXT_BUNDLE_ID" "$EXT_PROFILE_SPECIFIER"
+            fi
           else
             set_or_add signingStyle automatic
             $PB -c "Delete :provisioningProfiles" "$PLIST" 2>/dev/null || true
@@ -315,9 +330,11 @@ jobs:
           echo "ipa: $IPA_PATH"
           unzip -l "$IPA_PATH" | sed -n '1,12p'
           unzip -l "$IPA_PATH" | grep -q "Payload/.*\.app/" || { echo "缺少 Payload/*.app" >&2; exit 1; }
-          unzip -l "$IPA_PATH" | grep -q "Payload/.*\.app/PlugIns/.*\.appex/" || {
-            echo "网络扩展未嵌入 PlugIns/" >&2; exit 1;
-          }
+          if [ "$SINGLE_APP" != "true" ]; then
+            unzip -l "$IPA_PATH" | grep -q "Payload/.*\.app/PlugIns/.*\.appex/" || {
+              echo "网络扩展未嵌入 PlugIns/" >&2; exit 1;
+            }
+          fi
 
           CHECK_DIR="$RUNNER_TEMP/ipa-check"
           rm -rf "$CHECK_DIR"; mkdir -p "$CHECK_DIR"
@@ -330,20 +347,33 @@ jobs:
           fi
 
           codesign -dv --verbose=2 "$APP_IN_IPA" 2>&1 | sed -n '1,12p'
-          for APPEX in "$APP_IN_IPA"/PlugIns/*.appex; do
-            codesign -dv --verbose=2 "$APPEX" 2>&1 | sed -n '1,6p'
-          done
+          if [ -d "$APP_IN_IPA/PlugIns" ]; then
+            for APPEX in "$APP_IN_IPA"/PlugIns/*.appex; do
+              codesign -dv --verbose=2 "$APPEX" 2>&1 | sed -n '1,6p'
+            done
+          fi
           codesign --verify --deep --strict "$APP_IN_IPA" || { echo "签名校验失败" >&2; exit 1; }
 
-          # 扩展必须带 packet-tunnel-provider，否则装上去也起不了隧道
-          ENTITLEMENTS="$RUNNER_TEMP/appex-entitlements.plist"
-          codesign -d --entitlements :- "$APP_IN_IPA/PlugIns/CloudPanDirectTunnel.appex" > "$ENTITLEMENTS" 2>/dev/null || true
-          if plutil -p "$ENTITLEMENTS" | grep -q "packet-tunnel-provider"; then
-            echo "扩展 entitlements 含 packet-tunnel-provider"
+          if [ "$SINGLE_APP" = "true" ]; then
+            APP_ENT="$RUNNER_TEMP/app-entitlements.plist"
+            codesign -d --entitlements :- "$APP_IN_IPA" > "$APP_ENT" 2>/dev/null || true
+            plutil -p "$APP_ENT" || true
+            plutil -p "$APP_ENT" | grep -q "$APP_GROUP" || {
+              echo "::error::主程序签名里没有 App Group $APP_GROUP：profile 与该组不一致"
+              exit 1
+            }
+            echo "单 App 签名：entitlements 含 App Group $APP_GROUP，未嵌扩展（符合预期）"
           else
-            echo "::error::扩展签名里没有 packet-tunnel-provider，profile 很可能没勾 Network Extensions"
-            plutil -p "$ENTITLEMENTS" || true
-            exit 1
+            # 扩展必须带 packet-tunnel-provider，否则装上去也起不了隧道
+            ENTITLEMENTS="$RUNNER_TEMP/appex-entitlements.plist"
+            codesign -d --entitlements :- "$APP_IN_IPA/PlugIns/CloudPanDirectTunnel.appex" > "$ENTITLEMENTS" 2>/dev/null || true
+            if plutil -p "$ENTITLEMENTS" | grep -q "packet-tunnel-provider"; then
+              echo "扩展 entitlements 含 packet-tunnel-provider"
+            else
+              echo "::error::扩展签名里没有 packet-tunnel-provider，profile 很可能没勾 Network Extensions"
+              plutil -p "$ENTITLEMENTS" || true
+              exit 1
+            fi
           fi
 
       - name: Write build summary

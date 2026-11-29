@@ -194,12 +194,10 @@
 				25D9BA1528E55E2E0F1B2769 /* Sources */,
 				DB575B01C9EDB90A46216F71 /* Frameworks */,
 				0BC40DDAB69570E4FBE53FB5 /* Resources */,
-				496AF46EC2762DDF91F78F13 /* Embed Foundation Extensions */,
 			);
 			buildRules = (
 			);
 			dependencies = (
-				C2DC6B12B35EDE702AA2274D /* PBXTargetDependency */,
 			);
 			name = CloudPanDirect;
 			productName = CloudPanDirect;
@@ -373,7 +371,7 @@
 				INFOPLIST_FILE = App/Info.plist;
 				PROVISIONING_PROFILE_SPECIFIER = "$(PROFILE_APP)";
 				LD_RUNPATH_SEARCH_PATHS = "$(inherited) @executable_path/Frameworks";
-				PRODUCT_BUNDLE_IDENTIFIER = com.zaka.baidudirect;
+				PRODUCT_BUNDLE_IDENTIFIER = app.sapodilla5177.pomegranate3482;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SWIFT_EMIT_LOC_STRINGS = YES;
 				SWIFT_VERSION = 5.0;
@@ -388,7 +386,7 @@
 				INFOPLIST_FILE = App/Info.plist;
 				PROVISIONING_PROFILE_SPECIFIER = "$(PROFILE_APP)";
 				LD_RUNPATH_SEARCH_PATHS = "$(inherited) @executable_path/Frameworks";
-				PRODUCT_BUNDLE_IDENTIFIER = com.zaka.baidudirect;
+				PRODUCT_BUNDLE_IDENTIFIER = app.sapodilla5177.pomegranate3482;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SWIFT_EMIT_LOC_STRINGS = YES;
 				SWIFT_VERSION = 5.0;

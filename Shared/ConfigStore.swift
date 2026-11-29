@@ -3,7 +3,7 @@ import os
 
 /// App Group，用于 App 与扩展共享配置文件。
 public enum AppGroup {
-    public static let identifier = "group.com.zaka.baidudirect"
+    public static let identifier = "group.97e2c3b828256b4e.1"
 }
 
 /// 配置的读取与写入。优先 App Group 共享目录，其次扩展内置资源，最后用兜底常量。

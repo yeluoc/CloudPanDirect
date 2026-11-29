@@ -21,6 +21,7 @@ P12=""
 P12_PASSWORD=""
 APP_PROFILE=""
 EXT_PROFILE=""
+SINGLE_APP="false"
 
 ERRORS=0
 WARNS=0
@@ -46,6 +47,7 @@ while [ $# -gt 0 ]; do
     --app-id) APP_BUNDLE_ID="$2"; shift 2 ;;
     --ext-id) EXT_BUNDLE_ID="$2"; shift 2 ;;
     --group) APP_GROUP="$2"; shift 2 ;;
+    --single-app) SINGLE_APP="true"; shift ;;
     -h|--help) usage ;;
     *) echo "未知参数：$1" >&2; usage ;;
   esac
@@ -102,14 +104,17 @@ if [ -n "$P12" ]; then
       ENDDATE=$(openssl x509 -in "$LEAF" -noout -enddate 2>/dev/null | sed 's/^notAfter=//')
       printf '     证书：%s\n' "$SUBJECT"
 
-      case "$METHOD" in
-        development) want_identity="Apple Development" ;;
-        *)           want_identity="Apple Distribution" ;;
-      esac
-      if printf '%s' "$SUBJECT" | grep -qi "$want_identity"; then
-        ok "证书身份是 $want_identity（与 $METHOD 匹配）"
+      if [ "$METHOD" = "development" ]; then
+        identity_re="Apple Development|iPhone Developer"
+        want_identity="Apple Development（历史名 iPhone Developer）"
       else
-        if printf '%s' "$SUBJECT" | grep -qiE "Apple (Development|Distribution)"; then
+        identity_re="Apple Distribution|iPhone Distribution"
+        want_identity="Apple Distribution（历史名 iPhone Distribution）"
+      fi
+      if printf '%s' "$SUBJECT" | grep -qiE "$identity_re"; then
+        ok "证书身份匹配 $METHOD：$want_identity"
+      else
+        if printf '%s' "$SUBJECT" | grep -qiE "Apple (Development|Distribution)|iPhone (Developer|Distribution)"; then
           bad "证书是另一种身份：导出方式 $METHOD 需要 $want_identity"
         else
           bad "证书不是 Apple 签发的开发/分发证书：$SUBJECT"
@@ -287,7 +292,11 @@ PY
 }
 
 check_profile "$APP_PROFILE" app "$APP_BUNDLE_ID" "宿主"
-check_profile "$EXT_PROFILE" ext "$EXT_BUNDLE_ID" "扩展"
+if [ "$SINGLE_APP" = "true" ]; then
+  printf '\n== 描述文件：扩展（跳过：单 App 签名不需要）\n'
+else
+  check_profile "$EXT_PROFILE" ext "$EXT_BUNDLE_ID" "扩展"
+fi
 
 # ------------------------------------------------------------------ 结论
 printf '\n\033[1m== 结论\033[0m\n'

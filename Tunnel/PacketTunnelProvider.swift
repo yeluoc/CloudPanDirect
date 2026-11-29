@@ -33,6 +33,8 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     private var activeConfig: ProxyConfig = .fallback
     private var packetCount = 0
     private var webSynCount = 0
+    /// 隧道里收到的 UDP 包数，用来解释「App 下载/语音没网」。
+    private var udpPacketCount = 0
     private var settingsApplied = false
     private var lastErrorText: String?
     private var scope: ProxyScope = .matched
@@ -78,6 +80,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         }
         activeConfig = config
         scope = scopeFromProvider
+        routingEnabled = routingFromProvider
         gatewayPolicy = gatewayEnabledFromProvider ? ConfigStore.loadGateway() : nil
         if let gatewayPolicy {
             ProxyLog.info("免流出口：\(gatewayPolicy.name)（\(gatewayPolicy.servers.count) 个网关，CONNECT \(gatewayPolicy.pathHost)）")
@@ -158,6 +161,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             "gatewaySlot": proxyServer?.gatewaySlotText ?? "未就绪",
             "gatewayExits": proxyServer?.gatewayExitsText ?? "未就绪",
             "webSynLeaked": webSynCount,
+            "udpPackets": udpPacketCount,
             "scope": scope.rawValue,
             "matchHosts": activeConfig.matchHosts,
             "boundHosts": proxyServer?.boundHosts ?? [],
@@ -287,6 +291,15 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         let gatewayText = gatewayPolicy.map { "\($0.name)/\($0.servers.count)个网关" } ?? "未启用"
         let routeText = routingEnabled ? "接管默认路由" : "不接管路由"
         ProxyLog.info("隧道就绪：代理=\(proxyAddressInUse):\(TunnelConstants.listenPort)（\(proxyReady ? "已监听" : "未就绪"))，\(routeText)，范围=\(scope.displayName)，DNS=\(activeConfig.core.dns.server)，改写域名=\(activeConfig.matchHosts.joined(separator: ","))，免流出口=\(gatewayText)")
+    }
+
+    /// 是否接管默认路由：App 显式写入优先；老版本没写这个键时按「范围=全部」推断。
+    private var routingFromProvider: Bool {
+        let dict = (protocolConfiguration as? NETunnelProviderProtocol)?.providerConfiguration
+        if let value = dict?[TunnelConstants.routingKey] as? Bool {
+            return value
+        }
+        return scopeFromProvider == .all
     }
 
     /// 代理范围由 App 写进 providerConfiguration；兼容 v4 的旧布尔键。
@@ -474,8 +487,9 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         packetFlow.readPackets { [weak self] packets, _ in
             guard let self else { return }
             self.packetCount += packets.count
-            for packet in packets where Self.isWebSyn(packet) {
-                self.webSynCount += 1
+            for packet in packets {
+                if Self.isWebSyn(packet) { self.webSynCount += 1 }
+                if Self.isUDP(packet) { self.udpPacketCount += 1 }
             }
             self.startPacketCounter()
         }
@@ -519,6 +533,15 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     }
 
     /// 判断一个 IPv4 包是不是「发往 80/443 的 TCP SYN」——那是本该被代理接走的连接。
+    /// 隧道里的 UDP 包（协议号 17）：腾讯视频离线下载、QUIC、语音都在这类，
+    /// 隧道没有用户态栈接住，只能被丢——这就是「网页能开、App 下载没网」的来源。
+    static func isUDP(_ packet: Data) -> Bool {
+        guard packet.count >= 20 else { return false }
+        let bytes = [UInt8](packet.prefix(20))
+        guard bytes[0] >> 4 == 4 else { return false }
+        return bytes[9] == 17
+    }
+
     static func isWebSyn(_ packet: Data) -> Bool {
         guard packet.count >= 40 else { return false }
         let bytes = [UInt8](packet.prefix(40))

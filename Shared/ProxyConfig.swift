@@ -18,6 +18,9 @@ public enum TunnelConstants {
     public static let proxyScopeKey = "proxyScope"
     /// v4 的旧键：是否接管默认路由。仅作向后兼容读取，v5 起永不接管路由。
     public static let fullTunnelKey = "fullTunnel"
+    /// 是否接管默认路由。与「代理范围」解耦：关掉后其它 App（离线下载、游戏、语音）完全正常，
+    /// 代价是系统代理不生效——网页也不再走本地代理。
+    public static let routingKey = "takeOverRoute"
     /// 是否使用免流网关（云盘直连）。默认开，关掉就走 `svpn.json` 的改头直连写法。
     public static let gatewayEnabledKey = "gatewayEnabled"
     /// 网关策略的覆盖文件名（App Group 内）。

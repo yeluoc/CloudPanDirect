@@ -15,6 +15,8 @@ final class TunnelController: ObservableObject {
     @Published private(set) var scope: ProxyScope = ProxyScopePreference.current
     @Published private(set) var gatewayEnabled: Bool = GatewayPreference.enabled
     @Published private(set) var proxyAddressMode: ProxyAddressMode = ProxyAddressModePreference.current
+    /// 是否接管默认路由。关掉后腾讯视频离线下载、游戏、语音都恢复正常，但系统代理不生效。
+    @Published private(set) var takeOverRoute: Bool = RoutePreference.current
     @Published private(set) var selfTestText: String?
     /// 系统代理设置（App 侧读 CFNetwork）：显示成 `198.18.0.1:7078` 说明系统收下了，显示「未设置」就是没生效。
     @Published private(set) var systemProxyText: String?
@@ -139,6 +141,7 @@ final class TunnelController: ObservableObject {
             TunnelConstants.proxyScopeKey: scope.rawValue,
             TunnelConstants.proxyAddressModeKey: proxyAddressMode.rawValue,
             TunnelConstants.gatewayEnabledKey: gatewayEnabled,
+            TunnelConstants.routingKey: takeOverRoute,
             // v4 的旧键保留，老版本扩展读到它也不会误解成「接管路由」。
             TunnelConstants.fullTunnelKey: scope == .all
         ]
@@ -161,6 +164,28 @@ final class TunnelController: ObservableObject {
             errorMessage = newValue == .all
                 ? "已切换为「全部站点走免流网关」，重新连接后生效。"
                 : "已切换为「只有规则域名走网关」，重新连接后生效。其余站点经代理直连。"
+        } catch {
+            errorMessage = describe(error)
+        }
+    }
+
+    /// 开关「接管默认路由」。关掉后代理不再拦截系统流量：其它 App（腾讯视频离线下载、
+    /// 游戏、语音这类 UDP / 私有协议）全部恢复正常，代价是网页也不走本地代理。
+    func applyRouteTakeover(_ enabled: Bool) async {
+        RoutePreference.current = enabled
+        takeOverRoute = enabled
+        guard let manager, let proto = manager.protocolConfiguration as? NETunnelProviderProtocol else {
+            errorMessage = "配置尚未安装，先连接一次即可保存"
+            return
+        }
+        proto.providerConfiguration = providerConfiguration(scope: scope)
+        manager.protocolConfiguration = proto
+        do {
+            try await manager.saveToPreferences()
+            try await manager.loadFromPreferences()
+            errorMessage = enabled
+                ? "已接管默认路由，重新连接后生效（网页走代理，代价是 UDP 类 App 会被丢）"
+                : "已关闭接管：其它 App 恢复正常，但网页不再走本地代理，重新连接后生效"
         } catch {
             errorMessage = describe(error)
         }
@@ -457,6 +482,8 @@ struct TunnelDiagnostics: Decodable {
     let autoReverted: Bool?
     /// 隧道内收到的、发往 80/443 的 TCP SYN 数量（正常应为 0）。
     let webSynLeaked: Int?
+    /// 隧道内收到的 UDP 包数：腾讯视频离线下载、QUIC、语音都在这类，隧道接不住只能丢。
+    let udpPackets: Int?
     /// 扩展自身出网自检结果。
     let extProbe: String?
     /// 扩展侧网关探测：白名单域名 vs 真实目标 的 CONNECT 状态。
@@ -529,6 +556,7 @@ struct TunnelDiagnostics: Decodable {
             proxyAddressMode: nil,
             autoReverted: nil,
             webSynLeaked: nil,
+            udpPackets: nil,
             extProbe: nil,
             gatewayProbe: nil,
             apkExitProbe: nil,
@@ -597,6 +625,20 @@ enum GatewayPreference {
         set {
             UserDefaults.standard.set(newValue, forKey: key)
         }
+    }
+}
+
+enum RoutePreference {
+    private static let key = TunnelConstants.routingKey
+
+    static var current: Bool {
+        get {
+            if UserDefaults.standard.object(forKey: key) != nil {
+                return UserDefaults.standard.bool(forKey: key)
+            }
+            return true
+        }
+        set { UserDefaults.standard.set(newValue, forKey: key) }
     }
 }
 

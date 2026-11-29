@@ -112,6 +112,16 @@ struct ContentView: View {
                     Text("隧道会接管默认路由（否则系统代理不生效）：HTTP/HTTPS 全部交给本地代理转发，顶栏日志逐条记录出口与耗时。代价是 UDP 与非 HTTP 的 TCP（游戏、语音）会被丢掉。")
                         .font(.caption2)
                         .foregroundStyle(.secondary)
+                    Toggle("接管默认路由（关掉后其它 App 恢复正常）", isOn: Binding(
+                        get: { controller.takeOverRoute },
+                        set: { newValue in Task { await controller.applyRouteTakeover(newValue) } }
+                    ))
+                    .disabled(controller.isBusy)
+                    Text(controller.takeOverRoute
+                         ? "开启：网页走本地代理（日志逐条）。代价是进隧道的 UDP / 私有协议被丢——腾讯视频离线下载、游戏、语音正是这类，会表现为「网页能开、App 没网」。"
+                         : "关闭：隧道不抢任何流量，腾讯视频下载、游戏、语音全部正常；但系统代理不生效，网页也不走代理，日志会停。")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
                     Text("隧道不接管任何 IP 路由，所以打开这个开关也不会断网。代价是绕过系统代理的流量（HTTP/3、自定义协议）不会免流，仍然按原样直连。")
                         .font(.caption2)
                         .foregroundStyle(.secondary)
@@ -160,6 +170,7 @@ struct ContentView: View {
                         Text("系统代理：\(controller.systemProxyText ?? "读取中…")")
                         Text("接管默认路由：\(d.fullTunnel ? "是" : "否")\(d.autoReverted == true ? "（已自动回退：系统没采纳代理）" : "")")
                         Text("隧道内网页 SYN：\(d.webSynLeaked ?? 0)（正常应为 0，非 0 说明 HTTP 连接绕过了代理）")
+                        Text("隧道内 UDP 包：\(d.udpPackets ?? 0)（腾讯视频离线下载、QUIC、语音都在这类，只能被丢）")
                         Text("扩展出网：\(d.extProbe ?? "未测")（接管路由后扩展自己还能不能出网）")
                         Text("已绑定监听：\(d.boundHostsText)")
                         Text("改写域名：\(d.matchHostsText)")

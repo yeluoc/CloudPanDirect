@@ -229,6 +229,34 @@ final class GatewayHealth {
     }
 }
 
+/// 网关一次只肯放行一条隧道：并发第二条立刻回 `503`（2026-11-30 实测：串行全 200，
+/// 任意两个网关并发 2 条全 503，5 个网关各发 3 条共 15 条全 503）。
+/// 所以本地排队——通道只给一条连接用，其余直接直连，别去抢着吃 503。
+final class GatewaySlot {
+    static let shared = GatewaySlot()
+    private let lock = NSLock()
+    private var holder: UUID?
+    private var lastMatchedAt: Date?
+
+    /// `matched` = 这条连接是规则域名（云盘）本来的出口。
+    func tryAcquire(_ id: UUID, matched: Bool) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        if matched { lastMatchedAt = Date() }
+        if holder != nil { return false }
+        // 云盘刚用过通道的 3 秒内，别让普通站点把这条唯一通道占走。
+        if !matched, let at = lastMatchedAt, Date().timeIntervalSince(at) < 3 { return false }
+        holder = id
+        return true
+    }
+
+    func release(_ id: UUID) {
+        lock.lock()
+        defer { lock.unlock() }
+        if holder == id { holder = nil }
+    }
+}
+
 /// 单条客户端连接：读头 → 分流（网关 / 改写 / 直连）→ 转发。
 final class ProxySession {
 
@@ -253,6 +281,8 @@ final class ProxySession {
     private var gatewayInbox = Data()
     /// 走网关前已把客户端请求头从 `pending` 摘掉，回退直连时不能再按 head.byteCount 再切一次。
     private var headTrimmedFromPending = false
+    /// 是否占着那条唯一的网关通道，关会话/回退时要还回去。
+    private var holdsGatewaySlot = false
     private let queue = DispatchQueue(label: "com.zaka.baidudirect.proxy.session")
 
     private var upstream: NWConnection?
@@ -303,6 +333,10 @@ final class ProxySession {
     func close() {
         guard !isClosed else { return }
         isClosed = true
+        if holdsGatewaySlot {
+            GatewaySlot.shared.release(id)
+            holdsGatewaySlot = false
+        }
         timeoutWork?.cancel()
         timeoutWork = nil
         client.cancel()
@@ -362,7 +396,8 @@ final class ProxySession {
         // 全局代理模式：没命中规则的 CONNECT 也交给网关。
         // 但若刚刚已经确认该网关不接非白名单目标，就不再逐条重试，直接直连并写明原因。
         if decision.mode == .passthrough, isConnect, gatewayForAll, let gateway {
-            if let skip = GatewayHealth.shared.skipReason() {
+            let skip = GatewayHealth.shared.skipReason()
+            if let skip {
                 exitReason = skip
                 ProxyLog.info("CONNECT \(destination.host):\(destination.port) → 直连（\(skip)）")
             } else {
@@ -373,6 +408,23 @@ final class ProxySession {
                                            scheme: .https,
                                            mode: .gateway,
                                            gateway: gateway)
+            }
+        }
+
+        // 网关通道只有一条（硬限制），排队占用；占不到就直接直连，别拿 5 次 503 去换。
+        if decision.mode == .gateway {
+            if GatewaySlot.shared.tryAcquire(id, matched: ruleMatchedGateway) {
+                holdsGatewaySlot = true
+            } else {
+                holdsGatewaySlot = false
+                exitReason = ruleMatchedGateway ? "网关通道被占用（同时只 1 条）" : "网关通道正被云盘占用"
+                decision = RoutingDecision(upstreamHost: destination.host,
+                                           upstreamPort: destination.port,
+                                           template: config.core.https.first,
+                                           deletedHeaderNames: [],
+                                           scheme: .https,
+                                           mode: .passthrough,
+                                           gateway: nil)
             }
         }
 
@@ -414,6 +466,10 @@ final class ProxySession {
         guard attempt < candidates.count else {
             let reason = lastGatewayNote.isEmpty ? "网关握手失败" : lastGatewayNote
             exitReason = reason
+            if holdsGatewaySlot {
+                GatewaySlot.shared.release(id)
+                holdsGatewaySlot = false
+            }
             // 只有「本来不该走网关」的连接才说明网关不接外站；云盘域名失败是另一回事。
             if !ruleMatchedGateway {
                 GatewayHealth.shared.noteRejected(reason)

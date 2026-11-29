@@ -12,6 +12,7 @@ final class TunnelController: ObservableObject {
     @Published private(set) var diagnostics: TunnelDiagnostics?
     @Published private(set) var scope: ProxyScope = ProxyScopePreference.current
     @Published private(set) var gatewayEnabled: Bool = GatewayPreference.enabled
+    @Published private(set) var proxyAddressMode: ProxyAddressMode = ProxyAddressModePreference.current
     @Published private(set) var selfTestText: String?
 
     private var manager: NETunnelProviderManager?
@@ -20,6 +21,7 @@ final class TunnelController: ObservableObject {
     init() {
         config = ConfigStore.load()
         gatewayEnabled = GatewayPreference.enabled
+        proxyAddressMode = ProxyAddressModePreference.current
         statusObserver = NotificationCenter.default.addObserver(
             forName: .NEVPNStatusDidChange,
             object: nil,
@@ -129,6 +131,7 @@ final class TunnelController: ObservableObject {
         [
             TunnelConstants.providerConfigKey: TunnelConstants.configFileName,
             TunnelConstants.proxyScopeKey: scope.rawValue,
+            TunnelConstants.proxyAddressModeKey: proxyAddressMode.rawValue,
             TunnelConstants.gatewayEnabledKey: gatewayEnabled,
             // v4 的旧键保留，老版本扩展读到它也不会误解成「接管路由」。
             TunnelConstants.fullTunnelKey: scope == .all
@@ -178,11 +181,38 @@ final class TunnelController: ObservableObject {
         }
     }
 
+    /// 切换系统代理地址走法：127.0.0.1 或隧道地址 198.18.0.1（后者会把它自己的 /32 纳入隧道路由）。
+    func applyProxyAddressMode(_ mode: ProxyAddressMode) async {
+        ProxyAddressModePreference.current = mode
+        proxyAddressMode = mode
+        guard let manager, let proto = manager.protocolConfiguration as? NETunnelProviderProtocol else {
+            errorMessage = "配置尚未安装，先连接一次即可保存"
+            return
+        }
+        proto.providerConfiguration = providerConfiguration(scope: scope)
+        manager.protocolConfiguration = proto
+        do {
+            try await manager.saveToPreferences()
+            try await manager.loadFromPreferences()
+            errorMessage = "代理地址已改为 \(mode.displayName)，重新连接后生效"
+        } catch {
+            errorMessage = describe(error)
+        }
+    }
+
     // MARK: - 诊断
 
+    /// 诊断有两条通道：
+    /// 1. 优先问扩展（`sendProviderMessage`），拿实时计数；
+    /// 2. 扩展不回话时，直接读 App Group 里的 `proxy.log`——扩展写的日志 App 进程也能读，
+    ///    这样「扩展到底跑没跑、走到哪一步」不再依赖那条 ad hoc 消息是否通。
     func refreshDiagnostics() async {
         guard let manager, let session = manager.connection as? NETunnelProviderSession else {
-            diagnostics = nil
+            diagnostics = TunnelDiagnostics.fallback(
+                config: config,
+                log: ProxyLog.recentLines(limit: 40),
+                note: "取不到 NETunnelProviderSession（VPN 配置可能未安装）"
+            )
             return
         }
         do {
@@ -195,14 +225,22 @@ final class TunnelController: ObservableObject {
                     cont.resume(throwing: error)
                 }
             }
-            if let response, !response.isEmpty {
-                diagnostics = try JSONDecoder().decode(TunnelDiagnostics.self, from: response)
+            if let response, !response.isEmpty,
+               let decoded = try? JSONDecoder().decode(TunnelDiagnostics.self, from: response) {
+                diagnostics = decoded
             } else {
-                diagnostics = nil
+                diagnostics = TunnelDiagnostics.fallback(
+                    config: config,
+                    log: ProxyLog.recentLines(limit: 40),
+                    note: "扩展没返回数据"
+                )
             }
         } catch {
-            diagnostics = nil
-            errorMessage = describe(error)
+            diagnostics = TunnelDiagnostics.fallback(
+                config: config,
+                log: ProxyLog.recentLines(limit: 40),
+                note: describe(error)
+            )
         }
     }
 
@@ -297,6 +335,7 @@ struct TunnelDiagnostics: Decodable {
     let gatewayPathHost: String?
     let gatewayServers: [String]?
     let activeGateway: String?
+    let proxyAddressMode: String?
 
     var scopeText: String {
         ProxyScope(rawValue: scope ?? "")?.displayName ?? "未知"
@@ -327,6 +366,54 @@ struct TunnelDiagnostics: Decodable {
     var activeGatewayText: String {
         let name = activeGateway ?? ""
         return name.isEmpty ? "尚未建立隧道" : name
+    }
+
+    var addressModeText: String {
+        ProxyAddressMode(rawValue: proxyAddressMode ?? "")?.displayName ?? "未知"
+    }
+
+    /// 扩展没回话时，用本地日志拼一份「最小诊断」，至少能看出扩展走到哪一步。
+    static func fallback(config: ProxyConfig, log: [String], note: String) -> TunnelDiagnostics {
+        TunnelDiagnostics(
+            running: false,
+            listenHost: "-",
+            listenPort: Int(TunnelConstants.listenPort),
+            dns: config.core.dns.server,
+            name: config.name,
+            note: config.note,
+            packetCount: 0,
+            proxyConnections: 0,
+            settingsApplied: false,
+            fullTunnel: false,
+            lastError: note,
+            scope: nil,
+            matchHosts: config.matchHosts,
+            boundHosts: nil,
+            recentLog: log,
+            gatewayEnabled: nil,
+            gatewayName: nil,
+            gatewayPathHost: nil,
+            gatewayServers: nil,
+            activeGateway: nil,
+            proxyAddressMode: nil
+        )
+    }
+}
+
+enum ProxyAddressModePreference {
+    private static let key = TunnelConstants.proxyAddressModeKey
+
+    static var current: ProxyAddressMode {
+        get {
+            if let raw = UserDefaults.standard.string(forKey: key),
+               let value = ProxyAddressMode(rawValue: raw) {
+                return value
+            }
+            return .tunnel
+        }
+        set {
+            UserDefaults.standard.set(newValue.rawValue, forKey: key)
+        }
     }
 }
 

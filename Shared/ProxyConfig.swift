@@ -22,6 +22,8 @@ public enum TunnelConstants {
     public static let gatewayEnabledKey = "gatewayEnabled"
     /// 网关策略的覆盖文件名（App Group 内）。
     public static let gatewayFileName = "cloudpan-direct.json"
+    /// 代理地址走法："loopback"（127.0.0.1，默认）或 "tunnel"（198.18.0.1 + 把它的 /32 纳入隧道）。
+    public static let proxyAddressModeKey = "proxyAddressMode"
 }
 
 /// 代理范围，决定系统代理作用到哪些请求上。
@@ -120,6 +122,34 @@ public enum GatewayHandshake {
         let parts = firstLine.split(separator: " ", omittingEmptySubsequences: true)
         guard parts.count >= 2, parts[0].hasPrefix("HTTP/") else { return nil }
         return Int(parts[1])
+    }
+}
+
+/// 系统代理地址的两种走法。
+public enum ProxyAddressMode: String, CaseIterable {
+    /// 127.0.0.1：任何时刻都能监听，但个别系统版本可能不采纳为代理服务地址。
+    case loopback
+    /// 198.18.0.1：隧道自身地址，并把它的 /32 纳入 `includedRoutes`，
+    /// 让系统把「发往代理的连接」视作隧道路由内的目标。
+    case tunnel
+
+    public var displayName: String {
+        switch self {
+        case .loopback: return "127.0.0.1"
+        case .tunnel: return "198.18.0.1（隧道地址）"
+        }
+    }
+
+    public var proxyHost: String {
+        switch self {
+        case .loopback: return TunnelConstants.listenHost
+        case .tunnel: return TunnelConstants.tunnelAddress
+        }
+    }
+
+    public static func decode(_ raw: Any?) -> ProxyAddressMode? {
+        guard let text = raw as? String else { return nil }
+        return ProxyAddressMode(rawValue: text)
     }
 }
 

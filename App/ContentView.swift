@@ -66,6 +66,24 @@ struct ContentView: View {
                         .foregroundStyle(.secondary)
                 }
 
+                Section("代理地址") {
+                    Toggle("用隧道地址 198.18.0.1（实验）", isOn: Binding(
+                        get: { controller.proxyAddressMode == .tunnel },
+                        set: { newValue in
+                            Task { await controller.applyProxyAddressMode(newValue ? .tunnel : .loopback) }
+                        }
+                    ))
+                    .disabled(controller.isBusy)
+                    Text(controller.proxyAddressMode == .tunnel
+                         ? "系统代理指向 198.18.0.1:7078，并把该地址的 /32 纳入隧道路由——让系统认为「代理就在隧道里」。绑定失败会自动回落到 127.0.0.1。"
+                         : "系统代理指向 127.0.0.1:7078，不接管任何路由。若自检显示代理没生效，切到隧道地址再试。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Text("切换后需重新连接隧道。")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+
                 Section("代理范围") {
                     Toggle("接管全部网页流量", isOn: Binding(
                         get: { controller.scope == .all },
@@ -102,14 +120,18 @@ struct ContentView: View {
                         Text("网关列表：\(d.gatewayServersText)")
                         Text("当前网关：\(d.activeGatewayText)")
                         Text("代理地址：\(d.listenHost):\(d.listenPort)")
+                        Text("代理地址走法：\(d.addressModeText)")
                         Text("已绑定监听：\(d.boundHostsText)")
                         Text("改写域名：\(d.matchHostsText)")
                         Text("代理连接数：\(d.proxyConnections)")
                         Text("隧道内 IP 包：\(d.packetCount)（正常应为 0）")
                         if !d.lastError.isEmpty {
-                            Text("最近错误：\(d.lastError)")
+                            Text("\(d.running ? "最近错误" : "扩展响应")：\(d.lastError)")
                         }
                         if let log = d.recentLog, !log.isEmpty {
+                            Text("扩展日志（App Group · 最近 \(log.count) 条）")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
                             ForEach(Array(log.enumerated()), id: \.offset) { _, line in
                                 Text(line)
                                     .font(.system(.caption2, design: .monospaced))

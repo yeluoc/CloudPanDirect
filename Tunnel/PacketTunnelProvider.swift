@@ -34,6 +34,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     private var scope: ProxyScope = .matched
     private var proxyAddressInUse = TunnelConstants.listenHost
     private var gatewayPolicy: GatewayPolicy?
+    private var addressMode: ProxyAddressMode = .loopback
 
     /// 启动阶段的看门狗：到点无论如何先让隧道就绪，避免扩展被系统判超时。
     private static let startupDeadline: TimeInterval = 6
@@ -77,7 +78,8 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                 ProxyLog.error("本地代理未就绪，隧道照常启动，稍后可重连再试")
             }
 
-            self.applySettings(proxyHost: TunnelConstants.listenHost) { error in
+            self.addressMode = self.addressModeFromProvider
+        self.applySettings(proxyHost: self.addressMode.proxyHost) { error in
                 watchdog.cancel()
                 if let error {
                     self.lastErrorText = error.localizedDescription
@@ -89,11 +91,26 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                 self.logReady(proxyReady: ok)
                 finish.call(nil)
 
-                // 启动完成后再补绑隧道地址，只用于诊断与后续实验，不阻塞、不影响已下发的设置。
+                // 启动完成后再绑定隧道地址：tunnel 模式下代理就指着它，绑不上必须回退 loopback 重下发。
                 server.bindTunnelAddress { alt in
-                    ProxyLog.info(alt
-                        ? "隧道地址 \(TunnelConstants.tunnelAddress) 可监听（当前设置仍用 \(TunnelConstants.listenHost)）"
-                        : "隧道地址 \(TunnelConstants.tunnelAddress) 不可监听，保持 \(TunnelConstants.listenHost)")
+                    switch (self.addressMode, alt) {
+                    case (.tunnel, true):
+                        ProxyLog.info("代理地址 \(TunnelConstants.tunnelAddress) 已就绪，路由含该地址 /32")
+                    case (.tunnel, false):
+                        ProxyLog.error("隧道地址绑定失败，回退 \(TunnelConstants.listenHost) 并重下发设置")
+                        self.addressMode = .loopback
+                        self.applySettings(proxyHost: TunnelConstants.listenHost) { fallbackError in
+                            if let fallbackError {
+                                ProxyLog.error("回退下发也失败：\(fallbackError.localizedDescription)")
+                            } else {
+                                ProxyLog.info("已回退 \(TunnelConstants.listenHost):\(TunnelConstants.listenPort)")
+                            }
+                        }
+                    case (.loopback, true):
+                        ProxyLog.info("隧道地址 \(TunnelConstants.tunnelAddress) 可监听（当前设置用 \(TunnelConstants.listenHost)）")
+                    case (.loopback, false):
+                        ProxyLog.info("隧道地址 \(TunnelConstants.tunnelAddress) 不可监听，保持 \(TunnelConstants.listenHost)")
+                    }
                 }
             }
         }
@@ -121,6 +138,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             "scope": scope.rawValue,
             "matchHosts": activeConfig.matchHosts,
             "boundHosts": proxyServer?.boundHosts ?? [],
+            "proxyAddressMode": addressMode.rawValue,
             "gatewayEnabled": gatewayPolicy != nil,
             "gatewayName": gatewayPolicy?.name ?? "",
             "gatewayPathHost": gatewayPolicy?.pathHost ?? "",
@@ -137,11 +155,23 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
 
     /// 路由永远不接管：`includedRoutes` 空、`excludedRoutes` 收掉默认路由。
     /// 代理设置单独下发，作用范围由 `scope` 决定。
-    private func makeNetworkSettings(config: ProxyConfig, scope: ProxyScope, proxyHost: String) -> NETunnelNetworkSettings {
+    private func makeNetworkSettings(config: ProxyConfig,
+                                     scope: ProxyScope,
+                                     proxyHost: String,
+                                     mode: ProxyAddressMode) -> NETunnelNetworkSettings {
         let settings = NEPacketTunnelNetworkSettings(tunnelRemoteAddress: TunnelConstants.tunnelAddress)
 
         let ipv4 = NEIPv4Settings(addresses: [TunnelConstants.tunnelAddress], subnetMasks: ["255.255.0.0"])
-        ipv4.includedRoutes = []
+        switch mode {
+        case .loopback:
+            ipv4.includedRoutes = []
+        case .tunnel:
+            // 只把代理自身的地址纳入隧道，其它流量一律不进：
+            // 系统只有在「目标属于隧道路由」时才会把这份 proxySettings 应用到连接上，
+            // 而发往接口地址的包由内核本地投递，不会进 packetFlow，也就不会形成黑洞。
+            ipv4.includedRoutes = [NEIPv4Route(destinationAddress: TunnelConstants.tunnelAddress,
+                                              subnetMask: "255.255.255.255")]
+        }
         ipv4.excludedRoutes = [NEIPv4Route.default()]
         settings.ipv4Settings = ipv4
 
@@ -168,7 +198,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     }
 
     private func applySettings(proxyHost: String, completion: @escaping (Error?) -> Void) {
-        let settings = makeNetworkSettings(config: activeConfig, scope: scope, proxyHost: proxyHost)
+        let settings = makeNetworkSettings(config: activeConfig, scope: scope, proxyHost: proxyHost, mode: addressMode)
         setTunnelNetworkSettings(settings) { error in
             if error == nil {
                 self.proxyAddressInUse = proxyHost
@@ -184,7 +214,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
 
     private func logReady(proxyReady: Bool) {
         let gatewayText = gatewayPolicy.map { "\($0.name)/\($0.servers.count)个网关" } ?? "未启用"
-        ProxyLog.info("隧道就绪：代理=\(proxyAddressInUse):\(TunnelConstants.listenPort)（\(proxyReady ? "已监听" : "未就绪"))，范围=\(scope.displayName)，DNS=\(activeConfig.core.dns.server)，改写域名=\(activeConfig.matchHosts.joined(separator: ","))，免流出口=\(gatewayText)")
+        ProxyLog.info("隧道就绪：代理=\(proxyAddressInUse):\(TunnelConstants.listenPort)（\(proxyReady ? "已监听" : "未就绪"))，走法=\(addressMode.rawValue)，范围=\(scope.displayName)，DNS=\(activeConfig.core.dns.server)，改写域名=\(activeConfig.matchHosts.joined(separator: ","))，免流出口=\(gatewayText)")
     }
 
     /// 代理范围由 App 写进 providerConfiguration；兼容 v4 的旧布尔键。
@@ -197,6 +227,16 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             return value
         }
         return .matched
+    }
+
+    /// 代理地址走法，由 App 写进 providerConfiguration，默认 loopback。
+    private var addressModeFromProvider: ProxyAddressMode {
+        let dict = (protocolConfiguration as? NETunnelProviderProtocol)?.providerConfiguration
+        if let raw = dict?[TunnelConstants.proxyAddressModeKey],
+           let value = ProxyAddressMode.decode(raw) {
+            return value
+        }
+        return .loopback
     }
 
     /// 是否启用免流网关，由 App 写进 providerConfiguration，默认开。

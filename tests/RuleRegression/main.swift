@@ -93,5 +93,30 @@ check("scope 字符串解码", ProxyScope.decode("all")?.rawValue ?? "nil", "all
 check("scope 旧布尔解码", ProxyScope.decode(true)?.rawValue ?? "nil", "all")
 check("scope 未知值回 nil", "\(ProxyScope.decode("weird") == nil)", "true")
 
+// 9. 免流网关（云盘直连，取自 Mihomo X v1.9.82）
+let gw = GatewayPolicy.cloudPanDirect
+check("网关数量", "\(gw.servers.count)", "5")
+check("网关首选", gw.servers[0].host, "110.242.70.68")
+check("网关最后一个", gw.servers[4].host, "39.156.69.198")
+check("网关伪装主机", gw.pathHost, "hydownload.pan.wo.cn")
+
+let gwDecision = RuleEngine.decide(host: "hydownload.pan.wo.cn", port: 443, isConnect: true, config: config, gateway: gw)
+check("命中网关 → mode", gwDecision.mode.rawValue, "gateway")
+check("命中网关 → upstream 仍是原域名", "\(gwDecision.upstreamHost):\(gwDecision.upstreamPort)", "hydownload.pan.wo.cn:443")
+checkData("网关握手报文（del_host = true 时不写 Host）",
+          GatewayHandshake.connectRequest(pathHost: gw.pathHost, port: 443, delHost: gw.delHost),
+          "CONNECT hydownload.pan.wo.cn:443 HTTP/1.1\r\n\r\n")
+checkData("网关握手报文（del_host = false 时带 Host）",
+          GatewayHandshake.connectRequest(pathHost: gw.pathHost, port: 443, delHost: false),
+          "CONNECT hydownload.pan.wo.cn:443 HTTP/1.1\r\nHost: hydownload.pan.wo.cn:443\r\n\r\n")
+check("200 状态解析", "\(GatewayHandshake.statusCode(in: Data("HTTP/1.1 200 Connection Established\r\n\r\n".utf8)) ?? -1)", "200")
+check("403 状态解析", "\(GatewayHandshake.statusCode(in: Data("HTTP/1.1 403 Forbidden\r\n\r\n".utf8)) ?? -1)", "403")
+check("非 HTTP 响应返回 nil", "\(GatewayHandshake.statusCode(in: Data([0x16, 0x03, 0x01])) == nil)", "true")
+
+let gwOff = RuleEngine.decide(host: "hydownload.pan.wo.cn", port: 443, isConnect: true, config: config)
+check("关掉网关 → 退回改头直连", gwOff.mode.rawValue, "rewrite")
+let gwUnmatched = RuleEngine.decide(host: "www.baidu.com", port: 443, isConnect: true, config: config, gateway: gw)
+check("未命中域名 → 仍直连，不走网关", gwUnmatched.mode.rawValue, "passthrough")
+
 print("\n\(cases - failures)/\(cases) passed")
 exit(failures == 0 ? 0 : 1)

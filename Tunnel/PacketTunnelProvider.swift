@@ -31,6 +31,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     private var lastErrorText: String?
     private var scope: ProxyScope = .matched
     private var proxyAddressInUse = TunnelConstants.listenHost
+    private var gatewayPolicy: GatewayPolicy?
 
     override func startTunnel(options: [String: NSObject]?, completionHandler: @escaping (Error?) -> Void) {
         let config = ConfigStore.load()
@@ -42,9 +43,15 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         }
         activeConfig = config
         scope = scopeFromProvider
+        gatewayPolicy = gatewayEnabledFromProvider ? ConfigStore.loadGateway() : nil
+        if let gatewayPolicy {
+            ProxyLog.info("免流出口：\(gatewayPolicy.name)（\(gatewayPolicy.servers.count) 个网关，CONNECT \(gatewayPolicy.pathHost)）")
+        } else {
+            ProxyLog.info("免流出口：未启用网关，走 svpn.json 改头直连")
+        }
 
         let finish = CompletionOnce(completionHandler)
-        let server = LocalProxyServer(config: config)
+        let server = LocalProxyServer(config: config, gateway: gatewayPolicy)
 
         server.start { [weak self] ok in
             guard let self else {
@@ -114,6 +121,11 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             "scope": scope.rawValue,
             "matchHosts": activeConfig.matchHosts,
             "boundHosts": proxyServer?.boundHosts ?? [],
+            "gatewayEnabled": gatewayPolicy != nil,
+            "gatewayName": gatewayPolicy?.name ?? "",
+            "gatewayPathHost": gatewayPolicy?.pathHost ?? "",
+            "gatewayServers": gatewayPolicy?.servers.map(\.name) ?? [],
+            "activeGateway": proxyServer?.activeGatewayName ?? "",
             "recentLog": ProxyLog.recentLines(limit: 30),
             "lastError": lastErrorText ?? ""
         ]
@@ -172,7 +184,8 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     }
 
     private func logReady() {
-        ProxyLog.info("隧道就绪：代理=\(proxyAddressInUse):\(TunnelConstants.listenPort)，范围=\(scope.displayName)，DNS=\(activeConfig.core.dns.server)，改写域名=\(activeConfig.matchHosts.joined(separator: ","))")
+        let gatewayText = gatewayPolicy.map { "\($0.name)/\($0.servers.count)个网关" } ?? "未启用"
+        ProxyLog.info("隧道就绪：代理=\(proxyAddressInUse):\(TunnelConstants.listenPort)，范围=\(scope.displayName)，DNS=\(activeConfig.core.dns.server)，改写域名=\(activeConfig.matchHosts.joined(separator: ","))，免流出口=\(gatewayText)")
     }
 
     /// 代理范围由 App 写进 providerConfiguration；兼容 v4 的旧布尔键。
@@ -185,6 +198,15 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             return value
         }
         return .matched
+    }
+
+    /// 是否启用免流网关，由 App 写进 providerConfiguration，默认开。
+    private var gatewayEnabledFromProvider: Bool {
+        let dict = (protocolConfiguration as? NETunnelProviderProtocol)?.providerConfiguration
+        if let value = dict?[TunnelConstants.gatewayEnabledKey] as? Bool {
+            return value
+        }
+        return true
     }
 
     /// 兜底计数：正常情况下永远是 0（没有任何路由进隧道）。

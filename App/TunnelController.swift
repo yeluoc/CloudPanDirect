@@ -11,6 +11,7 @@ final class TunnelController: ObservableObject {
     @Published var errorMessage: String?
     @Published private(set) var diagnostics: TunnelDiagnostics?
     @Published private(set) var scope: ProxyScope = ProxyScopePreference.current
+    @Published private(set) var gatewayEnabled: Bool = GatewayPreference.enabled
     @Published private(set) var selfTestText: String?
 
     private var manager: NETunnelProviderManager?
@@ -18,6 +19,7 @@ final class TunnelController: ObservableObject {
 
     init() {
         config = ConfigStore.load()
+        gatewayEnabled = GatewayPreference.enabled
         statusObserver = NotificationCenter.default.addObserver(
             forName: .NEVPNStatusDidChange,
             object: nil,
@@ -127,6 +129,7 @@ final class TunnelController: ObservableObject {
         [
             TunnelConstants.providerConfigKey: TunnelConstants.configFileName,
             TunnelConstants.proxyScopeKey: scope.rawValue,
+            TunnelConstants.gatewayEnabledKey: gatewayEnabled,
             // v4 的旧键保留，老版本扩展读到它也不会误解成「接管路由」。
             TunnelConstants.fullTunnelKey: scope == .all
         ]
@@ -149,6 +152,27 @@ final class TunnelController: ObservableObject {
             errorMessage = newValue == .all
                 ? "已切换为「全部网页流量」，重新连接后生效。路由不会被接管，未命中规则的请求直连。"
                 : "已切换为「仅规则域名」，重新连接后生效。其它 App 完全不受影响。"
+        } catch {
+            errorMessage = describe(error)
+        }
+    }
+
+    /// 开关免流网关（云盘直连）。关掉就走 `svpn.json` 的改头直连写法。
+    func applyGateway(_ enabled: Bool) async {
+        GatewayPreference.enabled = enabled
+        gatewayEnabled = enabled
+        guard let manager, let proto = manager.protocolConfiguration as? NETunnelProviderProtocol else {
+            errorMessage = "配置尚未安装，先连接一次即可保存"
+            return
+        }
+        proto.providerConfiguration = providerConfiguration(scope: scope)
+        manager.protocolConfiguration = proto
+        do {
+            try await manager.saveToPreferences()
+            try await manager.loadFromPreferences()
+            errorMessage = enabled
+                ? "已启用云盘直连网关，重新连接后生效"
+                : "已关闭网关，改用 svpn.json 的改头直连，重新连接后生效"
         } catch {
             errorMessage = describe(error)
         }
@@ -256,6 +280,11 @@ struct TunnelDiagnostics: Decodable {
     let matchHosts: [String]?
     let boundHosts: [String]?
     let recentLog: [String]?
+    let gatewayEnabled: Bool?
+    let gatewayName: String?
+    let gatewayPathHost: String?
+    let gatewayServers: [String]?
+    let activeGateway: String?
 
     var scopeText: String {
         ProxyScope(rawValue: scope ?? "")?.displayName ?? "未知"
@@ -269,6 +298,39 @@ struct TunnelDiagnostics: Decodable {
     var boundHostsText: String {
         let hosts = boundHosts ?? []
         return hosts.isEmpty ? "未绑定" : hosts.joined(separator: "、")
+    }
+
+    var gatewayText: String {
+        guard gatewayEnabled == true else { return "未启用（改头直连 svpn.json）" }
+        let name = gatewayName ?? ""
+        let host = gatewayPathHost ?? ""
+        return host.isEmpty ? name : "\(name) → CONNECT \(host)"
+    }
+
+    var gatewayServersText: String {
+        let servers = gatewayServers ?? []
+        return servers.isEmpty ? "无" : servers.joined(separator: "、")
+    }
+
+    var activeGatewayText: String {
+        let name = activeGateway ?? ""
+        return name.isEmpty ? "尚未建立隧道" : name
+    }
+}
+
+enum GatewayPreference {
+    private static let key = TunnelConstants.gatewayEnabledKey
+
+    static var enabled: Bool {
+        get {
+            if UserDefaults.standard.object(forKey: key) == nil {
+                return true
+            }
+            return UserDefaults.standard.bool(forKey: key)
+        }
+        set {
+            UserDefaults.standard.set(newValue, forKey: key)
+        }
     }
 }
 

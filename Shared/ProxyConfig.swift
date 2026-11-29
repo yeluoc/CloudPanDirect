@@ -18,6 +18,10 @@ public enum TunnelConstants {
     public static let proxyScopeKey = "proxyScope"
     /// v4 的旧键：是否接管默认路由。仅作向后兼容读取，v5 起永不接管路由。
     public static let fullTunnelKey = "fullTunnel"
+    /// 是否使用免流网关（云盘直连）。默认开，关掉就走 `svpn.json` 的改头直连写法。
+    public static let gatewayEnabledKey = "gatewayEnabled"
+    /// 网关策略的覆盖文件名（App Group 内）。
+    public static let gatewayFileName = "cloudpan-direct.json"
 }
 
 /// 代理范围，决定系统代理作用到哪些请求上。
@@ -43,6 +47,79 @@ public enum ProxyScope: String, CaseIterable {
             return flag ? .all : .matched
         }
         return nil
+    }
+}
+
+/// 一条免流网关（HTTP 代理形式）：TCP 连到网关，用 `CONNECT <免流主机>:443` 建立隧道。
+/// 这是 Mihomo X（v1.9.82）`data/proxies/云盘直连.yaml` 里的写法：
+/// `type: http` + `path: "@hydownload.pan.wo.cn"` + `del_host: true`。
+public struct GatewayEndpoint: Codable, Equatable {
+    public var name: String
+    public var host: String
+    public var port: Int
+
+    public init(name: String, host: String, port: Int = 443) {
+        self.name = name
+        self.host = host
+        self.port = port
+    }
+}
+
+/// 一组免流网关 + 对外伪装的主机名。
+public struct GatewayPolicy: Codable, Equatable {
+    public var name: String
+    public var note: String
+    /// CONNECT 请求行里使用的主机，也是计费侧看到的「免流域名」。
+    public var pathHost: String
+    /// true 表示不发送默认的 `Host:` 头（对应 `del_host: true`）。
+    public var delHost: Bool
+    public var servers: [GatewayEndpoint]
+
+    public init(name: String, note: String, pathHost: String, delHost: Bool, servers: [GatewayEndpoint]) {
+        self.name = name
+        self.note = note
+        self.pathHost = pathHost
+        self.delHost = delHost
+        self.servers = servers
+    }
+
+    /// 取自 Mihomo X v1.9.82 `data/proxies/云盘直连.yaml`（联通云盘免流）。
+    public static let cloudPanDirect = GatewayPolicy(
+        name: "云盘直连",
+        note: "联通云盘免流网关（Mihomo X v1.9.82 / data/proxies/云盘直连.yaml）",
+        pathHost: "hydownload.pan.wo.cn",
+        delHost: true,
+        servers: [
+            GatewayEndpoint(name: "保定联通A", host: "110.242.70.68"),
+            GatewayEndpoint(name: "保定联通B", host: "110.242.70.69"),
+            GatewayEndpoint(name: "南京联通A", host: "153.3.237.117"),
+            GatewayEndpoint(name: "苏州联通A", host: "157.0.146.158"),
+            GatewayEndpoint(name: "北京联通D", host: "39.156.69.198")
+        ]
+    )
+}
+
+/// 网关握手报文的构造，单独抽出来便于逐字节回归。
+public enum GatewayHandshake {
+
+    /// 建立隧道用的请求：`CONNECT <免流主机>:<端口> HTTP/1.1`。
+    /// `delHost` 为 true 时不写 `Host:` 行，与 mihomo 的 `del_host: true` 一致。
+    public static func connectRequest(pathHost: String, port: Int, delHost: Bool) -> Data {
+        var text = "CONNECT \(pathHost):\(port) HTTP/1.1\r\n"
+        if !delHost {
+            text += "Host: \(pathHost):\(port)\r\n"
+        }
+        text += "\r\n"
+        return Data(text.utf8)
+    }
+
+    /// 从网关响应里取状态码；不是 `HTTP/1.x 200` 就返回 nil。
+    public static func statusCode(in data: Data) -> Int? {
+        guard let text = String(data: data, encoding: .utf8),
+              let firstLine = text.components(separatedBy: "\r\n").first else { return nil }
+        let parts = firstLine.split(separator: " ", omittingEmptySubsequences: true)
+        guard parts.count >= 2, parts[0].hasPrefix("HTTP/") else { return nil }
+        return Int(parts[1])
     }
 }
 

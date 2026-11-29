@@ -47,6 +47,25 @@ struct ContentView: View {
                     }
                 }
 
+                Section("免流出口") {
+                    Toggle("使用云盘直连网关", isOn: Binding(
+                        get: { controller.gatewayEnabled },
+                        set: { newValue in Task { await controller.applyGateway(newValue) } }
+                    ))
+                    .disabled(controller.isBusy)
+                    Text("取自 Mihomo X v1.9.82《云盘直连》：TCP 连到联通网关，用 CONNECT \(GatewayPolicy.cloudPanDirect.pathHost):443 建隧道，命中规则的流量从这里出去。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    ForEach(GatewayPolicy.cloudPanDirect.servers, id: \.name) { server in
+                        Text("\(server.name)  \(server.host):\(server.port)")
+                            .font(.system(.caption2, design: .monospaced))
+                            .foregroundStyle(.secondary)
+                    }
+                    Text("网关按顺序尝试，连不上自动换下一个；全部失败会回退直连（不免流，但不会断网）。重新连接后生效。")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+
                 Section("代理范围") {
                     Toggle("接管全部网页流量", isOn: Binding(
                         get: { controller.scope == .all },
@@ -79,6 +98,9 @@ struct ContentView: View {
                         Text("扩展运行：\(d.running ? "是" : "否")")
                         Text("网络设置下发：\(d.settingsApplied ? "成功" : "未完成")")
                         Text("代理范围：\(d.scopeText)")
+                        Text("免流出口：\(d.gatewayText)")
+                        Text("网关列表：\(d.gatewayServersText)")
+                        Text("当前网关：\(d.activeGatewayText)")
                         Text("代理地址：\(d.listenHost):\(d.listenPort)")
                         Text("已绑定监听：\(d.boundHostsText)")
                         Text("改写域名：\(d.matchHostsText)")

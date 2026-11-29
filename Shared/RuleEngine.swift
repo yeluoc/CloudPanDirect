@@ -5,9 +5,19 @@ public enum ProxyScheme: String {
     case https
 }
 
+/// 一条连接该怎么走。
+public enum RoutingMode: String {
+    /// 没命中规则：按原始目标直连。
+    case passthrough
+    /// 命中 `svpn.json` 的改写规则：按模板改头后直连规则里的对端。
+    case rewrite
+    /// 命中免流网关：先连网关，用 `CONNECT <免流主机>` 建立隧道。
+    case gateway
+}
+
 /// 一条连接在规则表里命中后的完整处理结果。
 public struct RoutingDecision {
-    /// 实际要连的对端地址：规则里 `ip` 非空且命中时就是它，否则保持原始域名。
+    /// 实际要连的对端地址：改写时是规则里的 IP，网关模式是原始域名。
     public let upstreamHost: String
     public let upstreamPort: Int
     /// 明文请求使用的改写模板（原样取自配置）。
@@ -15,12 +25,12 @@ public struct RoutingDecision {
     /// 需要从原始请求里删掉的请求头（小写化前的原始写法保留在配置里）。
     public let deletedHeaderNames: Set<String>
     public let scheme: ProxyScheme
-    /// true 表示没命中免流规则：按原始目标直连，不做任何改写。
-    ///
-    /// v5 起引入。v4 之前「所有 CONNECT 一律改投 `core.https.ip`」的写法只有在
-    /// 代理只处理白名单域名时才安全；一旦代理范围放开到全部流量，任意 HTTPS 都会被
-    /// 劫持到免流 IP 上，表现就是「开了隧道全网没网」。
-    public let isPassThrough: Bool
+    public let mode: RoutingMode
+    /// 命中免流网关时带出来的网关策略；其余模式为 nil。
+    public let gateway: GatewayPolicy?
+
+    /// 兼容 v5 语义：没命中规则时为 true。
+    public var isPassThrough: Bool { mode == .passthrough }
 
     /// 展开模板时替换 `[H]` 用的 authority，始终带端口，语义与 Android 侧一致。
     public var authority: String {
@@ -32,13 +42,15 @@ public struct RoutingDecision {
                 template: String,
                 deletedHeaderNames: Set<String>,
                 scheme: ProxyScheme,
-                isPassThrough: Bool) {
+                mode: RoutingMode,
+                gateway: GatewayPolicy? = nil) {
         self.upstreamHost = upstreamHost
         self.upstreamPort = upstreamPort
         self.template = template
         self.deletedHeaderNames = deletedHeaderNames
         self.scheme = scheme
-        self.isPassThrough = isPassThrough
+        self.mode = mode
+        self.gateway = gateway
     }
 }
 
@@ -57,32 +69,47 @@ public enum RuleEngine {
     ///   - host: 客户端请求的目标域名（CONNECT 或绝对 URL 中解析得到）。
     ///   - port: 客户端请求的目标端口。
     ///   - isConnect: 是否为 CONNECT 隧道（TLS 透传）。
+    ///   - gateway: 免流网关策略。给了它且命中域名时优先走网关，
+    ///     没给就退回 `svpn.json` 的「改头直连规则 IP」写法。
     public static func decide(host: String,
                               port: Int,
                               isConnect: Bool,
-                              config: ProxyConfig) -> RoutingDecision {
+                              config: ProxyConfig,
+                              gateway: GatewayPolicy? = nil) -> RoutingDecision {
         let httpsRule = config.core.https
         let httpRule = config.core.http
         let matched = config.matches(host: host)
 
-        // 443、CONNECT、以及模板点名的主机都归 HTTPS 规则管；命中且规则给了 IP 才改写。
         let whitelistHost = ProxyConfig.whitelistHost(inTemplate: httpsRule.first)
         let isWhitelistHost = whitelistHost.map { host.caseInsensitiveCompare($0) == .orderedSame } ?? false
-        if isConnect || port == httpsRule.port || (isWhitelistHost && !httpsRule.ip.isEmpty) {
+        let isHTTPS = isConnect || port == httpsRule.port || (isWhitelistHost && !httpsRule.ip.isEmpty)
+
+        if isHTTPS {
+            let targetPort = port > 0 ? port : httpsRule.port
+
+            if matched, let gateway, isConnect {
+                return RoutingDecision(upstreamHost: host,
+                                       upstreamPort: targetPort,
+                                       template: httpsRule.first,
+                                       deletedHeaderNames: httpsRule.deletedHeaderNames,
+                                       scheme: .https,
+                                       mode: .gateway,
+                                       gateway: gateway)
+            }
             if matched, !httpsRule.ip.isEmpty {
                 return RoutingDecision(upstreamHost: httpsRule.ip,
                                        upstreamPort: httpsRule.port,
                                        template: httpsRule.first,
                                        deletedHeaderNames: httpsRule.deletedHeaderNames,
                                        scheme: .https,
-                                       isPassThrough: false)
+                                       mode: .rewrite)
             }
             return RoutingDecision(upstreamHost: host,
-                                   upstreamPort: port > 0 ? port : httpsRule.port,
+                                   upstreamPort: targetPort,
                                    template: httpsRule.first,
                                    deletedHeaderNames: [],
                                    scheme: .https,
-                                   isPassThrough: true)
+                                   mode: .passthrough)
         }
 
         if matched, !httpRule.ip.isEmpty {
@@ -91,14 +118,14 @@ public enum RuleEngine {
                                    template: httpRule.first,
                                    deletedHeaderNames: httpRule.deletedHeaderNames,
                                    scheme: .http,
-                                   isPassThrough: false)
+                                   mode: .rewrite)
         }
         return RoutingDecision(upstreamHost: host,
                                upstreamPort: port > 0 ? port : 80,
                                template: httpRule.first,
                                deletedHeaderNames: [],
                                scheme: .http,
-                               isPassThrough: true)
+                               mode: .passthrough)
     }
 
     /// 解析绝对形式请求目标 `http://[user@]host[:port]/path`。

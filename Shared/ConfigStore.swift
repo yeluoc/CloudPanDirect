@@ -44,6 +44,18 @@ public enum ConfigStore {
         return .fallback
     }
 
+    /// 免流网关：App Group 里有 `cloudpan-direct.json` 就用它（可在 App 里覆盖），
+    /// 否则用内置的「云盘直连」策略（取自 Mihomo X v1.9.82）。
+    public static func loadGateway() -> GatewayPolicy? {
+        if let url = containerURL()?.appendingPathComponent(TunnelConstants.gatewayFileName),
+           let data = try? Data(contentsOf: url),
+           let policy = try? JSONDecoder().decode(GatewayPolicy.self, from: data),
+           !policy.servers.isEmpty {
+            return policy
+        }
+        return .cloudPanDirect
+    }
+
     /// 把配置写回 App Group，扩展在下次启动隧道时读取。
     @discardableResult
     public static func save(_ config: ProxyConfig) -> Bool {

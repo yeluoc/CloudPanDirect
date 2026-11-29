@@ -23,6 +23,8 @@ public final class LocalProxyServer {
     private let queue = DispatchQueue(label: "com.zaka.baidudirect.proxy.listener")
     private var listener: NWListener?
     private var sessions: [UUID: ProxySession] = [:]
+    /// 已接受的客户端连接数，仅用于诊断展示。
+    public private(set) var connectionCount = 0
 
     public init(config: ProxyConfig) {
         self.config = config
@@ -74,6 +76,7 @@ public final class LocalProxyServer {
         let session = ProxySession(client: connection, config: config) { [weak self] id in
             self?.queue.async { self?.sessions.removeValue(forKey: id) }
         }
+        connectionCount += 1
         queue.async { self.sessions[session.id] = session }
         session.start()
     }

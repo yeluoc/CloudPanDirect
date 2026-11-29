@@ -24,6 +24,9 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
 
     private var proxyServer: LocalProxyServer?
     private var activeConfig: ProxyConfig = .fallback
+    private var packetCount = 0
+    private var settingsApplied = false
+    private var lastErrorText: String?
 
     override func startTunnel(options: [String: NSObject]?, completionHandler: @escaping (Error?) -> Void) {
         let config = ConfigStore.load()
@@ -49,13 +52,17 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         setTunnelNetworkSettings(settings) { [weak self] error in
             guard let self else { return }
             if let error {
+                self.lastErrorText = error.localizedDescription
                 ProxyLog.error("隧道设置下发失败：\(error.localizedDescription)")
                 self.proxyServer?.stop()
                 self.proxyServer = nil
                 completionHandler(error)
                 return
             }
-            ProxyLog.info("隧道就绪，DNS=\(config.core.dns.server)，代理=\(TunnelConstants.listenHost):\(TunnelConstants.listenPort)")
+            self.settingsApplied = true
+            self.lastErrorText = nil
+            self.startPacketCounter()
+            ProxyLog.info("隧道就绪，DNS=\(config.core.dns.server)，代理=\(TunnelConstants.listenHost):\(TunnelConstants.listenPort)，接管模式=\(self.isFullTunnelEnabled)")
             completionHandler(nil)
         }
     }
@@ -74,7 +81,12 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             "listenPort": Int(TunnelConstants.listenPort),
             "dns": activeConfig.core.dns.server,
             "name": activeConfig.name,
-            "note": activeConfig.note
+            "note": activeConfig.note,
+            "packetCount": packetCount,
+            "proxyConnections": proxyServer?.connectionCount ?? 0,
+            "settingsApplied": settingsApplied,
+            "fullTunnel": isFullTunnelEnabled,
+            "lastError": lastErrorText ?? ""
         ]
         let data = try? JSONSerialization.data(withJSONObject: payload)
         completionHandler?(data)
@@ -88,9 +100,27 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     private func makeNetworkSettings(config: ProxyConfig) -> NETunnelNetworkSettings {
         let settings = NEPacketTunnelNetworkSettings(tunnelRemoteAddress: TunnelConstants.listenHost)
 
-        let ipv4 = NEIPv4Settings(addresses: ["10.7.0.1"], subnetMasks: ["255.255.255.0"])
-        ipv4.includedRoutes = []
-        ipv4.excludedRoutes = [NEIPv4Route.default()]
+        let ipv4 = NEIPv4Settings(addresses: ["198.18.0.1"], subnetMasks: ["255.255.0.0"])
+        if isFullTunnelEnabled {
+            // 接管模式：默认路由进隧道；排除隧道虚拟网段、私有网段、免流目标与 DNS，
+            // 避免扩展自己的上游连接被再次捕获造成环路。
+            ipv4.includedRoutes = [NEIPv4Route.default()]
+            var excluded: [NEIPv4Route] = [
+                NEIPv4Route(destinationAddress: "198.18.0.0", subnetMask: "255.254.0.0"),
+                NEIPv4Route(destinationAddress: "10.0.0.0", subnetMask: "255.0.0.0"),
+                NEIPv4Route(destinationAddress: "172.16.0.0", subnetMask: "255.240.0.0"),
+                NEIPv4Route(destinationAddress: "192.168.0.0", subnetMask: "255.255.0.0"),
+                NEIPv4Route(destinationAddress: config.core.dns.server, subnetMask: "255.255.255.255")
+            ]
+            for target in [config.core.https.ip, config.core.http.ip] where !target.isEmpty {
+                excluded.append(NEIPv4Route(destinationAddress: target, subnetMask: "255.255.255.255"))
+            }
+            ipv4.excludedRoutes = excluded
+        } else {
+            // 代理模式：不接管任何 IP 报文，只依赖系统代理设置，不影响其它 App 上网。
+            ipv4.includedRoutes = []
+            ipv4.excludedRoutes = [NEIPv4Route.default()]
+        }
         settings.ipv4Settings = ipv4
 
         settings.dnsSettings = NEDNSSettings(servers: [config.core.dns.server])
@@ -110,5 +140,24 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         settings.proxySettings = proxy
 
         return settings
+    }
+
+    /// 接管模式开关由 App 写进 providerConfiguration，默认关闭。
+    private var isFullTunnelEnabled: Bool {
+        let proto = protocolConfiguration as? NETunnelProviderProtocol
+        return (proto?.providerConfiguration?[TunnelConstants.fullTunnelKey] as? Bool) ?? false
+    }
+
+    /// 统计进入隧道的 IP 包数量：数字为 0 就说明流量根本没被接管。
+    private func startPacketCounter() {
+        packetFlow.readPackets { [weak self] packets, _ in
+            guard let self else { return }
+            let before = packetCount
+            packetCount += packets.count
+            if before / 50 != packetCount / 50 {
+                ProxyLog.info("隧道已收到 \(packetCount) 个 IP 包")
+            }
+            startPacketCounter()
+        }
     }
 }

@@ -47,6 +47,37 @@ struct ContentView: View {
                     }
                 }
 
+                Section("接管模式") {
+                    Toggle("默认路由进隧道", isOn: Binding(
+                        get: { controller.fullTunnelEnabled },
+                        set: { newValue in Task { await controller.applyFullTunnel(newValue) } }
+                    ))
+                    .disabled(controller.isBusy)
+                    Text("关闭时只下发系统代理，不影响其它 App 上网；打开后默认路由进隧道，不走代理的 App 会断网。切换后需重新连接。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+
+                Section("诊断") {
+                    Button("刷新诊断") {
+                        Task { await controller.refreshDiagnostics() }
+                    }
+                    if let d = controller.diagnostics {
+                        Text("扩展运行：\(d.running ? "是" : "否")")
+                        Text("网络设置下发：\(d.settingsApplied ? "成功" : "未完成")")
+                        Text("收到 IP 包：\(d.packetCount)")
+                        Text("代理连接数：\(d.proxyConnections)")
+                        Text("接管模式：\(d.fullTunnel ? "开" : "关")")
+                        Text("代理监听：\(d.listenHost):\(d.listenPort)")
+                        if !d.lastError.isEmpty {
+                            Text("最近错误：\(d.lastError)")
+                        }
+                    } else {
+                        Text("暂无诊断数据：隧道未连接，或扩展未响应")
+                            .foregroundStyle(.secondary)
+                    }
+                }
+
                 Section("使用说明") {
                     Text("隧道只会把 HTTP/HTTPS 请求交给本地代理并按规则改写，不接管其他 IP 流量。首次使用需在系统设置里允许 VPN 配置，并在开发者证书处信任本应用。")
                         .font(.footnote)

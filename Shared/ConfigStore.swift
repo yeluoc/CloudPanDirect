@@ -12,6 +12,8 @@ public enum TunnelConstants {
     public static let configFileName = "svpn.json"
     /// 通过 providerConfiguration 传给扩展的键。
     public static let providerConfigKey = "configFileName"
+    /// 接管模式开关：默认路由是否进隧道。
+    public static let fullTunnelKey = "fullTunnel"
 }
 
 /// App Group，用于 App 与扩展共享配置文件。

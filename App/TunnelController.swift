@@ -247,6 +247,18 @@ final class TunnelController: ObservableObject {
         Task { await refreshDiagnostics() }
     }
 
+    /// 诊断为空时的分级提示：区分「隧道没连上」与「连上了但扩展没响应」。
+    var diagnosticHint: String {
+        switch status {
+        case .connected:
+            return "隧道已连接，但扩展没返回诊断：可能是刚启动还没就绪，等 2 秒再点「刷新诊断」；若一直为空，说明扩展进程异常退出，请在系统「设置 → 通用 → VPN 与设备管理」里看是否有报错，或删掉旧 VPN 配置后重连。"
+        case .connecting, .reasserting, .disconnecting:
+            return "隧道正在连接（\(statusText)），等 2 秒再刷新诊断。"
+        default:
+            return "隧道未连接（当前状态：\(statusText)）。先在首页点「启用隧道」；如果开关自己弹回，说明扩展没被允许启动——免费证书签的包会这样，packet-tunnel-provider 需要付费开发者账号。"
+        }
+    }
+
     /// 把 NEVPNError 的裸错误码翻成人话。
     private func describe(_ error: Error) -> String {
         let ns = error as NSError

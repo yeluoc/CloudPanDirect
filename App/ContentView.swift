@@ -117,7 +117,8 @@ struct ContentView: View {
                             }
                         }
                     } else {
-                        Text("暂无诊断数据：隧道未连接，或扩展未响应")
+                        Text(controller.diagnosticHint)
+                            .font(.footnote)
                             .foregroundStyle(.secondary)
                     }
                 }

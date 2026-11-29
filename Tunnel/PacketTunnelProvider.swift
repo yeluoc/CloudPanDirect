@@ -14,14 +14,16 @@ enum TunnelError: LocalizedError {
 
 /// 网络扩展入口。负责三件事：
 /// 1. 读取与 `svpn.json` 同构的配置；
-/// 2. 启动本地 HTTP/HTTPS 代理（规则改写都在这里发生）；
+/// 2. 启动本地 HTTP/HTTPS 代理（规则改写与免流网关握手都在这里发生）；
 /// 3. 向系统申请隧道网络设置，把代理与 DNS 一并下发给系统。
 ///
-/// v5 的关键改变：**隧道永不接管 IP 路由**。v4 提供过一个「默认路由进隧道」的开关，
-/// 但这个扩展里没有用户态 TCP/IP 栈，`packetFlow` 只读不写，接管的包会被直接丢掉；
-/// 更糟的是扩展自己发起的上游连接也会被默认路由捕获，于是连走系统代理的流量一起死，
-/// 表现为「一开接管模式就全网没网」。现在接管能力改为作用在代理层：
-/// 只调整系统代理的作用范围（仅规则域名 / 全部网页流量），路由始终不碰。
+/// 两条硬规则：
+/// - **永不接管 IP 路由**（`includedRoutes` 空、默认路由收进 `excludedRoutes`）。
+///   扩展里没有用户态 TCP/IP 栈，接管只会把包丢进黑洞，还会连带把扩展自己的
+///   上游连接一起吸进去，表现就是「一开就全网没网」。
+/// - **`startTunnel` 必须尽快回调**。iOS 对扩展启动有时间上限，超时会被直接杀掉，
+///   App 侧看到的就是「隧道未连接或扩展未响应」。所以代理没起来、设置下发失败都
+///   不能让回调悬空；外部再挂一个看门狗兜底。
 final class PacketTunnelProvider: NEPacketTunnelProvider {
 
     private var proxyServer: LocalProxyServer?
@@ -33,12 +35,23 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     private var proxyAddressInUse = TunnelConstants.listenHost
     private var gatewayPolicy: GatewayPolicy?
 
+    /// 启动阶段的看门狗：到点无论如何先让隧道就绪，避免扩展被系统判超时。
+    private static let startupDeadline: TimeInterval = 6
+
     override func startTunnel(options: [String: NSObject]?, completionHandler: @escaping (Error?) -> Void) {
+        let finish = CompletionOnce(completionHandler)
+        let watchdog = DispatchWorkItem {
+            ProxyLog.error("启动超过 \(Int(Self.startupDeadline)) 秒，先让隧道就绪（代理可能未就绪）")
+            finish.call(nil)
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + Self.startupDeadline, execute: watchdog)
+
         let config = ConfigStore.load()
         let issues = config.validationIssues()
         guard issues.isEmpty else {
             ProxyLog.error("配置校验失败：\(issues.joined(separator: "; "))")
-            completionHandler(TunnelError.invalidConfig(issues))
+            watchdog.cancel()
+            finish.call(TunnelError.invalidConfig(issues))
             return
         }
         activeConfig = config
@@ -50,50 +63,37 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             ProxyLog.info("免流出口：未启用网关，走 svpn.json 改头直连")
         }
 
-        let finish = CompletionOnce(completionHandler)
         let server = LocalProxyServer(config: config, gateway: gatewayPolicy)
+        proxyServer = server
 
         server.start { [weak self] ok in
             guard let self else {
+                watchdog.cancel()
                 finish.call(nil)
                 return
             }
-            guard ok else {
-                let error = ProxyServerError.listenerFailed
-                self.lastErrorText = "本地代理端口 \(TunnelConstants.listenPort) 监听失败"
-                ProxyLog.error("本地代理启动失败：127.0.0.1:\(TunnelConstants.listenPort)")
-                finish.call(error)
-                return
+            if !ok {
+                self.lastErrorText = "本地代理端口 \(TunnelConstants.listenPort) 未就绪"
+                ProxyLog.error("本地代理未就绪，隧道照常启动，稍后可重连再试")
             }
-            self.proxyServer = server
 
             self.applySettings(proxyHost: TunnelConstants.listenHost) { error in
+                watchdog.cancel()
                 if let error {
                     self.lastErrorText = error.localizedDescription
                     ProxyLog.error("隧道设置下发失败：\(error.localizedDescription)")
-                    server.stop()
-                    self.proxyServer = nil
                     finish.call(error)
                     return
                 }
                 self.startPacketCounter()
+                self.logReady(proxyReady: ok)
+                finish.call(nil)
 
-                // 隧道地址此时已存在。能绑上就把它换成代理地址：个别系统版本对
-                // 127.0.0.1 作为代理服务地址的处理不一致，换成隧道自身地址更稳。
+                // 启动完成后再补绑隧道地址，只用于诊断与后续实验，不阻塞、不影响已下发的设置。
                 server.bindTunnelAddress { alt in
-                    guard alt else {
-                        ProxyLog.info("隧道地址 \(TunnelConstants.tunnelAddress) 不可监听，代理继续使用 127.0.0.1")
-                        self.logReady()
-                        finish.call(nil)
-                        return
-                    }
-                    self.applySettings(proxyHost: TunnelConstants.tunnelAddress) { second in
-                        if let second {
-                            ProxyLog.error("改用隧道地址下发失败，回落 127.0.0.1：\(second.localizedDescription)")
-                        }
-                        self.logReady()
-                        finish.call(nil)
-                    }
+                    ProxyLog.info(alt
+                        ? "隧道地址 \(TunnelConstants.tunnelAddress) 可监听（当前设置仍用 \(TunnelConstants.listenHost)）"
+                        : "隧道地址 \(TunnelConstants.tunnelAddress) 不可监听，保持 \(TunnelConstants.listenHost)")
                 }
             }
         }
@@ -108,7 +108,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
 
     override func handleAppMessage(_ messageData: Data, completionHandler: ((Data?) -> Void)?) {
         let payload: [String: Any] = [
-            "running": proxyServer != nil,
+            "running": true,
             "listenHost": proxyAddressInUse,
             "listenPort": Int(TunnelConstants.listenPort),
             "dns": activeConfig.core.dns.server,
@@ -159,8 +159,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         case .all:
             proxy.matchDomains = []
         case .matched:
-            // 只把规则点名的域名交给代理；没有可匹配域名时同样留空，
-            // 代理层会对未命中规则的请求直连透传，因此不会断网。
+            // 只把规则点名的域名交给代理；空列表时同样留空，代理层对未命中请求直连透传。
             proxy.matchDomains = config.matchHosts
         }
         settings.proxySettings = proxy
@@ -183,9 +182,9 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         }
     }
 
-    private func logReady() {
+    private func logReady(proxyReady: Bool) {
         let gatewayText = gatewayPolicy.map { "\($0.name)/\($0.servers.count)个网关" } ?? "未启用"
-        ProxyLog.info("隧道就绪：代理=\(proxyAddressInUse):\(TunnelConstants.listenPort)，范围=\(scope.displayName)，DNS=\(activeConfig.core.dns.server)，改写域名=\(activeConfig.matchHosts.joined(separator: ","))，免流出口=\(gatewayText)")
+        ProxyLog.info("隧道就绪：代理=\(proxyAddressInUse):\(TunnelConstants.listenPort)（\(proxyReady ? "已监听" : "未就绪"))，范围=\(scope.displayName)，DNS=\(activeConfig.core.dns.server)，改写域名=\(activeConfig.matchHosts.joined(separator: ","))，免流出口=\(gatewayText)")
     }
 
     /// 代理范围由 App 写进 providerConfiguration；兼容 v4 的旧布尔键。

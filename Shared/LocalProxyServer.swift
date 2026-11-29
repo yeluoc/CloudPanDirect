@@ -125,6 +125,14 @@ public final class LocalProxyServer {
         }
 
         let once = OnceFlag()
+        // 端口被上一次残留实例占住时监听器会停在 waiting，永不 ready。
+        // 这里给 3 秒上限：超时就按「未就绪」回调，隧道照常启动，诊断里能看到原因。
+        queue.asyncAfter(deadline: .now() + 3) {
+            once.run {
+                ProxyLog.error("监听 \(host):\(TunnelConstants.listenPort) 3 秒未就绪，按失败处理")
+                completion(false)
+            }
+        }
         listener.stateUpdateHandler = { [weak self] state in
             switch state {
             case .ready:

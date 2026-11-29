@@ -461,6 +461,8 @@ struct TunnelDiagnostics: Decodable {
     let extProbe: String?
     /// 扩展侧网关探测：白名单域名 vs 真实目标 的 CONNECT 状态。
     let gatewayProbe: String?
+    /// 「云盘直连.apk」里 svpn.json 指的那条出口（220.181.7.1:443）探测结果。
+    let apkExitProbe: String?
     /// 那条唯一的网关通道当前归谁占用。
     let gatewaySlot: String?
     /// 网关建隧道成功 / 失败的条数。
@@ -529,6 +531,7 @@ struct TunnelDiagnostics: Decodable {
             webSynLeaked: nil,
             extProbe: nil,
             gatewayProbe: nil,
+            apkExitProbe: nil,
             gatewaySlot: nil,
             gatewayExits: nil
         )

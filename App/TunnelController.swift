@@ -110,7 +110,54 @@ final class TunnelController: ObservableObject {
         status = manager?.connection.status ?? .invalid
     }
 
+    /// 换扩展类型（packet-tunnel → app-proxy）后，系统里那条旧配置必须删掉重建，
+    /// 否则会拿旧的隧道配置去起一个新的 App 代理，表现就是「配置无效 / 连不上」。
+    static let schemeVersion = 23
+    private static let schemeVersionKey = "proxySchemeVersion"
+
+    private func purgeStaleManagersIfNeeded() async throws {
+        guard UserDefaults.standard.integer(forKey: Self.schemeVersionKey) < Self.schemeVersion else { return }
+        let all = try await NETunnelProviderManager.loadAllFromPreferences()
+        var removed = 0
+        for manager in all {
+            guard let proto = manager.protocolConfiguration as? NETunnelProviderProtocol,
+                  proto.providerBundleIdentifier == TunnelConstants.providerBundleIdentifier else { continue }
+            try? await manager.removeFromPreferences()
+            removed += 1
+        }
+        self.manager = nil
+        UserDefaults.standard.set(Self.schemeVersion, forKey: Self.schemeVersionKey)
+        if removed > 0 {
+            errorMessage = "已删除 \(removed) 条旧隧道配置（换成逐流接管后必须重建），请重新连接"
+        }
+    }
+
+    /// 手动重装：删掉本 App 的所有 VPN 配置后重新建一条。签名换过、能力换过都该点一次。
+    func resetConfiguration() async {
+        isBusy = true
+        defer { isBusy = false }
+        do {
+            let all = try await NETunnelProviderManager.loadAllFromPreferences()
+            var removed = 0
+            for manager in all {
+                guard let proto = manager.protocolConfiguration as? NETunnelProviderProtocol,
+                      proto.providerBundleIdentifier == TunnelConstants.providerBundleIdentifier else { continue }
+                try? await manager.removeFromPreferences()
+                removed += 1
+            }
+            self.manager = nil
+            refreshStatus()
+            let created = try await loadOrCreateManager()
+            self.manager = created
+            refreshStatus()
+            errorMessage = "已删除 \(removed) 条旧配置并重新安装，重新连接试试"
+        } catch {
+            errorMessage = describe(error)
+        }
+    }
+
     private func loadOrCreateManager() async throws -> NETunnelProviderManager {
+        try await purgeStaleManagersIfNeeded()
         let managers = try await NEAppProxyProviderManager.loadAllFromPreferences()
         if let existing = managers.first(where: { manager in
             guard let proto = manager.protocolConfiguration as? NETunnelProviderProtocol else { return false }
@@ -419,10 +466,10 @@ final class TunnelController: ObservableObject {
         let ns = error as NSError
         if ns.domain == NEVPNErrorDomain {
             switch ns.code {
-            case 1: return "配置无效：扩展缺少 packet-tunnel-provider 能力（免费证书签的包必然如此）"
-            case 2: return "配置已存在，先删掉系统 VPN 列表里的旧条目"
-            case 3: return "扩展未启用"
-            case 4: return "配置未就绪：描述文件与能力不匹配"
+            case 1: return "配置无效：多半是扩展的描述文件没带 app-proxy-provider 能力，或系统里还留着旧的隧道配置。点「重装 VPN 配置」；仍报这句就是签名缺能力。"
+            case 2: return "配置已存在但不可用：点「重装 VPN 配置」删掉重建"
+            case 3: return "扩展未启用：设置 → 通用 → VPN 与设备管理 里看是否有报错"
+            case 4: return "配置未就绪：描述文件与扩展能力不匹配（需要 app-proxy-provider）"
             case 5: return "权限不足：需在弹窗里允许添加 VPN 配置"
             default: return "隧道错误 \(ns.code)：\(ns.localizedDescription)"
             }

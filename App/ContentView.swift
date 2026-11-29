@@ -10,10 +10,38 @@ struct ContentView: View {
     @State private var gatewayIndex = 3
     @State private var showingEditor = false
     @State private var alertMessage: String?
+    /// 代理流量日志（TRAFFIC 行）：哪条连接、走了哪个出口。
+    @State private var trafficLines: [String] = []
 
     var body: some View {
         NavigationStack {
             List {
+                Section {
+                    if trafficLines.isEmpty {
+                        Text("还没有流量经过代理。启用隧道并把代理范围选成「全部网页流量」，然后用 Safari 随便开个网页，这里会逐条出现：哪个站点 → 走了哪个网关、花了多少毫秒。")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    } else {
+                        ForEach(trafficLines, id: \.self) { line in
+                            Text(line)
+                                .font(.caption.monospaced())
+                                .textSelection(.enabled)
+                        }
+                    }
+                } header: {
+                    HStack {
+                        Text("代理日志（最近 30 条）")
+                        Spacer()
+                        Button("刷新") { refreshTrafficLog() }
+                            .font(.caption)
+                        Button("清空") {
+                            ProxyLog.clearFile()
+                            refreshTrafficLog()
+                        }
+                        .font(.caption)
+                    }
+                }
+
                 Section("状态") {
                     HStack(spacing: 12) {
                         Circle()
@@ -254,7 +282,29 @@ struct ContentView: View {
                     controller.errorMessage = nil
                 }
             }
+            .task {
+                while !Task.isCancelled {
+                    refreshTrafficLog()
+                    try? await Task.sleep(nanoseconds: 2_000_000_000)
+                }
+            }
         }
+    }
+
+    /// 从 App Group 的 proxy.log 里挑出 TRAFFIC 行，转成「时间 目标 → 出口」。
+    private func refreshTrafficLog() {
+        let lines = ProxyLog.recentLines(limit: 300)
+        var out: [String] = []
+        for line in lines where line.contains(" TRAFFIC ") {
+            let parts = line.split(separator: " ", maxSplits: 2, omittingEmptySubsequences: true)
+            if parts.count == 3 {
+                let body = parts[2].replacingOccurrences(of: "TRAFFIC ", with: "")
+                out.append("\(parts[0])  \(body)")
+            } else {
+                out.append(line)
+            }
+        }
+        trafficLines = Array(out.suffix(30).reversed())
     }
 
     private var tunnelBinding: Binding<Bool> {

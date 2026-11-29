@@ -457,6 +457,8 @@ struct TunnelDiagnostics: Decodable {
     let autoReverted: Bool?
     /// 隧道内收到的、发往 80/443 的 TCP SYN 数量（正常应为 0）。
     let webSynLeaked: Int?
+    /// 扩展自身出网自检结果。
+    let extProbe: String?
 
     var scopeText: String {
         ProxyScope(rawValue: scope ?? "")?.displayName ?? "未知"
@@ -518,7 +520,8 @@ struct TunnelDiagnostics: Decodable {
             activeGateway: nil,
             proxyAddressMode: nil,
             autoReverted: nil,
-            webSynLeaked: nil
+            webSynLeaked: nil,
+            extProbe: nil
         )
     }
 }

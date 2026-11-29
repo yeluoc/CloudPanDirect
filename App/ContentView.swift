@@ -149,6 +149,7 @@ struct ContentView: View {
                         Text("网络设置下发：\(d.settingsApplied ? "成功" : "未完成")\(d.settingsApplied || d.lastError.isEmpty ? "" : "（原因：\(d.lastError)）")")
                         Text("代理范围：\(d.scopeText)")
                         Text("免流出口：\(d.gatewayText)")
+                        Text("网关探测：\(d.gatewayProbe ?? "未测")（白名单域名 / 真实目标）")
                         Text("网关列表：\(d.gatewayServersText)")
                         Text("当前网关：\(d.activeGatewayText)")
                         Text("代理地址：\(d.listenHost):\(d.listenPort)")

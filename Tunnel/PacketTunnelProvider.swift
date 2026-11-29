@@ -45,6 +45,8 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     private var autoReverted = false
     /// 扩展自身的出网自检结果（接管路由时扩展的 socket 是否还能出去）。
     private var extProbeText = "未测"
+    /// 扩展侧网关探测：白名单域名 vs 真实目标 的裸 CONNECT 状态。
+    private var gatewayProbeText = "未测"
     private var watchdogTimer: DispatchSourceTimer?
 
     /// 启动阶段的看门狗：到点无论如何先让隧道就绪，避免扩展被系统判超时。
@@ -114,6 +116,9 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                 DispatchQueue.global().asyncAfter(deadline: .now() + 3) {
                     self.probeOutbound()
                 }
+                DispatchQueue.global().asyncAfter(deadline: .now() + 6) {
+                    self.probeGatewaySides()
+                }
                 self.logReady(proxyReady: ok)
                 finish.call(nil)
             }
@@ -143,6 +148,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             "fullTunnel": routingEnabled,
             "autoReverted": autoReverted,
             "extProbe": extProbeText,
+            "gatewayProbe": gatewayProbeText,
             "webSynLeaked": webSynCount,
             "scope": scope.rawValue,
             "matchHosts": activeConfig.matchHosts,
@@ -300,6 +306,65 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     /// 扩展自身的出网自检：接管路由后，扩展的 socket 是否还能出去。
     /// 若这里失败而系统代理又没接到连接，说明扩展自己的连接也被吸进了隧道（环），
     /// 那就是「一开就没网」的另一种成因，必须立刻回退。
+    /// 扩展侧探测：同一网关分别对「白名单域名」和「真实目标」发裸 CONNECT，
+    /// 用来判定网关到底肯不肯承载非云盘流量。
+    /// 必须在扩展里测：隧道接管默认路由后，App 进程的裸 TCP 会被隧道吞掉，测不出来。
+    private func probeGatewaySides() {
+        guard let policy = gatewayPolicy, let endpoint = policy.servers.first else {
+            gatewayProbeText = "未启用网关"
+            return
+        }
+        probeHandshake(endpoint: endpoint, target: policy.pathHost) { [weak self] own in
+            guard let self else { return }
+            self.probeHandshake(endpoint: endpoint, target: "www.baidu.com") { foreign in
+                self.gatewayProbeText = "白名单 \(own) · 真实目标 \(foreign)"
+                ProxyLog.info("PROBE 网关 \(endpoint.name)：白名单 \(own) / 真实目标 \(foreign)")
+            }
+        }
+    }
+
+    private func probeHandshake(endpoint: GatewayEndpoint, target: String, done: @escaping (String) -> Void) {
+        guard let port = NWEndpoint.Port(rawValue: UInt16(truncatingIfNeeded: endpoint.port)) else {
+            done("端口非法")
+            return
+        }
+        let once = OnceFlag()
+        let parameters = NWParameters.tcp
+        parameters.allowLocalEndpointReuse = true
+        let connection = NWConnection(host: NWEndpoint.Host(endpoint.host), port: port, using: parameters)
+        let finish: (String) -> Void = { text in
+            once.run {
+                connection.cancel()
+                done(text)
+            }
+        }
+        DispatchQueue.global().asyncAfter(deadline: .now() + 6) { finish("超时") }
+        connection.stateUpdateHandler = { state in
+            switch state {
+            case .ready:
+                let request = GatewayHandshake.connectRequest(pathHost: target, port: 443, delHost: true)
+                connection.send(content: request, completion: .contentProcessed { error in
+                    if error != nil {
+                        finish("发送失败")
+                        return
+                    }
+                    connection.receive(minimumIncompleteLength: 1, maximumLength: 4096) { data, _, isComplete, _ in
+                        if let data, let status = GatewayHandshake.statusCode(in: data) {
+                            finish(status == 200 ? "200" : "\(status)")
+                        } else {
+                            finish(isComplete ? "断开" : "非 HTTP")
+                        }
+                    }
+                })
+            case .failed:
+                finish("连不上")
+            default:
+                break
+            }
+        }
+        connection.start(queue: DispatchQueue.global())
+    }
+
     private func probeOutbound() {
         guard let url = URL(string: "https://www.baidu.com/") else { return }
         var request = URLRequest(url: url)

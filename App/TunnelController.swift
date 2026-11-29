@@ -459,6 +459,8 @@ struct TunnelDiagnostics: Decodable {
     let webSynLeaked: Int?
     /// 扩展自身出网自检结果。
     let extProbe: String?
+    /// 扩展侧网关探测：白名单域名 vs 真实目标 的 CONNECT 状态。
+    let gatewayProbe: String?
 
     var scopeText: String {
         ProxyScope(rawValue: scope ?? "")?.displayName ?? "未知"
@@ -521,7 +523,8 @@ struct TunnelDiagnostics: Decodable {
             proxyAddressMode: nil,
             autoReverted: nil,
             webSynLeaked: nil,
-            extProbe: nil
+            extProbe: nil,
+            gatewayProbe: nil
         )
     }
 }

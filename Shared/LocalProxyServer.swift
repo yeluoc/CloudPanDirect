@@ -199,6 +199,36 @@ final class OnceFlag {
     }
 }
 
+/// 网关对「非白名单目标」的态度缓存。
+/// 只要有一条连接被明确拒绝，后面 2 分钟内的同类连接就不再逐条试 5 个网关，
+/// 直接直连并把原因写进日志——否则每条连接都要先耗掉一串握手。
+final class GatewayHealth {
+    static let shared = GatewayHealth()
+    private let lock = NSLock()
+    private var rejectedAt: Date?
+    private var reason = ""
+
+    func noteRejected(_ text: String) {
+        lock.lock()
+        rejectedAt = Date()
+        reason = text
+        lock.unlock()
+    }
+
+    /// 非 nil 表示应跳过网关，值是要写进日志的原因。
+    func skipReason() -> String? {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let at = rejectedAt else { return nil }
+        if Date().timeIntervalSince(at) > 120 {
+            rejectedAt = nil
+            reason = ""
+            return nil
+        }
+        return reason.isEmpty ? "网关不接非白名单目标" : reason
+    }
+}
+
 /// 单条客户端连接：读头 → 分流（网关 / 改写 / 直连）→ 转发。
 final class ProxySession {
 
@@ -212,6 +242,12 @@ final class ProxySession {
     private let onGatewaySuccess: (String) -> Void
     /// 代理范围=全部网页流量时，任何 CONNECT 都交给网关。
     private let gatewayForAll: Bool
+    /// 这条连接在规则表里本来就走网关（云盘域名）：这类连接失败时不能污染「网关不接外站」的判断。
+    private var ruleMatchedGateway = false
+    /// 回退直连的原因，写进 TRAFFIC 行，避免「全是直连却不知道为什么」。
+    private var exitReason = ""
+    /// 上一次网关失败的具体原因（拒绝码 / 无响应 / 超时）。
+    private var lastGatewayNote = ""
     private let queue = DispatchQueue(label: "com.zaka.baidudirect.proxy.session")
 
     private var upstream: NWConnection?
@@ -317,15 +353,22 @@ final class ProxySession {
                                         isConnect: isConnect,
                                         config: config,
                                         gateway: gateway)
-        // 全局代理模式：没命中规则的 CONNECT 也交给网关（网关实测接受任意目标的裸 CONNECT）。
+        ruleMatchedGateway = decision.mode == .gateway
+        // 全局代理模式：没命中规则的 CONNECT 也交给网关。
+        // 但若刚刚已经确认该网关不接非白名单目标，就不再逐条重试，直接直连并写明原因。
         if decision.mode == .passthrough, isConnect, gatewayForAll, let gateway {
-            decision = RoutingDecision(upstreamHost: destination.host,
-                                       upstreamPort: destination.port,
-                                       template: config.core.https.first,
-                                       deletedHeaderNames: [],
-                                       scheme: .https,
-                                       mode: .gateway,
-                                       gateway: gateway)
+            if let skip = GatewayHealth.shared.skipReason() {
+                exitReason = skip
+                ProxyLog.info("CONNECT \(destination.host):\(destination.port) → 直连（\(skip)）")
+            } else {
+                decision = RoutingDecision(upstreamHost: destination.host,
+                                           upstreamPort: destination.port,
+                                           template: config.core.https.first,
+                                           deletedHeaderNames: [],
+                                           scheme: .https,
+                                           mode: .gateway,
+                                           gateway: gateway)
+            }
         }
 
         let label = isConnect ? "CONNECT" : head.method
@@ -347,6 +390,7 @@ final class ProxySession {
 
     private func startGatewayAttempt(head: HTTPRequestHead, attempt: Int) {
         guard let gateway, let selector else {
+            exitReason = "网关未启用"
             ProxyLog.error("网关配置缺失，回退直连")
             connectPassthrough(head: head)
             return
@@ -354,7 +398,13 @@ final class ProxySession {
 
         let candidates = selector.ordered()
         guard attempt < candidates.count else {
-            ProxyLog.error("\(gateway.name) 的 \(candidates.count) 个网关都连不上，回退直连 \(self.realHost):\(self.realPort)")
+            let reason = lastGatewayNote.isEmpty ? "网关握手失败" : lastGatewayNote
+            exitReason = reason
+            // 只有「本来不该走网关」的连接才说明网关不接外站；云盘域名失败是另一回事。
+            if !ruleMatchedGateway {
+                GatewayHealth.shared.noteRejected(reason)
+            }
+            ProxyLog.error("\(gateway.name) 的 \(candidates.count) 个网关都连不上（\(reason)），回退直连 \(self.realHost):\(self.realPort)")
             connectPassthrough(head: head)
             return
         }
@@ -373,6 +423,7 @@ final class ProxySession {
         isUpstreamReady = false
         armTimeout(onTimeout: { [weak self] in
             guard let self else { return }
+            self.lastGatewayNote = "网关 \(endpoint.name) 建连超时→直连"
             ProxyLog.error("网关 \(endpoint.name) 建连超时，换下一个")
             self.cancelUpstream()
             self.startGatewayAttempt(head: head, attempt: attempt + 1)
@@ -436,13 +487,16 @@ final class ProxySession {
                     self.logTraffic(exit: "网关 \(endpoint.name)")
                     self.finishGatewayTunnel(consumedBytes: length)
                 } else {
-                    ProxyLog.error("网关 \(endpoint.name) 拒绝 CONNECT（状态 \((status.map(String.init)) ?? "无法解析")），换下一个")
+                    let code = status.map(String.init) ?? "无法解析"
+                    self.lastGatewayNote = "网关拒非白名单（\(code)）"
+                    ProxyLog.error("网关 \(endpoint.name) 拒绝 CONNECT（状态 \(code)），换下一个")
                     self.cancelUpstream()
                     self.startGatewayAttempt(head: head, attempt: attempt + 1)
                 }
                 return
             }
             if isComplete || error != nil || self.pending.count > 16 * 1024 {
+                self.lastGatewayNote = "网关握手无响应"
                 ProxyLog.error("网关 \(endpoint.name) 握手无响应，换下一个")
                 self.cancelUpstream()
                 self.startGatewayAttempt(head: head, attempt: attempt + 1)
@@ -539,7 +593,7 @@ final class ProxySession {
             switch decision.mode {
             case .gateway: return "网关 \(decision.gateway?.name ?? "-")"
             case .rewrite: return "改写 \(decision.authority)"
-            case .passthrough: return "直连"
+            case .passthrough: return exitReason.isEmpty ? "直连" : "直连（\(exitReason)）"
             }
         }())
 

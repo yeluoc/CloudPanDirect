@@ -48,14 +48,14 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
 
         server.start { [weak self] ok in
             guard let self else {
-                finish(nil)
+                finish.call(nil)
                 return
             }
             guard ok else {
                 let error = ProxyServerError.listenerFailed
                 self.lastErrorText = "本地代理端口 \(TunnelConstants.listenPort) 监听失败"
                 ProxyLog.error("本地代理启动失败：127.0.0.1:\(TunnelConstants.listenPort)")
-                finish(error)
+                finish.call(error)
                 return
             }
             self.proxyServer = server
@@ -66,7 +66,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                     ProxyLog.error("隧道设置下发失败：\(error.localizedDescription)")
                     server.stop()
                     self.proxyServer = nil
-                    finish(error)
+                    finish.call(error)
                     return
                 }
                 self.startPacketCounter()
@@ -77,7 +77,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                     guard alt else {
                         ProxyLog.info("隧道地址 \(TunnelConstants.tunnelAddress) 不可监听，代理继续使用 127.0.0.1")
                         self.logReady()
-                        finish(nil)
+                        finish.call(nil)
                         return
                     }
                     self.applySettings(proxyHost: TunnelConstants.tunnelAddress) { second in
@@ -85,7 +85,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                             ProxyLog.error("改用隧道地址下发失败，回落 127.0.0.1：\(second.localizedDescription)")
                         }
                         self.logReady()
-                        finish(nil)
+                        finish.call(nil)
                     }
                 }
             }

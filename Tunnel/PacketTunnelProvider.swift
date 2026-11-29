@@ -353,13 +353,15 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         let connections = proxyServer?.connectionCount ?? 0
         // 旧判据要求「代理 0 连接」，结果接管后 3 条连接进来了、32 个网页 SYN 还是落进隧道，
         // 判据永远不成立，手机就一直是「半通半死」。改成看比例：泄漏显著多于代理连接就认输。
+        // v26：只有「代理一条连接都没收到」时才认输。原来的判据是「泄漏数 > max(2, 连接数×3)」，
+        // 结果代理明明在工作（3 条连接），却被 32 个绕过代理的 SYN 判死——日志刚有起色就被掐掉。
         let leaked = webSynCount >= Self.leakSynThreshold
-        let dominated = webSynCount > max(2, connections * 3)
-        guard force || (leaked && dominated) else { return }
+        let idle = connections == 0 && webSynCount >= 8
+        guard force || (leaked && idle) else { return }
 
         autoReverted = true
         routingEnabled = false
-        ProxyLog.error("AUTO_REVERT 隧道里出现 \(webSynCount) 个发往网页端口的 TCP SYN、代理只有 \(connections) 条连接：系统只把一部分流量交给了代理，其余全丢。已回退为不接管路由，设备照常上网（代理不生效）")
+        ProxyLog.error("AUTO_REVERT 隧道里出现 \(webSynCount) 个发往网页端口的 TCP SYN，代理却一条连接都没收到：系统没把流量交给代理。已回退为不接管路由，设备照常上网（代理不生效）")
         applySettings(proxyHost: proxyAddressInUse) { error in
             if let error {
                 ProxyLog.error("回退设置下发失败：\(error.localizedDescription)")

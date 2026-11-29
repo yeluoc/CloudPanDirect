@@ -399,10 +399,13 @@ final class ProxySession {
 
     private func sendGatewayHandshake(gateway: GatewayPolicy, endpoint: GatewayEndpoint, head: HTTPRequestHead, attempt: Int) {
         guard let upstream else { return }
-        let request = GatewayHandshake.connectRequest(pathHost: gateway.pathHost,
+        // 全局代理模式必须把「真实目标」写进 CONNECT：网关是通用 CONNECT 代理，
+        // 固定写白名单域名会把所有站点都拽到云盘 CDN 上（v26「开启全局没网」的根因）。
+        let connectHost = gatewayForAll ? realHost : gateway.pathHost
+        let request = GatewayHandshake.connectRequest(pathHost: connectHost,
                                                       port: realPort,
                                                       delHost: gateway.delHost)
-        ProxyLog.info("网关握手：\(endpoint.name) ← CONNECT \(gateway.pathHost):\(realPort)")
+        ProxyLog.info("网关握手：\(endpoint.name) ← CONNECT \(connectHost):\(realPort)")
 
         upstream.send(content: request, completion: .contentProcessed { [weak self] error in
             guard let self, !self.isClosed else { return }

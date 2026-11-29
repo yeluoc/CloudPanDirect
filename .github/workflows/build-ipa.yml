@@ -9,6 +9,12 @@ on:
         default: Release
         type: choice
         options: [Release, Debug]
+      signing_mode:
+        description: 签名模式（auto 自动判断；none 强制出未签名包）
+        required: false
+        default: auto
+        type: choice
+        options: [auto, manual, apikey, none]
       export_method:
         description: 导出方式（签名模式必填）
         required: false
@@ -35,8 +41,9 @@ jobs:
       EXPORT_METHOD: ${{ github.event.inputs.export_method || 'development' }}
       BUILD_DIR: build
       ARCHIVE_PATH: build/CloudPanDirect.xcarchive
-      APP_BUNDLE_ID: com.zaka.baidudirect
-      EXT_BUNDLE_ID: com.zaka.baidudirect.tunnel
+      APP_BUNDLE_ID: app.sapodilla5177.pomegranate3482
+      EXT_BUNDLE_ID: app.sapodilla5177.pomegranate3482.tunnel
+      APP_GROUP: group.97e2c3b828256b4e.1
 
     steps:
       - name: Checkout
@@ -62,6 +69,12 @@ jobs:
           TEAM_ID: ${{ secrets.DEVELOPMENT_TEAM }}
         run: |
           set -euo pipefail
+          FORCED="${{ github.event.inputs.signing_mode || 'auto' }}"
+          if [ "$FORCED" != "auto" ]; then
+            echo "mode=$FORCED" >> "$GITHUB_OUTPUT"
+            echo "按输入强制签名模式：$FORCED"
+            exit 0
+          fi
           has_cert=false; has_profiles=false; has_key=false; has_team=false
           [ -n "${CERT_B64:-}" ] && has_cert=true
           [ -n "${APP_PROFILE_B64:-}" ] && [ -n "${EXT_PROFILE_B64:-}" ] && has_profiles=true

@@ -80,7 +80,11 @@ struct ContentView: View {
                     Button("重装 VPN 配置（删掉重建）") {
                         Task { await controller.resetConfiguration() }
                     }
-                    .disabled(controller.isBusy)
+                    if controller.isBusy {
+                        Text("正在与系统协商 VPN 配置…（超过 20 秒会自动放弃并给出原因）")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
                     if let text = controller.errorMessage {
                         Text(text)
                             .font(.footnote)

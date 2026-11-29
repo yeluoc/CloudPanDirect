@@ -6,6 +6,7 @@ struct ContentView: View {
     @StateObject private var controller = TunnelController()
     @StateObject private var downloader = DirectDownloader()
     @State private var downloadURL = ""
+    @State private var shareCode = ""
     @State private var gatewayIndex = 3
     @State private var showingEditor = false
     @State private var alertMessage: String?
@@ -52,25 +53,40 @@ struct ContentView: View {
                 }
 
                 Section("直连下载（不经隧道）") {
-                    TextField("粘贴文件链接（https://hydownload.pan.wo.cn/…）", text: $downloadURL)
+                    TextField("粘贴分享链接或下载直链", text: $downloadURL)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
                         .keyboardType(.URL)
+                    TextField("提取码（可选，分享需要时才填）", text: $shareCode)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
                     Picker("网关", selection: $gatewayIndex) {
                         ForEach(Array(GatewayPolicy.cloudPanDirect.servers.enumerated()), id: \.offset) { item in
                             Text("\(item.element.name)  \(item.element.host)").tag(item.offset)
                         }
                     }
                     HStack {
-                        Button("开始下载") {
+                        Button("解析并下载") {
                             let servers = GatewayPolicy.cloudPanDirect.servers
                             guard servers.indices.contains(gatewayIndex) else { return }
-                            downloader.start(urlText: downloadURL, gateway: servers[gatewayIndex])
+                            downloader.startSmart(input: downloadURL,
+                                                  shareCode: shareCode,
+                                                  gateway: servers[gatewayIndex])
                         }
                         .disabled(downloader.running || downloadURL.isEmpty)
                         Spacer()
                         Button("取消") { downloader.cancel() }
                             .disabled(!downloader.running)
+                    }
+                    if !downloader.resolveLog.isEmpty {
+                        Text("解析日志")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        ForEach(Array(downloader.resolveLog.enumerated()), id: \.offset) { _, line in
+                            Text(line)
+                                .font(.system(.caption2, design: .monospaced))
+                                .foregroundStyle(.secondary)
+                        }
                     }
                     if downloader.running || downloader.progress > 0 {
                         ProgressView(value: downloader.progress)
@@ -88,7 +104,7 @@ struct ContentView: View {
                             Text("分享 / 导出文件")
                         }
                     }
-                    Text("这条路不走 VPN 扩展：App 用系统的 HTTP 代理能力把请求交给联通网关（CONNECT \(GatewayPolicy.cloudPanDirect.pathHost):443），所以不受签名权限影响。实测苏州、北京两个网关都能回 200。")
+                    Text("这条路不走 VPN 扩展：App 用系统的 HTTP 代理能力把请求交给联通网关（CONNECT \(GatewayPolicy.cloudPanDirect.pathHost):443），所以不受签名权限影响。实测苏州、北京等四个网关都能回 200。\n分享链接会自动解析成直链：QueryShareInfo → ShareFileDetail → GetDownloadUrl，每一步都会写在上面「解析日志」里，失败时看它就知道卡在哪。")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
@@ -336,11 +352,31 @@ final class DirectDownloader: NSObject, ObservableObject, URLSessionDownloadDele
     @Published private(set) var savedURL: URL?
     @Published private(set) var running = false
     @Published private(set) var gatewayText = ""
+    @Published private(set) var resolveLog: [String] = []
 
     private var session: URLSession?
     private var task: URLSessionDownloadTask?
     private var lastBytes: Int64 = 0
     private var lastTick = Date()
+
+    /// 先解析分享链接，再下载。解析失败只写日志，不会发起下载。
+    func startSmart(input: String, shareCode: String, gateway: GatewayEndpoint) {
+        guard !running else { return }
+        statusText = "正在解析链接…"
+        resolveLog = []
+        Task { [weak self] in
+            let outcome = await WoShareResolver.resolve(input: input, manualCode: shareCode)
+            await MainActor.run {
+                guard let self else { return }
+                self.resolveLog = outcome.log
+                if let url = outcome.url {
+                    self.download(url: url, gateway: gateway)
+                } else {
+                    self.statusText = "解析没拿到直链，看「解析日志」最后几行"
+                }
+            }
+        }
+    }
 
     func start(urlText: String, gateway: GatewayEndpoint) {
         guard !running else { return }
@@ -352,6 +388,11 @@ final class DirectDownloader: NSObject, ObservableObject, URLSessionDownloadDele
             statusText = "链接不合法：需要完整的 http(s) 地址"
             return
         }
+        download(url: url, gateway: gateway)
+    }
+
+    private func download(url: URL, gateway: GatewayEndpoint) {
+        guard !running else { return }
 
         let configuration = URLSessionConfiguration.default
         configuration.requestCachePolicy = .reloadIgnoringLocalCacheData

@@ -127,7 +127,21 @@ struct ContentView: View {
                         .foregroundStyle(.secondary)
                 }
 
-                Section("本次流量") {
+                Section("本次流量（实时）") {
+                    TrafficChartView(samples: controller.trafficSeries,
+                                     capacity: TunnelController.trafficCapacity)
+                        .padding(.vertical, 2)
+                    HStack(spacing: 14) {
+                        Text("当前免流 \(TrafficFormat.rate(controller.gatewayRateNow))")
+                            .font(.caption).foregroundStyle(.green)
+                        Text("当前计费 \(TrafficFormat.rate(controller.directRateNow))")
+                            .font(.caption).foregroundStyle(.orange)
+                        Spacer()
+                        Text(controller.trafficSeries.isEmpty
+                             ? "等待采样…"
+                             : "最近 \(controller.trafficSeries.count) 秒")
+                            .font(.caption2).foregroundStyle(.secondary)
+                    }
                     if let d = controller.diagnostics {
                         HStack(alignment: .top) {
                             VStack(alignment: .leading, spacing: 2) {
@@ -375,5 +389,92 @@ struct ConfigEditorView: View {
 struct ContentView_Previews: PreviewProvider {
     static var previews: some View {
         ContentView()
+    }
+}
+
+/// 实时流量曲线：绿色=走网关（免流），橙色=没走网关（计费）。
+/// 纯 Canvas 手绘，不引入 Charts，避免工程配置改动。
+struct TrafficChartView: View {
+    let samples: [TrafficSample]
+    let capacity: Int
+
+    private var peak: Double {
+        max(1024, samples.flatMap { [$0.gatewayRate, $0.directRate] }.max() ?? 0)
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 12) {
+                legend(color: .green, text: "免流")
+                legend(color: .orange, text: "计费")
+                Spacer()
+                Text("峰值 \(TrafficFormat.rate(peak))")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            }
+            ZStack {
+                if samples.count < 2 {
+                    RoundedRectangle(cornerRadius: 8)
+                        .fill(Color.secondary.opacity(0.06))
+                    Text("开个网页，曲线就出来了")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                } else {
+                    Canvas { context, size in
+                        let inset: CGFloat = 2
+                        let width = size.width - inset * 2
+                        let height = size.height - inset * 2
+                        var grid = Path()
+                        for i in 0...3 {
+                            let y = inset + height * CGFloat(i) / 3
+                            grid.move(to: CGPoint(x: inset, y: y))
+                            grid.addLine(to: CGPoint(x: inset + width, y: y))
+                        }
+                        context.stroke(grid, with: .color(.secondary.opacity(0.15)), lineWidth: 0.5)
+
+                        let stepX = width / CGFloat(max(1, capacity - 1))
+                        let offsetIndex = capacity - samples.count
+
+                        func draw(_ keyPath: KeyPath<TrafficSample, Double>, _ color: Color) {
+                            var line = Path()
+                            var area = Path()
+                            area.move(to: CGPoint(x: inset + stepX * CGFloat(offsetIndex), y: inset + height))
+                            for (i, sample) in samples.enumerated() {
+                                let x = inset + stepX * CGFloat(offsetIndex + i)
+                                let ratio = CGFloat(min(1, sample[keyPath: keyPath] / peak))
+                                let y = inset + height - height * ratio
+                                if i == 0 {
+                                    line.move(to: CGPoint(x: x, y: y))
+                                } else {
+                                    line.addLine(to: CGPoint(x: x, y: y))
+                                }
+                                area.addLine(to: CGPoint(x: x, y: y))
+                            }
+                            let lastX = inset + stepX * CGFloat(offsetIndex + samples.count - 1)
+                            area.addLine(to: CGPoint(x: lastX, y: inset + height))
+                            area.closeSubpath()
+                            context.fill(area, with: .color(color.opacity(0.14)))
+                            context.stroke(line, with: .color(color),
+                                           style: StrokeStyle(lineWidth: 1.6, lineJoin: .round))
+                        }
+
+                        draw(\.gatewayRate, .green)
+                        draw(\.directRate, .orange)
+                    }
+                    .frame(height: 92)
+                    .background(
+                        RoundedRectangle(cornerRadius: 8)
+                            .fill(Color.secondary.opacity(0.06))
+                    )
+                }
+            }
+        }
+    }
+
+    private func legend(color: Color, text: String) -> some View {
+        HStack(spacing: 4) {
+            Circle().fill(color).frame(width: 7, height: 7)
+            Text(text).font(.caption2).foregroundStyle(.secondary)
+        }
     }
 }

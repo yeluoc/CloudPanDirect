@@ -22,6 +22,15 @@ final class TunnelController: ObservableObject {
     @Published private(set) var systemProxyText: String?
     @Published private(set) var gatewayProbeText: String?
     @Published private(set) var gatewayProbeResults: [GatewayProbeResult] = []
+    /// 实时流量曲线：最近 60 个采样点，每点 1 秒。
+    @Published private(set) var trafficSeries: [TrafficSample] = []
+    @Published private(set) var gatewayRateNow: Double = 0
+    @Published private(set) var directRateNow: Double = 0
+    static let trafficCapacity = 60
+
+    private var trafficTimer: Timer?
+    private var trafficBaseline: (at: Date, gateway: Int, direct: Int)?
+    private var trafficPolling = false
 
     private var manager: NETunnelProviderManager?
     private var statusObserver: NSObjectProtocol?
@@ -110,6 +119,67 @@ final class TunnelController: ObservableObject {
 
     func refreshStatus() {
         status = manager?.connection.status ?? .invalid
+        if isActive {
+            if trafficTimer == nil { startTrafficPolling() }
+        } else {
+            stopTrafficPolling()
+            resetTrafficSeries()
+        }
+    }
+
+    // MARK: - 实时流量曲线
+
+    func startTrafficPolling() {
+        trafficTimer?.invalidate()
+        let timer = Timer(timeInterval: 1.0, repeats: true) { [weak self] _ in
+            Task { @MainActor [weak self] in await self?.pollTraffic() }
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        trafficTimer = timer
+    }
+
+    func stopTrafficPolling() {
+        trafficTimer?.invalidate()
+        trafficTimer = nil
+    }
+
+    private func resetTrafficSeries() {
+        trafficSeries.removeAll()
+        trafficBaseline = nil
+        gatewayRateNow = 0
+        directRateNow = 0
+    }
+
+    /// 每秒向扩展要一次累计字节，用相邻两次的差值算速率。
+    func pollTraffic() async {
+        guard isActive, !trafficPolling,
+              let session = manager?.connection as? NETunnelProviderSession else { return }
+        trafficPolling = true
+        defer { trafficPolling = false }
+        let data: Data? = await withCheckedContinuation { cont in
+            do {
+                try session.sendProviderMessage(Data("traffic".utf8)) { cont.resume(returning: $0) }
+            } catch {
+                cont.resume(returning: nil)
+            }
+        }
+        guard let data,
+              let payload = try? JSONDecoder().decode(TrafficPayload.self, from: data) else { return }
+        let now = Date()
+        var gatewayRate = 0.0
+        var directRate = 0.0
+        if let base = trafficBaseline {
+            let dt = max(0.25, now.timeIntervalSince(base.at))
+            gatewayRate = max(0, Double(payload.gateway - base.gateway) / dt)
+            directRate = max(0, Double(payload.direct - base.direct) / dt)
+        }
+        trafficBaseline = (now, payload.gateway, payload.direct)
+        gatewayRateNow = gatewayRate
+        directRateNow = directRate
+        trafficSeries.append(TrafficSample(at: now, gatewayRate: gatewayRate, directRate: directRate))
+        if trafficSeries.count > Self.trafficCapacity {
+            trafficSeries.removeFirst(trafficSeries.count - Self.trafficCapacity)
+        }
     }
 
     private func loadOrCreateManager() async throws -> NETunnelProviderManager {
@@ -385,6 +455,7 @@ final class TunnelController: ObservableObject {
                 cont.resume(throwing: error)
             }
         }
+        resetTrafficSeries()
         await refreshDiagnostics()
     }
 
@@ -409,7 +480,10 @@ final class TunnelController: ObservableObject {
             return
         }
         await refreshDiagnostics()
-        let before = diagnostics?.proxyConnections ?? 0
+        let beforeProxy = diagnostics?.proxyConnections ?? 0
+        let beforeUs = diagnostics?.usTcp ?? 0
+        let beforePackets = diagnostics?.packetCount ?? 0
+        let beforeGateway = diagnostics?.trafficGateway ?? 0
         selfTestText = "正在通过隧道请求 https://www.baidu.com …"
 
         var requestSucceeded = false
@@ -426,14 +500,25 @@ final class TunnelController: ObservableObject {
             }
         }
 
+        // 用户态栈接管是异步的：等半秒再读，免得把手快当成没生效。
+        try? await Task.sleep(nanoseconds: 600_000_000)
         await refreshDiagnostics()
-        let after = diagnostics?.proxyConnections ?? 0
-        if after > before {
-            selfTestText = "代理已生效：请求前 \(before) 条连接 → 请求后 \(after) 条"
+        let proxy = diagnostics?.proxyConnections ?? 0
+        let us = diagnostics?.usTcp ?? 0
+        let packets = diagnostics?.packetCount ?? 0
+        let gateway = diagnostics?.trafficGateway ?? 0
+        let gatewayDelta = TrafficFormat.bytes(max(0, gateway - beforeGateway))
+
+        if proxy > beforeProxy {
+            selfTestText = "系统代理已生效：代理连接 \(beforeProxy) → \(proxy)，免流流量 +\(gatewayDelta)"
+        } else if us > beforeUs {
+            selfTestText = "系统代理没接住，但请求已被用户态栈接管：TCP 连接 \(beforeUs) → \(us)，免流流量 +\(gatewayDelta)。效果一样（同样走网关），这条提示可以忽略。"
+        } else if packets > beforePackets {
+            selfTestText = "请求只以 IP 包进了隧道（\(beforePackets) → \(packets)），没建 TCP：多半是 UDP/QUIC 流量。这类不过网关，不免流。"
         } else if requestSucceeded {
-            selfTestText = "代理没生效：请求成功了，但扩展没收到连接（系统代理未作用到请求上）"
+            selfTestText = "请求成功了，但隧道没看到它：这条请求完全绕过了隧道（既没走系统代理，也没走用户态栈）。代理连接 \(beforeProxy) → \(proxy)，TCP \(beforeUs) → \(us)，IP 包 \(beforePackets) → \(packets)。"
         } else {
-            selfTestText = "请求失败：\(failureText)。代理连接数 \(before) → \(after)"
+            selfTestText = "请求失败：\(failureText)。代理连接 \(beforeProxy) → \(proxy)，TCP \(beforeUs) → \(us)，IP 包 \(beforePackets) → \(packets)。"
         }
     }
 
@@ -714,4 +799,21 @@ enum ProxyScopePreference {
             UserDefaults.standard.set(newValue.rawValue, forKey: key)
         }
     }
+}
+
+/// 一次流量采样：1 秒一个点，用来画曲线。
+struct TrafficSample: Identifiable {
+    let id = UUID()
+    let at: Date
+    let gatewayRate: Double
+    let directRate: Double
+}
+
+/// 扩展回给 `traffic` 指令的精简负载。
+private struct TrafficPayload: Decodable {
+    let gateway: Int
+    let direct: Int
+    let proxyGateway: Int
+    let stackGateway: Int
+    let uptime: Int
 }

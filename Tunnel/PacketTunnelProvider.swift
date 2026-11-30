@@ -159,6 +159,19 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             completionHandler?(Data("ok".utf8))
             return
         }
+        // 图表用：只回 4 个计数 + 起始时间，1 秒一次也不会拖慢扩展。
+        if let text = String(data: messageData, encoding: .utf8), text == "traffic" {
+            let meter = TrafficMeter.shared
+            let payload: [String: Any] = [
+                "gateway": meter.gatewayBytes,
+                "direct": meter.directBytes,
+                "proxyGateway": meter.proxyGateway,
+                "stackGateway": meter.stackGateway,
+                "uptime": Int(Date().timeIntervalSince(meter.startedAt))
+            ]
+            completionHandler?(try? JSONSerialization.data(withJSONObject: payload))
+            return
+        }
         let traffic = TrafficMeter.shared
         let sinceFormatter = DateFormatter()
         sinceFormatter.dateFormat = "HH:mm:ss"

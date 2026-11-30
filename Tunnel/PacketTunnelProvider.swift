@@ -1275,6 +1275,9 @@ final class USForwarder {
         let endpoint = pool[gatewayCursor % pool.count]
         gatewayCursor += 1
         session.gatewayHost = host
+        // 出口名要写进 SESSION（`网关_云盘官方`），v44 只声明没赋值，日志里一直显示成 `网关_`。
+        session.gatewayName = endpoint.name
+        session.triedGateway = true
         let parameters = NWParameters.tcp
         parameters.allowLocalEndpointReuse = true
         let connection = NWConnection(host: NWEndpoint.Host(endpoint.host), port: gwPort, using: parameters)

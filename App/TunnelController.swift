@@ -23,6 +23,20 @@ final class TunnelController: ObservableObject {
     @Published private(set) var systemProxyText: String?
     @Published private(set) var gatewayProbeText: String?
     @Published private(set) var gatewayProbeResults: [GatewayProbeResult] = []
+    /// 本次流量的实时字节（来自扩展的 `traffic` 指令，每秒刷新，不依赖「刷新诊断」）。
+    @Published private(set) var liveGatewayBytes = 0
+    @Published private(set) var liveDirectBytes = 0
+    /// 「合计 X · 免流占比 Y%」，按实时字节算（不再依赖「刷新诊断」）。
+    var trafficSummaryText: String {
+        let total = liveGatewayBytes + liveDirectBytes
+        guard total > 0 else { return "合计 0 B · 免流占比 0%" }
+        let ratio = Int((Double(liveGatewayBytes) / Double(total) * 100).rounded())
+        return "合计 \(TrafficFormat.bytes(total)) · 免流占比 \(ratio)%"
+    }
+
+    /// 出口 IP（点「显示当前 IP」才有）。
+    @Published private(set) var currentIP: String?
+    @Published private(set) var currentIPNote: String?
     /// 每个网关的延迟（键是 host）：nil=没测过，-1=正在测，-2=不通，>=0 毫秒。
     @Published private(set) var gatewayLatency: [String: Int] = [:]
     /// 手动指定的优先网关 host：点「用这个」后写进 App Group，重连隧道生效。
@@ -178,6 +192,8 @@ final class TunnelController: ObservableObject {
             gatewayRate = max(0, Double(payload.gateway - base.gateway) / dt)
             directRate = max(0, Double(payload.direct - base.direct) / dt)
         }
+        liveGatewayBytes = payload.gateway
+        liveDirectBytes = payload.direct
         trafficBaseline = (now, payload.gateway, payload.direct)
         gatewayRateNow = gatewayRate
         directRateNow = directRate
@@ -517,6 +533,64 @@ final class TunnelController: ObservableObject {
     }
 
     /// 把扩展里的流量计量清零（只清计数，不动隧道）。
+    /// 「一键清除缓存」：清日志、清计数、清曲线、删临时导出文件。
+    func clearCache() async {
+        ProxyLog.clearFile()
+        await resetTraffic()
+        resetTrafficSeries()
+        liveGatewayBytes = 0
+        liveDirectBytes = 0
+        currentIP = nil
+        currentIPNote = nil
+        Self.clearTemporaryFiles()
+    }
+
+    private static func clearTemporaryFiles() {
+        let manager = FileManager.default
+        let dir = manager.temporaryDirectory
+        guard let items = try? manager.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil) else { return }
+        for item in items {
+            try? manager.removeItem(at: item)
+        }
+    }
+
+    /// 点「显示当前 IP」：问一次外部服务，看这条隧道真正的出口 IP。
+    func fetchCurrentIP() async {
+        currentIPNote = "正在查询…"
+        let targets = ["https://api.ipify.org?format=json", "https://myip.ipip.net"]
+        for target in targets {
+            guard let url = URL(string: target) else { continue }
+            var request = URLRequest(url: url)
+            request.timeoutInterval = 6
+            request.cachePolicy = .reloadIgnoringLocalCacheData
+            if let (data, _) = try? await URLSession.shared.data(for: request),
+               let text = String(data: data, encoding: .utf8) {
+                let ip = Self.extractIP(from: text)
+                if !ip.isEmpty {
+                    currentIP = ip
+                    currentIPNote = nil
+                    return
+                }
+            }
+        }
+        currentIP = nil
+        currentIPNote = "查不到（可能隧道刚开、或出口把 ipify 拦了）"
+    }
+
+    private static func extractIP(from text: String) -> String {
+        // ipify 回 {"ip":"1.2.3.4"}；ipip 回「当前 IP：1.2.3.4  来自于：…」
+        let patterns = ["\"ip\"\\s*:\\s*\"([0-9a-fA-F:.]+)\"", "([0-9]{1,3}(?:\\.[0-9]{1,3}){3})", "([0-9a-fA-F]{1,4}(?::[0-9a-fA-F]{1,4}){2,7})"]
+        for pattern in patterns {
+            if let regex = try? NSRegularExpression(pattern: pattern),
+               let match = regex.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)),
+               match.numberOfRanges > 1,
+               let range = Range(match.range(at: 1), in: text) {
+                return String(text[range])
+            }
+        }
+        return ""
+    }
+
     func resetTraffic() async {
         guard let session = manager?.connection as? NETunnelProviderSession else { return }
         _ = try? await withCheckedThrowingContinuation { (cont: CheckedContinuation<Data?, Error>) in

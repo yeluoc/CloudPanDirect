@@ -187,6 +187,14 @@ public enum ProxyProfileKind: String, Codable, CaseIterable {
         case .shouting: return "shouting-direct.json"
         }
     }
+
+    /// 该方案自己的 svpn 配置（改写规则/模板）：云盘沿用原来的 `svpn.json`。
+    public var configFileName: String {
+        switch self {
+        case .pan: return TunnelConstants.configFileName     // svpn.json
+        case .shouting: return "shouting-svpn.json"
+        }
+    }
 }
 
 public struct ProxyProfile: Codable, Equatable {

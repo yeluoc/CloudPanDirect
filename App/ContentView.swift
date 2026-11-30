@@ -16,7 +16,6 @@ struct ContentView: View {
     @State private var showingTrafficLog = false
     /// v45：各分区默认收起。
     @State private var showingRules = false
-    @State private var showingGateway = false
     @State private var showingScope = false
     @State private var showingExtLog = false
     /// v53：当前方案（底部导航切换）与两处结果折叠。
@@ -25,7 +24,12 @@ struct ContentView: View {
     @State private var showingProbeResult = false
     @State private var showingPreset = false
     /// 可编辑的网关列表。
-    @State private var gatewayRows: [GatewayRow] = GatewayRow.rows(from: ConfigStore.loadGateway() ?? .cloudPanDirect)
+    @State private var panRows: [GatewayRow] = GatewayRow.rows(from: ConfigStore.loadGateway(ProxyProfile(kind: .pan)) ?? GatewayPolicy.cloudPanDirect)
+    @State private var shoutingRows: [GatewayRow] = GatewayRow.rows(from: ConfigStore.loadGateway(ProxyProfile(kind: .shouting)) ?? GatewayPolicy.shoutingDirectA)
+    @State private var showingPanGateway = false
+    @State private var showingShoutingGateway = false
+    @State private var shoutingVariant: Int = ProfileStore.load().shoutingVariant
+    @State private var editingKind: ProxyProfileKind = .pan
     @State private var gatewaySaveNote: String?
 
     var body: some View {
@@ -82,8 +86,8 @@ struct ContentView: View {
                             ProgressView()
                         }
                     }
-                    Toggle("启用隧道", isOn: tunnelBinding)
-                        .disabled(controller.isBusy)
+                    tunnelRow(.pan)
+                    tunnelRow(.shouting)
                 }
 
                 DisclosureGroup(isExpanded: $showingRules) {
@@ -97,98 +101,24 @@ struct ContentView: View {
                 }
 
                 Section("配置") {
-                    Button("编辑配置文件") {
+                    Button("编辑云盘配置（svpn.json）") {
+                        editingKind = .pan
+                        showingEditor = true
+                    }
+                    Button("编辑手厅配置（shouting-svpn.json）") {
+                        editingKind = .shouting
                         showingEditor = true
                     }
                     Button("重新读取配置") {
                         controller.reloadConfig()
                     }
-                    Button("查看内置配置（Mihomo X 原文）") {
+                    Button("查看内置配置") {
                         showingPreset = true
                     }
                 }
 
-                DisclosureGroup(isExpanded: $showingGateway) {
-                    Toggle("使用云盘直连网关", isOn: Binding(
-                        get: { controller.gatewayEnabled },
-                        set: { newValue in Task { await controller.applyGateway(newValue) } }
-                    ))
-                    .disabled(controller.isBusy)
-                    ForEach($gatewayRows) { $row in
-                        VStack(alignment: .leading, spacing: 4) {
-                            HStack(spacing: 6) {
-                                TextField("名称", text: $row.name)
-                                    .font(.system(.caption2, design: .monospaced))
-                                    .frame(width: 74)
-                                TextField("地址", text: $row.host)
-                                    .font(.system(.caption2, design: .monospaced))
-                                    .keyboardType(.numbersAndPunctuation)
-                                    .autocorrectionDisabled()
-                                    .textInputAutocapitalization(.never)
-                                TextField("端口", text: $row.port)
-                                    .font(.system(.caption2, design: .monospaced))
-                                    .keyboardType(.numberPad)
-                                    .frame(width: 48)
-                                Button {
-                                    removeGateway(row)
-                                } label: {
-                                    Image(systemName: "trash")
-                                }
-                                .buttonStyle(.borderless)
-                                .foregroundStyle(.red)
-                            }
-                            HStack(spacing: 12) {
-                                Text(gatewayLatencyText(row))
-                                    .font(.system(.caption2, design: .monospaced))
-                                    .foregroundStyle(gatewayLatencyColor(row))
-                                Button("测延迟") {
-                                    Task { await controller.measureGateway(host: row.host, port: Int(row.port) ?? 443) }
-                                }
-                                .font(.caption2)
-                                .buttonStyle(.borderless)
-                                Button("用这个") { useGateway(row) }
-                                    .font(.caption2)
-                                    .buttonStyle(.borderless)
-                                Spacer()
-                            }
-                        }
-                    }
-                    .onDelete { offsets in gatewayRows.remove(atOffsets: offsets) }
-                    HStack(spacing: 12) {
-                        Button("添加网关") {
-                            gatewayRows.append(GatewayRow(name: "新网关", host: "", port: "443"))
-                        }
-                        .font(.caption)
-                        Button("刷新全部延迟") {
-                            Task { await controller.measureAllGateways(gatewayRows.compactMap { $0.endpoint }) }
-                        }
-                        .font(.caption)
-                        Spacer()
-                        Button("保存网关列表") { saveGatewayRows() }
-                            .font(.caption)
-                    }
-                    if let gatewaySaveNote {
-                        Text(gatewaySaveNote)
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
-                    }
-                    Text("网关按顺序尝试，连不上自动换下一个；全部失败会回退直连（不免流，但不会断网）。改完点「保存网关列表」，重新连接后生效。")
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                    if profile.kind == .shouting {
-                        Picker("手厅白名单后缀", selection: Binding(get: { profile.shoutingVariant },
-                                                              set: { switchShoutingVariant($0) })) {
-                            Text("A · pull.free.video.10010.com").tag(0)
-                            Text("B · shoutingtoutiao3.10010.com").tag(1)
-                        }
-                        .pickerStyle(.segmented)
-                        Text("A/B 只是免流标识不同，网关 IP 相同；换后缀要重连隧道才生效。")
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
-                    }
-                } label: {
-                    Text("免流出口（\(profile.title) · 可编辑）")
-                }
+                gatewaySection(.pan, isExpanded: $showingPanGateway, rows: $panRows)
+                gatewaySection(.shouting, isExpanded: $showingShoutingGateway, rows: $shoutingRows)
 
                 DisclosureGroup(isExpanded: $showingScope) {
                     Toggle("全部站点走免流网关", isOn: Binding(
@@ -389,17 +319,15 @@ struct ContentView: View {
                 }
             }
             .navigationTitle(controller.config.name)
-            .safeAreaInset(edge: .bottom) {
-                profileTabBar
-            }
             .sheet(isPresented: $showingPreset) {
                 PresetConfigView(profile: profile)
             }
             .sheet(isPresented: $showingEditor) {
                 ConfigEditorView(
-                    initialText: ConfigStore.rawJSON(),
+                    title: profileOf(editingKind).kind.configFileName,
+                    initialText: ConfigStore.rawJSON(for: profileOf(editingKind)),
                     onSave: { text in
-                        let result = controller.saveConfigText(text)
+                        let result = controller.saveConfigText(text, for: profileOf(editingKind))
                         switch result {
                         case .success:
                             return nil
@@ -448,73 +376,89 @@ struct ContentView: View {
         trafficLines = Array(out.suffix(30).reversed())
     }
 
-    /// 底部导航：左「联通云盘」右「手厅直连」，点一下切方案（写 App Group，重连隧道生效）。
-    private var profileTabBar: some View {
-        HStack(spacing: 0) {
-            profileTabButton(.pan, systemImage: "externaldrive.connected.to.line.below")
-            profileTabButton(.shouting, systemImage: "antenna.radiowaves.left.and.right")
-        }
-        .padding(.vertical, 6)
-        .background(.bar)
-        .overlay(alignment: .top) { Divider() }
+    // MARK: - 双方案：隧道开关 / 网关编辑
+
+    private func profileOf(_ kind: ProxyProfileKind) -> ProxyProfile {
+        ProxyProfile(kind: kind, shoutingVariant: shoutingVariant)
     }
 
-    private func profileTabButton(_ kind: ProxyProfileKind, systemImage: String) -> some View {
-        Button {
-            switchProfile(kind)
-        } label: {
-            VStack(spacing: 2) {
-                Image(systemName: systemImage)
-                    .font(.system(size: 17, weight: .semibold))
-                Text(kind.title)
-                    .font(.caption2.weight(.semibold))
+    /// 一条隧道开关：打开哪条，扩展就用哪套配置与出口。
+    private func tunnelRow(_ kind: ProxyProfileKind) -> some View {
+        Toggle(isOn: Binding(
+            get: { controller.isActive && profile.kind == kind },
+            set: { newValue in
+                Task {
+                    if newValue {
+                        await enableTunnel(kind)
+                    } else {
+                        controller.stop()
+                    }
+                }
             }
-            .frame(maxWidth: .infinity)
-            .foregroundStyle(profile.kind == kind ? Color.accentColor : Color.secondary)
+        )) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(kind == .pan ? "云盘直连" : "手厅直连")
+                    .font(.headline)
+                Text(kind == .pan
+                     ? "配置 svpn.json · 后缀 hydownload.pan.wo.cn · 云盘官方 + 五个联通网关"
+                     : "配置 shouting-svpn.json · 后缀 \(shoutingVariant == 0 ? "pull.free.video.10010.com" : "shoutingtoutiao3.10010.com") · 五个联通网关")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            }
         }
-        .buttonStyle(.plain)
+        .disabled(controller.isBusy)
     }
 
-    private func switchProfile(_ kind: ProxyProfileKind) {
-        guard profile.kind != kind else { return }
+    /// 打开哪条隧道就用哪套方案：先把方案落盘，扩展启动时才读得到对应配置与出口。
+    private func enableTunnel(_ kind: ProxyProfileKind) async {
+        if controller.isActive && profile.kind != kind {
+            controller.stop()
+            try? await Task.sleep(nanoseconds: 600_000_000)
+        }
         var next = profile
         next.kind = kind
+        next.shoutingVariant = shoutingVariant
         ProfileStore.save(next)
         profile = next
-        gatewayRows = GatewayRow.rows(from: ConfigStore.loadGateway(next) ?? next.defaultPolicy)
+        controller.reloadConfig()
         controller.reloadGatewayPolicy()
-        gatewaySaveNote = "已切到「\(kind.title)」，重新连接隧道后生效"
+        await controller.start()
     }
 
-    private func switchShoutingVariant(_ variant: Int) {
-        guard profile.shoutingVariant != variant else { return }
+    private func saveShoutingVariant(_ variant: Int) {
+        guard shoutingVariant != variant else { return }
+        shoutingVariant = variant
         var next = profile
         next.shoutingVariant = variant
         ProfileStore.save(next)
         profile = next
-        gatewayRows = GatewayRow.rows(from: ConfigStore.loadGateway(next) ?? next.defaultPolicy)
+        shoutingRows = GatewayRow.rows(from: ConfigStore.loadGateway(next) ?? next.defaultPolicy)
         controller.reloadGatewayPolicy()
-        gatewaySaveNote = "已切到「\(next.title)」\(variant == 0 ? "A" : "B")，重新连接隧道后生效"
+        gatewaySaveNote = "手厅后缀已切到 \(variant == 0 ? "A" : "B")，重新打开手厅隧道后生效"
     }
 
-    private func removeGateway(_ row: GatewayRow) {
-        gatewayRows.removeAll { $0.id == row.id }
+    private func removeGateway(_ kind: ProxyProfileKind, _ row: GatewayRow) {
+        if kind == .pan {
+            panRows.removeAll { $0.id == row.id }
+        } else {
+            shoutingRows.removeAll { $0.id == row.id }
+        }
     }
 
-    private func useGateway(_ row: GatewayRow) {
+    private func useGateway(_ kind: ProxyProfileKind, _ row: GatewayRow) {
         guard let endpoint = row.endpoint else {
             gatewaySaveNote = "地址或端口不合法，先改好再用"
             return
         }
-        if let error = controller.setPreferredGateway(endpoint) {
+        if let error = controller.setPreferredGateway(endpoint, for: profileOf(kind)) {
             gatewaySaveNote = error
         } else {
-            gatewaySaveNote = "已把「\(endpoint.name)」设为优先网关，重新连接隧道后生效"
+            gatewaySaveNote = "已把「\(endpoint.name)」设为\(kind == .pan ? "云盘" : "手厅")的优先网关，重连隧道后生效"
         }
     }
 
-    private func gatewayLatencyText(_ row: GatewayRow) -> String {
-        let star = controller.preferredGatewayHost == row.host ? "★ " : ""
+    private func gatewayLatencyText(_ kind: ProxyProfileKind, _ row: GatewayRow) -> String {
+        let star = (kind == profile.kind && controller.preferredGatewayHost == row.host) ? "★ " : ""
         guard let value = controller.gatewayLatency[row.host] else { return star + "延迟 未测" }
         switch value {
         case -1: return star + "延迟 测中…"
@@ -530,10 +474,9 @@ struct ContentView: View {
         return Color.secondary
     }
 
-    /// 把编辑好的网关列表写回 App Group，隧道下次启动时读取。
-    private func saveGatewayRows() {
+    private func saveGatewayRows(_ kind: ProxyProfileKind, _ rows: [GatewayRow]) {
         var servers: [GatewayEndpoint] = []
-        for row in gatewayRows {
+        for row in rows {
             guard let endpoint = row.endpoint else {
                 gatewaySaveNote = "「\(row.name.isEmpty ? row.host : row.name)」的地址或端口不合法，先改好再保存"
                 return
@@ -544,23 +487,90 @@ struct ContentView: View {
             gatewaySaveNote = "至少要留一个网关"
             return
         }
-        if let error = controller.saveGatewayServers(servers) {
+        if let error = controller.saveGatewayServers(servers, for: profileOf(kind)) {
             gatewaySaveNote = error
         } else {
-            gatewaySaveNote = "已保存 \(servers.count) 个网关，重新连接隧道后生效"
+            gatewaySaveNote = "已保存 \(servers.count) 个\(kind == .pan ? "云盘" : "手厅")网关，重连隧道后生效"
         }
     }
 
-    /// 汇总日志 → 生成文本文件 → 弹系统分享面板（可存到「文件」或用微信发回）。
-    private func exportLogs() async {
-        exportStatus = "正在汇总日志…"
-        guard let url = await controller.exportLog() else {
-            exportStatus = "导出失败：日志为空，或 App Group 不可用（看「诊断」里「App Group 可用」是否为否）"
-            return
+    @ViewBuilder
+    private func gatewaySection(_ kind: ProxyProfileKind,
+                                isExpanded: Binding<Bool>,
+                                rows: Binding<[GatewayRow]>) -> some View {
+        DisclosureGroup(isExpanded: isExpanded) {
+            ForEach(rows) { $row in
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack(spacing: 6) {
+                        TextField("名称", text: $row.name)
+                            .font(.system(.caption2, design: .monospaced))
+                            .frame(width: 74)
+                        TextField("地址", text: $row.host)
+                            .font(.system(.caption2, design: .monospaced))
+                            .keyboardType(.numbersAndPunctuation)
+                            .autocorrectionDisabled()
+                            .textInputAutocapitalization(.never)
+                        TextField("端口", text: $row.port)
+                            .font(.system(.caption2, design: .monospaced))
+                            .keyboardType(.numberPad)
+                            .frame(width: 48)
+                        Button {
+                            removeGateway(kind, row)
+                        } label: {
+                            Image(systemName: "trash")
+                        }
+                        .buttonStyle(.borderless)
+                        .foregroundStyle(.red)
+                    }
+                    HStack(spacing: 12) {
+                        Text(gatewayLatencyText(kind, row))
+                            .font(.system(.caption2, design: .monospaced))
+                            .foregroundStyle(gatewayLatencyColor(row))
+                        Button("测延迟") {
+                            Task { await controller.measureGateway(host: row.host, port: Int(row.port) ?? 443) }
+                        }
+                        .font(.caption2)
+                        .buttonStyle(.borderless)
+                        Button("用这个") { useGateway(kind, row) }
+                            .font(.caption2)
+                            .buttonStyle(.borderless)
+                        Spacer()
+                    }
+                }
+            }
+            .onDelete { offsets in rows.wrappedValue.remove(atOffsets: offsets) }
+            if kind == .shouting {
+                Picker("手厅白名单后缀", selection: Binding(get: { shoutingVariant },
+                                                     set: { saveShoutingVariant($0) })) {
+                    Text("A · pull.free.video.10010.com").tag(0)
+                    Text("B · shoutingtoutiao3.10010.com").tag(1)
+                }
+                .pickerStyle(.segmented)
+            }
+            HStack(spacing: 12) {
+                Button("添加网关") {
+                    rows.wrappedValue.append(GatewayRow(name: "新网关", host: "", port: "443"))
+                }
+                .font(.caption)
+                Button("刷新全部延迟") {
+                    Task { await controller.measureAllGateways(rows.wrappedValue.compactMap { $0.endpoint }) }
+                }
+                .font(.caption)
+                Spacer()
+                Button("保存网关列表") { saveGatewayRows(kind, rows.wrappedValue) }
+                    .font(.caption)
+            }
+            if let gatewaySaveNote {
+                Text(gatewaySaveNote)
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            }
+            Text("\(kind == .pan ? "云盘" : "手厅")这套出口按顺序尝试，连不上自动换下一个，走完一圈才回退直连。改完点「保存网关列表」，重连隧道后生效。")
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+        } label: {
+            Text("免流出口（\(kind == .pan ? "云盘直连" : "手厅直连")）")
         }
-        let size = (try? FileManager.default.attributesOfItem(atPath: url.path))?[.size] as? Int ?? 0
-        exportStatus = "已生成 \(url.lastPathComponent)（\(ByteCountFormatter.string(fromByteCount: Int64(size), countStyle: .file))），点右上角分享发回即可"
-        exportFile = ExportFile(url: url)
     }
 
     private var tunnelBinding: Binding<Bool> {
@@ -591,6 +601,7 @@ struct ContentView: View {
 /// 直接编辑与 `svpn.json` 同构的配置文本，保存前会做结构与取值校验。
 struct ConfigEditorView: View {
 
+    let title: String
     let initialText: String
     let onSave: (String) -> String?
 
@@ -616,7 +627,7 @@ struct ConfigEditorView: View {
                     )
             }
             .padding()
-            .navigationTitle("svpn.json")
+            .navigationTitle(title)
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {

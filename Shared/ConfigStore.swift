@@ -53,7 +53,12 @@ public enum ConfigStore {
     }
 
     public static func configURL() -> URL? {
-        containerURL()?.appendingPathComponent(TunnelConstants.configFileName)
+        configURL(ProfileStore.load())
+    }
+
+    /// 每个方案一份配置：云盘 `svpn.json`，手厅 `shouting-svpn.json`。
+    public static func configURL(_ profile: ProxyProfile) -> URL? {
+        containerURL()?.appendingPathComponent(profile.kind.configFileName)
     }
 
     public static func load(from url: URL) -> ProxyConfig? {
@@ -71,8 +76,8 @@ public enum ConfigStore {
     }
 
     /// 读取顺序：App Group → Bundle 内 svpn.json → 内置兜底配置。
-    public static func load(bundle: Bundle = .main) -> ProxyConfig {
-        if let url = configURL(), let config = load(from: url), config.validationIssues().isEmpty {
+    public static func load(bundle: Bundle = .main, profile: ProxyProfile = ProfileStore.load()) -> ProxyConfig {
+        if let url = configURL(profile), let config = load(from: url), config.validationIssues().isEmpty {
             return config
         }
         if let url = bundle.url(forResource: "svpn", withExtension: "json"),
@@ -119,8 +124,8 @@ public enum ConfigStore {
 
     /// 把配置写回 App Group，扩展在下次启动隧道时读取。
     @discardableResult
-    public static func save(_ config: ProxyConfig) -> Bool {
-        guard let url = configURL() else {
+    public static func save(_ config: ProxyConfig, for profile: ProxyProfile = ProfileStore.load()) -> Bool {
+        guard let url = configURL(profile) else {
             ProxyLog.error("App Group 不可用，无法保存配置")
             return false
         }
@@ -137,8 +142,8 @@ public enum ConfigStore {
     }
 
     /// 原始 JSON 文本，供 App 内的配置编辑器展示。
-    public static func rawJSON(bundle: Bundle = .main) -> String {
-        if let url = configURL(), let text = try? String(contentsOf: url, encoding: .utf8) {
+    public static func rawJSON(bundle: Bundle = .main, for profile: ProxyProfile = ProfileStore.load()) -> String {
+        if let url = configURL(profile), let text = try? String(contentsOf: url, encoding: .utf8) {
             return text
         }
         if let url = bundle.url(forResource: "svpn", withExtension: "json"),
@@ -154,7 +159,7 @@ public enum ConfigStore {
     }
 
     /// 用编辑器里的文本覆盖共享配置；文本不合法时不落盘。
-    public static func saveRawJSON(_ text: String) -> Result<ProxyConfig, ConfigError> {
+    public static func saveRawJSON(_ text: String, for profile: ProxyProfile = ProfileStore.load()) -> Result<ProxyConfig, ConfigError> {
         guard let data = text.data(using: .utf8) else {
             return .failure(.invalidJSON("文本无法按 UTF-8 编码"))
         }
@@ -165,7 +170,7 @@ public enum ConfigStore {
         guard issues.isEmpty else {
             return .failure(.invalidValues(issues))
         }
-        guard save(config) else {
+        guard save(config, for: profile) else {
             return .failure(.storageUnavailable)
         }
         return .success(config)

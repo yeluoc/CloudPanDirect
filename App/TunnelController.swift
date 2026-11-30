@@ -110,9 +110,9 @@ final class TunnelController: ObservableObject {
 
     /// 保存配置文本；成功后同步刷新界面上的规则摘要。
     @discardableResult
-    func saveConfigText(_ text: String) -> Result<ProxyConfig, ConfigError> {
-        let result = ConfigStore.saveRawJSON(text)
-        if case .success(let updated) = result {
+    func saveConfigText(_ text: String, for profile: ProxyProfile = ProfileStore.load()) -> Result<ProxyConfig, ConfigError> {
+        let result = ConfigStore.saveRawJSON(text, for: profile)
+        if case .success(let updated) = result, ProfileStore.load().kind == profile.kind {
             config = updated
         }
         return result
@@ -289,19 +289,19 @@ final class TunnelController: ObservableObject {
 
     /// 把编辑后的网关列表写回 App Group（`cloudpan-direct.json`），隧道下次启动时读取。
     /// 返回 nil 表示保存成功，否则是给人看的错误文案。
-    func saveGatewayServers(_ servers: [GatewayEndpoint]) -> String? {
+    func saveGatewayServers(_ servers: [GatewayEndpoint], for profile: ProxyProfile = ProfileStore.load()) -> String? {
         guard !servers.isEmpty else { return "至少要留一个网关" }
-        var policy = ConfigStore.loadGateway() ?? .cloudPanDirect
+        var policy = ConfigStore.loadGateway(profile) ?? profile.defaultPolicy
         policy.servers = servers
-        return writeGatewayPolicy(policy)
+        return writeGatewayPolicy(policy, for: profile)
     }
 
     /// 把某个网关设成优先：写进 `cloudpan-direct.json` 的 `preferredHost`，隧道下次启动按它排第一。
-    func setPreferredGateway(_ endpoint: GatewayEndpoint) -> String? {
-        var policy = ConfigStore.loadGateway() ?? .cloudPanDirect
+    func setPreferredGateway(_ endpoint: GatewayEndpoint, for profile: ProxyProfile = ProfileStore.load()) -> String? {
+        var policy = ConfigStore.loadGateway(profile) ?? profile.defaultPolicy
         policy.preferredHost = endpoint.host
-        guard let error = writeGatewayPolicy(policy) else {
-            preferredGatewayHost = endpoint.host
+        guard let error = writeGatewayPolicy(policy, for: profile) else {
+            if ProfileStore.load().kind == profile.kind { preferredGatewayHost = endpoint.host }
             return nil
         }
         return error
@@ -325,9 +325,9 @@ final class TunnelController: ObservableObject {
         }
     }
 
-    private func writeGatewayPolicy(_ policy: GatewayPolicy) -> String? {
+    private func writeGatewayPolicy(_ policy: GatewayPolicy, for profile: ProxyProfile) -> String? {
         guard ConfigStore.containerURL() != nil else { return "App Group 不可用，网关配置写不进去" }
-        return ConfigStore.saveGateway(policy, for: ProfileStore.load()) ? nil : "写入失败：磁盘不可写"
+        return ConfigStore.saveGateway(policy, for: profile) ? nil : "写入失败：磁盘不可写"
     }
 
     /// 切换方案后刷新「优先网关」显示（网关列表由界面自己重读）。

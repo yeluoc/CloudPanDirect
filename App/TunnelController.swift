@@ -310,22 +310,6 @@ final class TunnelController: ObservableObject {
         }
     }
 
-    /// 首次安装：只把 VPN 配置写进系统（会弹「允许添加 VPN 配置」），不启动隧道。
-    /// 不依赖 WiFi——但系统要先完成开发者证书的在线校验（那一步必须联网，否则 App 根本进不来）。
-    func installProfile() async {
-        isBusy = true
-        defer { isBusy = false }
-        do {
-            let manager = try await loadOrCreateManager()
-            self.manager = manager
-            try await manager.loadFromPreferences()
-            refreshStatus()
-            errorMessage = "VPN 配置已写入系统，点「启用隧道」即可连接。若没看到授权弹窗，去 设置 → 通用 → VPN 与设备管理 里检查。"
-        } catch {
-            errorMessage = describe(error)
-        }
-    }
-
     /// 切换系统代理地址走法：127.0.0.1 或隧道地址 198.18.0.1（后者会把它自己的 /32 纳入隧道路由）。
     func applyProxyAddressMode(_ mode: ProxyAddressMode) async {
         ProxyAddressModePreference.current = mode

@@ -19,6 +19,8 @@ struct ContentView: View {
     @State private var showingGateway = false
     @State private var showingScope = false
     @State private var showingExtLog = false
+    /// v48：自检下面的详细诊断默认收起。
+    @State private var showingDiagDetail = false
     /// 可编辑的网关列表。
     @State private var gatewayRows: [GatewayRow] = GatewayRow.rows(from: ConfigStore.loadGateway() ?? .cloudPanDirect)
     @State private var gatewaySaveNote: String?
@@ -79,15 +81,6 @@ struct ContentView: View {
                     }
                     Toggle("启用隧道", isOn: tunnelBinding)
                         .disabled(controller.isBusy)
-                    Button("安装/修复 VPN 配置") {
-                        Task { await controller.installProfile() }
-                    }
-                    .font(.caption)
-                    .buttonStyle(.bordered)
-                    .disabled(controller.isBusy)
-                    Text("首次安装没弹「添加 VPN 配置」时点这个按钮；授权弹窗是系统的，不需要 WiFi（但系统校验开发者证书那一步必须联网）。")
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
                     Text("妖火牛逼3390")
                         .font(.headline)
                         .foregroundStyle(.red)
@@ -187,54 +180,6 @@ struct ContentView: View {
                     Text("代理范围")
                 }
 
-                Section {
-                    TrafficChartView(samples: controller.trafficSeries,
-                                     capacity: TunnelController.trafficCapacity)
-                        .padding(.vertical, 4)
-                    HStack(alignment: .firstTextBaseline, spacing: 16) {
-                        Label(TrafficFormat.rate(controller.gatewayRateNow), systemImage: "arrow.down.circle.fill")
-                            .font(.subheadline.weight(.semibold))
-                            .foregroundStyle(.green)
-                        Label(TrafficFormat.rate(controller.directRateNow), systemImage: "arrow.up.arrow.down.circle.fill")
-                            .font(.subheadline)
-                            .foregroundStyle(.orange)
-                        Spacer()
-                        Text(controller.trafficSeries.isEmpty
-                             ? "等待采样…"
-                             : "最近 \(controller.trafficSeries.count) 秒")
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
-                    }
-                    HStack(alignment: .top, spacing: 10) {
-                        metric(title: "免流", value: TrafficFormat.bytes(gatewayBytes), color: .green)
-                        Divider().frame(height: 34)
-                        metric(title: "计费", value: TrafficFormat.bytes(directBytes), color: .orange)
-                        Divider().frame(height: 34)
-                        metric(title: "合计", value: TrafficFormat.bytes(gatewayBytes + directBytes), color: .primary)
-                    }
-                    Text("占免流 \(ratioText)")
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                    HStack(spacing: 18) {
-                        Button("清零计数") { Task { await controller.resetTraffic() } }
-                            .font(.caption)
-                        Button("刷新诊断") { Task { await controller.refreshDiagnostics() } }
-                            .font(.caption)
-                        Spacer()
-                    }
-                    Text("每秒自动刷新，不用再手点；计数只算这条隧道真正转发的字节（上下行都算），断开隧道后归零。")
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                } header: {
-                    HStack {
-                        Text("本次流量")
-                        Spacer()
-                        Text(controller.liveTrafficKnown ? "实时" : "等待隧道…")
-                            .font(.caption2)
-                            .foregroundStyle(controller.liveTrafficKnown ? .green : .secondary)
-                    }
-                }
-
                 Section("日志导出") {
                     Button {
                         Task { await exportLogs() }
@@ -280,6 +225,7 @@ struct ContentView: View {
                             .foregroundStyle(result.reachable ? .green : .secondary)
                     }
                     if let d = controller.diagnostics {
+                        DisclosureGroup(isExpanded: $showingDiagDetail) {
                         Text("App Group 可用：\(controller.appGroupAvailable ? "是" : "否")（否则扩展日志写不进也读不到）")
                         Text("本地日志条数：\(controller.logLineCount)")
                         Text("扩展运行：\(d.running ? "是" : "否")")
@@ -322,6 +268,11 @@ struct ContentView: View {
                                     .font(.caption)
                                     .foregroundStyle(.secondary)
                             }
+                        }
+                        } label: {
+                            Text("详细诊断（\(d.proxyConnections) 条代理连接 · 展开看全部）")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
                         }
                     } else {
                         Text(controller.diagnosticHint)
@@ -372,37 +323,6 @@ struct ContentView: View {
                 }
             }
         }
-    }
-
-    // MARK: - 流量读数
-
-    /// 优先用 1 秒轮询的实时值，隧道还没起时退回诊断快照。
-    private var gatewayBytes: Int {
-        controller.liveTrafficKnown ? controller.liveGatewayBytes : (controller.diagnostics?.trafficGateway ?? 0)
-    }
-
-    private var directBytes: Int {
-        controller.liveTrafficKnown ? controller.liveDirectBytes : (controller.diagnostics?.trafficDirect ?? 0)
-    }
-
-    private var ratioText: String {
-        let total = gatewayBytes + directBytes
-        guard total > 0 else { return "0%" }
-        return String(format: "%.1f%%", Double(gatewayBytes) / Double(total) * 100)
-    }
-
-    private func metric(title: String, value: String, color: Color) -> some View {
-        VStack(alignment: .leading, spacing: 2) {
-            Text(title)
-                .font(.caption2)
-                .foregroundStyle(.secondary)
-            Text(value)
-                .font(.callout.weight(.semibold))
-                .foregroundStyle(color)
-                .lineLimit(1)
-                .minimumScaleFactor(0.7)
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
     }
 
     /// 从 App Group 的 proxy.log 里挑出 TRAFFIC 行，转成「时间 目标 → 出口」。

@@ -69,7 +69,7 @@ jobs:
           TEAM_ID: ${{ secrets.DEVELOPMENT_TEAM }}
         run: |
           set -euo pipefail
-          FORCED="${{ github.event.inputs.signing_mode || 'auto' }}"
+          FORCED="${{ github.event.inputs.signing_mode || 'none' }}"
           if [ "$FORCED" != "auto" ]; then
             echo "mode=$FORCED" >> "$GITHUB_OUTPUT"
             echo "按输入强制签名模式：$FORCED"

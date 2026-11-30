@@ -27,6 +27,10 @@ final class TunnelController: ObservableObject {
     @Published private(set) var trafficSeries: [TrafficSample] = []
     @Published private(set) var gatewayRateNow: Double = 0
     @Published private(set) var directRateNow: Double = 0
+    /// 1 秒轮询拿到的累计字节：直接来自扩展的 `traffic` 指令，不用再手点「刷新诊断」。
+    @Published private(set) var liveGatewayBytes = 0
+    @Published private(set) var liveDirectBytes = 0
+    @Published private(set) var liveTrafficKnown = false
     static let trafficCapacity = 60
 
     private var trafficTimer: Timer?
@@ -177,6 +181,10 @@ final class TunnelController: ObservableObject {
         trafficBaseline = (now, payload.gateway, payload.direct)
         gatewayRateNow = gatewayRate
         directRateNow = directRate
+        // 累计字节也每秒刷一次：界面上的「免流/计费」不再等手点「刷新诊断」。
+        liveGatewayBytes = payload.gateway
+        liveDirectBytes = payload.direct
+        liveTrafficKnown = true
         trafficSeries.append(TrafficSample(at: now, gatewayRate: gatewayRate, directRate: directRate))
         if trafficSeries.count > Self.trafficCapacity {
             trafficSeries.removeFirst(trafficSeries.count - Self.trafficCapacity)
@@ -299,6 +307,22 @@ final class TunnelController: ObservableObject {
             return nil
         } catch {
             return "写入失败：\(error.localizedDescription)"
+        }
+    }
+
+    /// 首次安装：只把 VPN 配置写进系统（会弹「允许添加 VPN 配置」），不启动隧道。
+    /// 不依赖 WiFi——但系统要先完成开发者证书的在线校验（那一步必须联网，否则 App 根本进不来）。
+    func installProfile() async {
+        isBusy = true
+        defer { isBusy = false }
+        do {
+            let manager = try await loadOrCreateManager()
+            self.manager = manager
+            try await manager.loadFromPreferences()
+            refreshStatus()
+            errorMessage = "VPN 配置已写入系统，点「启用隧道」即可连接。若没看到授权弹窗，去 设置 → 通用 → VPN 与设备管理 里检查。"
+        } catch {
+            errorMessage = describe(error)
         }
     }
 
@@ -895,6 +919,19 @@ enum ProxyAddressModePreference {
         set {
             UserDefaults.standard.set(newValue.rawValue, forKey: key)
         }
+    }
+}
+
+/// App 内实时网速悬浮窗的开关（iOS 不允许网络扩展画系统级悬浮窗，只能在 App 里浮）。
+enum FloatingRatePreference {
+    private static let key = "floatingRateEnabled"
+
+    static var enabled: Bool {
+        get {
+            if UserDefaults.standard.object(forKey: key) == nil { return false }
+            return UserDefaults.standard.bool(forKey: key)
+        }
+        set { UserDefaults.standard.set(newValue, forKey: key) }
     }
 }
 

@@ -127,6 +127,46 @@ struct ContentView: View {
                         .foregroundStyle(.secondary)
                 }
 
+                Section("本次流量") {
+                    if let d = controller.diagnostics {
+                        HStack(alignment: .top) {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("免流（走网关）").font(.caption2).foregroundStyle(.secondary)
+                                Text(d.trafficGatewayText)
+                                    .font(.title3.weight(.semibold))
+                                    .foregroundStyle(.green)
+                            }
+                            Spacer()
+                            VStack(alignment: .trailing, spacing: 2) {
+                                Text("计费（没走网关）").font(.caption2).foregroundStyle(.secondary)
+                                Text(d.trafficDirectText)
+                                    .font(.title3.weight(.semibold))
+                                    .foregroundStyle(.orange)
+                            }
+                        }
+                        Text("合计 \(d.trafficTotalText) · 免流占比 \(d.trafficRatioText)")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        Text(d.trafficBreakdownText)
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    } else {
+                        Text("正在读隧道计数…（先刷新诊断）")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    HStack {
+                        Button("刷新") { Task { await controller.refreshDiagnostics() } }
+                            .font(.caption)
+                        Button("清零计数") { Task { await controller.resetTraffic() } }
+                            .font(.caption)
+                        Spacer()
+                    }
+                    Text("计数只算这条隧道真正转发的字节（上、下行都算）。断开隧道后归零。")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+
                 Section("诊断") {
                     Button("刷新诊断") {
                         Task { await controller.refreshDiagnostics() }
@@ -163,6 +203,7 @@ struct ContentView: View {
                         Text("APK 出口探测：\(d.apkExitProbe ?? "未测")（220.181.7.1 五种形态）")
                         Text("网关出口：\(d.gatewayExits ?? "未测")（真正建成隧道的条数）")
                         Text("网关并发：\(d.gatewaySlot ?? "未测")（软上限，实测单网关 32 条并发全通）")
+                        Text("流量细项：\(d.trafficBreakdownText)｜计费总量 \(d.trafficDirectText)")
                         Text("网关列表：\(d.gatewayServersText)")
                         Text("当前网关：\(d.activeGatewayText)")
                         Text("代理地址：\(d.listenHost):\(d.listenPort)")

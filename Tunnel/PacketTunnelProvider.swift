@@ -153,6 +153,16 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     }
 
     override func handleAppMessage(_ messageData: Data, completionHandler: ((Data?) -> Void)?) {
+        if let text = String(data: messageData, encoding: .utf8), text == "resetTraffic" {
+            TrafficMeter.shared.reset()
+            ProxyLog.info("流量计数已清零")
+            completionHandler?(Data("ok".utf8))
+            return
+        }
+        let traffic = TrafficMeter.shared
+        let sinceFormatter = DateFormatter()
+        sinceFormatter.dateFormat = "HH:mm:ss"
+        let sinceText = sinceFormatter.string(from: traffic.startedAt)
         let payload: [String: Any] = [
             "running": true,
             "listenHost": proxyAddressInUse,
@@ -179,6 +189,11 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             "usGwFail": forwarder?.gwTcpFail ?? 0,
             "usDirect": forwarder?.directTcp ?? 0,
             "usHostMiss": forwarder?.hostMiss ?? 0,
+            "trafficGateway": traffic.gatewayBytes,
+            "trafficDirect": traffic.directBytes,
+            "trafficProxyGw": traffic.proxyGateway,
+            "trafficStackGw": traffic.stackGateway,
+            "trafficSince": sinceText,
             "scope": scope.rawValue,
             "matchHosts": activeConfig.matchHosts,
             "boundHosts": proxyServer?.boundHosts ?? [],
@@ -1136,6 +1151,7 @@ final class USForwarder {
             if tcp.seq == session.clientNext {
                 session.clientNext = end
                 if session.ready, let connection = session.connection {
+                    TrafficMeter.shared.add(tcp.payload.count, gateway: session.gatewayHost != nil, lane: .stack)
                     connection.send(content: Data(tcp.payload), completion: .contentProcessed { _ in })
                 } else {
                     session.pendingToUpstream.append(Data(tcp.payload))
@@ -1276,6 +1292,7 @@ final class USForwarder {
                             session.ready = true
                             self.noteGatewayResult(true, name: endpointName, target: "\(host):\(session.targetPort)", detail: first)
                             for chunk in session.pendingToUpstream {
+                                TrafficMeter.shared.add(chunk.count, gateway: true, lane: .stack)
                                 connection.send(content: chunk, completion: .contentProcessed { _ in })
                             }
                             session.pendingToUpstream.removeAll()
@@ -1309,6 +1326,8 @@ final class USForwarder {
 
     private func connectDirect(_ session: USTCPSession) {
         guard !session.closed, session.connection == nil else { return }
+        // 走到这里就是直连（含网关失败回退），必须把域名字段清掉，否则流量会被误记成免流。
+        session.gatewayHost = nil
         guard let port = NWEndpoint.Port(rawValue: session.targetPort) else {
             resetSession(session)
             return
@@ -1359,6 +1378,7 @@ final class USForwarder {
     }
 
     private func sendToClient(_ session: USTCPSession, payload: [UInt8]) {
+        TrafficMeter.shared.add(payload.count, gateway: session.gatewayHost != nil, lane: .stack)
         var offset = 0
         while offset < payload.count {
             let end = min(offset + Self.maxSegment, payload.count)

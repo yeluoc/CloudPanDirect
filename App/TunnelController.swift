@@ -373,6 +373,21 @@ final class TunnelController: ObservableObject {
         refreshSystemProxy()
     }
 
+    /// 把扩展里的流量计量清零（只清计数，不动隧道）。
+    func resetTraffic() async {
+        guard let session = manager?.connection as? NETunnelProviderSession else { return }
+        _ = try? await withCheckedThrowingContinuation { (cont: CheckedContinuation<Data?, Error>) in
+            do {
+                try session.sendProviderMessage(Data("resetTraffic".utf8)) { data in
+                    cont.resume(returning: data)
+                }
+            } catch {
+                cont.resume(throwing: error)
+            }
+        }
+        await refreshDiagnostics()
+    }
+
     /// 自检：发一个走系统网络的请求，再看扩展的代理连接数有没有涨。
     /// 涨了 = 系统代理确实作用到了请求上；没涨 = 请求绕过了代理。
     /// 读一遍系统代理设置。这是判断「代理没生效」卡在哪一层最快的信号：
@@ -492,6 +507,11 @@ struct TunnelDiagnostics: Decodable {
     let usGwFail: Int?
     let usDirect: Int?
     let usHostMiss: Int?
+    let trafficGateway: Int?
+    let trafficDirect: Int?
+    let trafficProxyGw: Int?
+    let trafficStackGw: Int?
+    let trafficSince: String?
     /// 扩展自身出网自检结果。
     let extProbe: String?
     /// 扩展侧网关探测：白名单域名 vs 真实目标 的 CONNECT 状态。
@@ -534,6 +554,20 @@ struct TunnelDiagnostics: Decodable {
         return name.isEmpty ? "尚未建立隧道" : name
     }
 
+    var trafficGatewayText: String { TrafficFormat.bytes(trafficGateway ?? 0) }
+    var trafficDirectText: String { TrafficFormat.bytes(trafficDirect ?? 0) }
+    var trafficTotalText: String { TrafficFormat.bytes((trafficGateway ?? 0) + (trafficDirect ?? 0)) }
+    var trafficRatioText: String {
+        let gw = trafficGateway ?? 0
+        let total = gw + (trafficDirect ?? 0)
+        guard total > 0 else { return "—" }
+        return String(format: "%.0f%%", Double(gw) * 100 / Double(total))
+    }
+    var trafficBreakdownText: String {
+        let since = trafficSince.map { "（自 \($0) 起）" } ?? ""
+        return "代理路径 \(TrafficFormat.bytes(trafficProxyGw ?? 0)) · 用户态栈 \(TrafficFormat.bytes(trafficStackGw ?? 0))\(since)"
+    }
+
     var addressModeText: String {
         ProxyAddressMode(rawValue: proxyAddressMode ?? "")?.displayName ?? "未知"
     }
@@ -572,6 +606,11 @@ struct TunnelDiagnostics: Decodable {
             usGwFail: nil,
             usDirect: nil,
             usHostMiss: nil,
+            trafficGateway: nil,
+            trafficDirect: nil,
+            trafficProxyGw: nil,
+            trafficStackGw: nil,
+            trafficSince: nil,
             extProbe: nil,
             gatewayProbe: nil,
             apkExitProbe: nil,

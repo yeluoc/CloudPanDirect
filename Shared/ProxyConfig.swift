@@ -133,7 +133,7 @@ public enum GatewayHandshake {
                                       suffix: String? = nil,
                                       delHost: Bool = true) -> Data {
         let authority = "\(host):\(port)"
-        var line = "CONNECT \" + authority
+        var line = "CONNECT " + authority
         if let suffix, !suffix.isEmpty {
             line += "@" + suffix
         }

@@ -105,10 +105,13 @@ public struct GatewayPolicy: Codable, Equatable {
     /// 取自 Mihomo X v1.9.82 `data/proxies/云盘直连.yaml`（联通云盘免流）。
     public static let cloudPanDirect = GatewayPolicy(
         name: "云盘直连",
-        note: "联通云盘免流网关（Mihomo X v1.9.82 / data/proxies/云盘直连.yaml）",
+        note: "云盘官方 220.181.7.1 + Mihomo 五个备选",
         pathHost: "hydownload.pan.wo.cn",
         delHost: true,
         servers: [
+            // v42：APK 原版 svpn.json 的 https 出口就是 220.181.7.1:443（`"ip":"220.181.7.1","port":443`），
+            // 放在首位优先使用；其余五个来自 Mihomo 配置，作为备选与轮换。
+            GatewayEndpoint(name: "云盘官方", host: "220.181.7.1"),
             GatewayEndpoint(name: "保定联通A", host: "110.242.70.68"),
             GatewayEndpoint(name: "保定联通B", host: "110.242.70.69"),
             GatewayEndpoint(name: "南京联通A", host: "153.3.237.117"),

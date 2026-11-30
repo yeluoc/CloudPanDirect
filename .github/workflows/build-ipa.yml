@@ -318,6 +318,36 @@ jobs:
           (cd "$BUILD_DIR/ipa" && /usr/bin/zip -qry "../export/CloudPanDirect-unsigned.ipa" Payload)
           ls -lh "$BUILD_DIR/export"
 
+      - name: Package adhoc IPA
+        if: steps.signing.outputs.mode == 'none'
+        run: |
+          set -euo pipefail
+          APP_PATH=$(find "$ARCHIVE_PATH/Products/Applications" -maxdepth 1 -name "*.app" | head -n 1)
+          [ -n "$APP_PATH" ] || { echo "未找到 .app 产物" >&2; exit 1; }
+          rm -rf "$BUILD_DIR/adhoc"
+          mkdir -p "$BUILD_DIR/adhoc/Payload"
+          cp -R "$APP_PATH" "$BUILD_DIR/adhoc/Payload/"
+          APP="$BUILD_DIR/adhoc/Payload/$(basename "$APP_PATH")"
+
+          # 先签扩展、再签主 App（ad-hoc 签名 = 空身份 "-"，不依赖任何证书/profile）
+          for APPEX in "$APP"/PlugIns/*.appex; do
+            [ -d "$APPEX" ] || continue
+            echo "ad-hoc 签扩展: $APPEX"
+            codesign --force --sign - --timestamp=none \
+              --entitlements "$GITHUB_WORKSPACE/Tunnel/CloudPanDirectTunnel.entitlements" "$APPEX"
+          done
+          echo "ad-hoc 签主 App: $APP"
+          codesign --force --sign - --timestamp=none \
+            --entitlements "$GITHUB_WORKSPACE/App/CloudPanDirect.entitlements" "$APP"
+
+          codesign --verify --deep --strict "$APP" || { echo "ad-hoc 签名校验失败" >&2; exit 1; }
+          echo "--- 主 App 签名 ---"
+          codesign -dv --verbose=2 "$APP" 2>&1 | sed -n '1,8p'
+          echo "--- 扩展 entitlements ---"
+          codesign -d --entitlements :- "$APP"/PlugIns/*.appex 2>/dev/null | plutil -p - || true
+          (cd "$BUILD_DIR/adhoc" && /usr/bin/zip -qry "../export/CloudPanDirect-adhoc.ipa" Payload)
+          ls -lh "$BUILD_DIR/export"
+
       - name: Verify IPA
         env:
           MODE: ${{ steps.signing.outputs.mode }}

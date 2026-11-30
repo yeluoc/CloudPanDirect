@@ -14,6 +14,14 @@ struct ContentView: View {
     @State private var exportStatus: String?
     /// 顶部日志默认折叠，需要时才展开。
     @State private var showingTrafficLog = false
+    /// v45：各分区默认收起。
+    @State private var showingRules = false
+    @State private var showingGateway = false
+    @State private var showingScope = false
+    @State private var showingExtLog = false
+    /// 可编辑的网关列表。
+    @State private var gatewayRows: [GatewayRow] = GatewayRow.rows(from: ConfigStore.loadGateway() ?? .cloudPanDirect)
+    @State private var gatewaySaveNote: String?
 
     var body: some View {
         NavigationStack {
@@ -71,14 +79,19 @@ struct ContentView: View {
                     }
                     Toggle("启用隧道", isOn: tunnelBinding)
                         .disabled(controller.isBusy)
+                    Text("妖火牛逼3390")
+                        .font(.caption2)
+                        .foregroundStyle(.tertiary)
                 }
 
-                Section("生效规则") {
+                DisclosureGroup(isExpanded: $showingRules) {
                     ForEach(RuleEngine.summaryLines(config: controller.config), id: \.self) { line in
                         Text(line)
                             .font(.callout)
                             .textSelection(.enabled)
                     }
+                } label: {
+                    Text("生效规则（\(RuleEngine.summaryLines(config: controller.config).count) 条）")
                 }
 
                 Section("配置") {
@@ -90,26 +103,51 @@ struct ContentView: View {
                     }
                 }
 
-                Section("免流出口") {
+                DisclosureGroup(isExpanded: $showingGateway) {
                     Toggle("使用云盘直连网关", isOn: Binding(
                         get: { controller.gatewayEnabled },
                         set: { newValue in Task { await controller.applyGateway(newValue) } }
                     ))
                     .disabled(controller.isBusy)
-                    Text("取自 Mihomo X v1.9.82《云盘直连》：TCP 连到联通网关，用 CONNECT \(GatewayPolicy.cloudPanDirect.pathHost):443 建隧道，命中规则的流量从这里出去。")
+                    ForEach($gatewayRows) { $row in
+                        HStack(spacing: 6) {
+                            TextField("名称", text: $row.name)
+                                .font(.system(.caption2, design: .monospaced))
+                                .frame(width: 74)
+                            TextField("地址", text: $row.host)
+                                .font(.system(.caption2, design: .monospaced))
+                                .keyboardType(.numbersAndPunctuation)
+                                .autocorrectionDisabled()
+                                .textInputAutocapitalization(.never)
+                            TextField("端口", text: $row.port)
+                                .font(.system(.caption2, design: .monospaced))
+                                .keyboardType(.numberPad)
+                                .frame(width: 48)
+                        }
+                    }
+                    .onDelete { offsets in gatewayRows.remove(atOffsets: offsets) }
+                    HStack {
+                        Button("添加网关") {
+                            gatewayRows.append(GatewayRow(name: "新网关", host: "", port: "443"))
+                        }
                         .font(.caption)
-                        .foregroundStyle(.secondary)
-                    ForEach(GatewayPolicy.cloudPanDirect.servers, id: \.name) { server in
-                        Text("\(server.name)  \(server.host):\(server.port)")
-                            .font(.system(.caption2, design: .monospaced))
+                        Spacer()
+                        Button("保存网关列表") { saveGatewayRows() }
+                            .font(.caption)
+                    }
+                    if let gatewaySaveNote {
+                        Text(gatewaySaveNote)
+                            .font(.caption2)
                             .foregroundStyle(.secondary)
                     }
-                    Text("网关按顺序尝试，连不上自动换下一个；全部失败会回退直连（不免流，但不会断网）。重新连接后生效。")
+                    Text("网关按顺序尝试，连不上自动换下一个；全部失败会回退直连（不免流，但不会断网）。改完点「保存网关列表」，重新连接后生效。")
                         .font(.caption2)
                         .foregroundStyle(.secondary)
+                } label: {
+                    Text("免流出口（云盘直连网关 · 可编辑）")
                 }
 
-                Section("代理范围") {
+                DisclosureGroup(isExpanded: $showingScope) {
                     Toggle("全部站点走免流网关", isOn: Binding(
                         get: { controller.scope == .all },
                         set: { newValue in Task { await controller.applyScope(newValue ? .all : .matched) } }
@@ -136,6 +174,8 @@ struct ContentView: View {
                     Text("隧道不接管任何 IP 路由，所以打开这个开关也不会断网。代价是绕过系统代理的流量（HTTP/3、自定义协议）不会免流，仍然按原样直连。")
                         .font(.caption2)
                         .foregroundStyle(.secondary)
+                } label: {
+                    Text("代理范围")
                 }
 
                 Section("本次流量（实时）") {
@@ -267,12 +307,16 @@ struct ContentView: View {
                             Text("\(d.running ? "最近错误" : "扩展响应")：\(d.lastError)")
                         }
                         if let log = d.recentLog, !log.isEmpty {
-                            Text("扩展日志（App Group · 最近 \(log.count) 条）")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                            ForEach(Array(log.enumerated()), id: \.offset) { _, line in
-                                Text(line)
-                                    .font(.system(.caption2, design: .monospaced))
+                            DisclosureGroup(isExpanded: $showingExtLog) {
+                                ForEach(Array(log.enumerated()), id: \.offset) { _, line in
+                                    Text(line)
+                                        .font(.system(.caption2, design: .monospaced))
+                                        .foregroundStyle(.secondary)
+                                        .textSelection(.enabled)
+                                }
+                            } label: {
+                                Text("扩展日志（App Group · 最近 \(log.count) 条）")
+                                    .font(.caption)
                                     .foregroundStyle(.secondary)
                             }
                         }
@@ -341,6 +385,27 @@ struct ContentView: View {
             }
         }
         trafficLines = Array(out.suffix(30).reversed())
+    }
+
+    /// 把编辑好的网关列表写回 App Group，隧道下次启动时读取。
+    private func saveGatewayRows() {
+        var servers: [GatewayEndpoint] = []
+        for row in gatewayRows {
+            guard let endpoint = row.endpoint else {
+                gatewaySaveNote = "「\(row.name.isEmpty ? row.host : row.name)」的地址或端口不合法，先改好再保存"
+                return
+            }
+            servers.append(endpoint)
+        }
+        guard !servers.isEmpty else {
+            gatewaySaveNote = "至少要留一个网关"
+            return
+        }
+        if let error = controller.saveGatewayServers(servers) {
+            gatewaySaveNote = error
+        } else {
+            gatewaySaveNote = "已保存 \(servers.count) 个网关，重新连接隧道后生效"
+        }
     }
 
     /// 汇总日志 → 生成文本文件 → 弹系统分享面板（可存到「文件」或用微信发回）。
@@ -434,6 +499,25 @@ struct ConfigEditorView: View {
 struct ContentView_Previews: PreviewProvider {
     static var previews: some View {
         ContentView()
+    }
+}
+
+/// 可编辑的网关行（TextField 直接绑在它上面，点保存才写盘）。
+struct GatewayRow: Identifiable {
+    let id = UUID()
+    var name: String
+    var host: String
+    var port: String
+
+    static func rows(from policy: GatewayPolicy) -> [GatewayRow] {
+        policy.servers.map { GatewayRow(name: $0.name, host: $0.host, port: String($0.port)) }
+    }
+
+    var endpoint: GatewayEndpoint? {
+        let trimmed = host.trimmingCharacters(in: .whitespaces)
+        guard !trimmed.isEmpty, let value = Int(port.trimmingCharacters(in: .whitespaces)),
+              (1...65535).contains(value) else { return nil }
+        return GatewayEndpoint(name: name.trimmingCharacters(in: .whitespaces).isEmpty ? trimmed : name, host: trimmed, port: value)
     }
 }
 

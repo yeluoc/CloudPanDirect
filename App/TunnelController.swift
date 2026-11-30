@@ -283,6 +283,25 @@ final class TunnelController: ObservableObject {
         }
     }
 
+    /// 把编辑后的网关列表写回 App Group（`cloudpan-direct.json`），隧道下次启动时读取。
+    /// 返回 nil 表示保存成功，否则是给人看的错误文案。
+    func saveGatewayServers(_ servers: [GatewayEndpoint]) -> String? {
+        guard !servers.isEmpty else { return "至少要留一个网关" }
+        var policy = ConfigStore.loadGateway() ?? .cloudPanDirect
+        policy.servers = servers
+        guard let url = ConfigStore.containerURL()?.appendingPathComponent(TunnelConstants.gatewayFileName) else {
+            return "App Group 不可用，网关配置写不进去"
+        }
+        do {
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+            try encoder.encode(policy).write(to: url, options: .atomic)
+            return nil
+        } catch {
+            return "写入失败：\(error.localizedDescription)"
+        }
+    }
+
     /// 切换系统代理地址走法：127.0.0.1 或隧道地址 198.18.0.1（后者会把它自己的 /32 纳入隧道路由）。
     func applyProxyAddressMode(_ mode: ProxyAddressMode) async {
         ProxyAddressModePreference.current = mode

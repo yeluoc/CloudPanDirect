@@ -23,6 +23,7 @@
 		3815E835E6BF94118ACF6A4B /* LocalProxyServer.swift in Sources */ = {isa = PBXBuildFile; fileRef = 106BD4C4FE0D1ECAA8A79C90 /* LocalProxyServer.swift */; };
 		9D278D8C5153901EC8945969 /* svpn.json in Resources */ = {isa = PBXBuildFile; fileRef = 6A77E73972880C46D85FC6A6 /* svpn.json */; };
 		A476ECAC6AF9E10454D29566 /* svpn.json in Resources */ = {isa = PBXBuildFile; fileRef = 6A77E73972880C46D85FC6A6 /* svpn.json */; };
+		B2C3D4E5F60718293A4B5C6D /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = A1B2C3D4E5F60718293A4B5C /* Assets.xcassets */; };
 		67A5E7FF47B94634C7FFE5E5 /* NetworkExtension.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 20AA79D3D2AC43DAA95B5830 /* NetworkExtension.framework */; };
 		ECE8992D534A97D6A8E448A9 /* Network.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = D21B679CB0918C4976090BD5 /* Network.framework */; };
 		9164F1F74DDAC411DAC3F809 /* NetworkExtension.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 20AA79D3D2AC43DAA95B5830 /* NetworkExtension.framework */; };
@@ -68,6 +69,7 @@
 		97CD9990F2D1A44314E61DA8 /* CloudPanDirect.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = CloudPanDirect.entitlements; sourceTree = "<group>"; };
 		9E925261AC6E58B883B1A9CD /* CloudPanDirectTunnel.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = CloudPanDirectTunnel.entitlements; sourceTree = "<group>"; };
 		6A77E73972880C46D85FC6A6 /* svpn.json */ = {isa = PBXFileReference; lastKnownFileType = text.json; path = svpn.json; sourceTree = "<group>"; };
+		A1B2C3D4E5F60718293A4B5C /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
 		3CD2E0AF1E1AD0B3EDCC6B23 /* README.md */ = {isa = PBXFileReference; lastKnownFileType = net.daringfireball.markdown; path = README.md; sourceTree = "<group>"; };
 		C65E70546F48E23675031766 /* 编译成IPA与自签侧载.md */ = {isa = PBXFileReference; lastKnownFileType = net.daringfireball.markdown; path = "编译成IPA与自签侧载.md"; sourceTree = "<group>"; };
 		36291340F8E26B93BEB58318 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
@@ -106,6 +108,7 @@
 				D1D0524B025E57AFFF263442 /* App */,
 				AC75A3EAD62560B483B40C4C /* Tunnel */,
 				887A6F90336FF23D95C3914B /* Resources */,
+				A1B2C3D4E5F60718293A4B5C /* Assets.xcassets */,
 				3B534EC61D756F8D2311F047 /* docs */,
 				B687106895D06AA330DAFED5 /* Frameworks */,
 				2F3A6B1E78F896718625FF06 /* Products */,
@@ -264,6 +267,7 @@
 			buildActionMask = 2147483647;
 			files = (
 				9D278D8C5153901EC8945969 /* svpn.json in Resources */,
+				B2C3D4E5F60718293A4B5C6D /* Assets.xcassets in Resources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -366,6 +370,7 @@
 		82000B87E0EC13AD7FD6DA43 /* Debug */ = {
 			isa = XCBuildConfiguration;
 			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				CODE_SIGN_ENTITLEMENTS = App/CloudPanDirect.entitlements;
 				GENERATE_INFOPLIST_FILE = NO;
 				INFOPLIST_FILE = App/Info.plist;
@@ -381,6 +386,7 @@
 		16ACE556BD5CA3C51FD3F043 /* Release */ = {
 			isa = XCBuildConfiguration;
 			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				CODE_SIGN_ENTITLEMENTS = App/CloudPanDirect.entitlements;
 				GENERATE_INFOPLIST_FILE = NO;
 				INFOPLIST_FILE = App/Info.plist;

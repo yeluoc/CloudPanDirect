@@ -324,6 +324,10 @@ final class ProxySession {
     /// 本会话最终出口的标记形式（`网关_云盘官方` / `直连` / `改写_...`）。
     private var sessionExit = ""
     private var loggedSession = false
+    /// v45：明文 HTTP 借网关隧道走（不回 200，静默转发）。
+    private var silentTunnel = false
+    private var silentRequestHead: Data?
+    private var silentHeadBytes = 0
 
     /// 上游建连超时：免流 IP 在非联通网络里往往不可达，没有超时会一直挂着。
     private static let connectTimeout: TimeInterval = 10
@@ -436,6 +440,24 @@ final class ProxySession {
                                        gateway: gateway)
         }
 
+        // v45：明文 HTTP（GET/POST 等，不是 CONNECT）也借网关隧道走。
+        // 网关接受 `CONNECT host:80@白名单`（实测 iacc.qq.com:80、pgdt.gtimg.cn:80 全 200），
+        // 隧道建好后把 origin-form 请求递进去、响应原样回给客户端——客户端以为在跟源站说话，不能回 200。
+        // 这条修的是「腾讯视频广告/埋点的明文 GET 全走计费」那 1.2MB。
+        if !isConnect, decision.mode == .passthrough, gatewayForAll, let gateway,
+           destination.port == 80 || destination.port == 443 {
+            silentTunnel = true
+            silentRequestHead = HTTPRewriter.passThrough(original: head)
+            silentHeadBytes = head.byteCount
+            decision = RoutingDecision(upstreamHost: destination.host,
+                                       upstreamPort: destination.port,
+                                       template: config.core.https.first,
+                                       deletedHeaderNames: [],
+                                       scheme: .https,
+                                       mode: .gateway,
+                                       gateway: gateway)
+        }
+
         // v38：网关并发是软限制（实测单网关 32 条全 200），只登记不拦，不会再因为「通道被占」直连。
         if decision.mode == .gateway {
             holdsGatewaySlot = true
@@ -448,7 +470,7 @@ final class ProxySession {
         case .gateway:
             let gatewayName = decision.gateway?.name ?? ""
             ProxyLog.info("\(label) \(destination.host):\(destination.port) → 云盘网关（\(gatewayName)）")
-            trimHeadFromPending(head)
+            if !silentTunnel { trimHeadFromPending(head) }
             startGatewayAttempt(head: head, attempt: 0)
         case .rewrite:
             ProxyLog.info("\(label) \(destination.host):\(destination.port) → 改写 \(decision.authority)")
@@ -594,8 +616,29 @@ final class ProxySession {
         guard let upstream else { return }
         let leftover = gatewayInbox.dropFirst(consumedBytes)
         gatewayInbox.removeAll(keepingCapacity: false)
-        let clientLeftover = pending
+        var clientLeftover = pending
         pending.removeAll(keepingCapacity: false)
+
+        // 明文 HTTP 隧道：不回 `200 Connection Established`（客户端要的是源站响应，不是代理应答），
+        // 直接把 origin-form 请求头递进隧道，后面的字节照常转发。
+        if silentTunnel {
+            if silentHeadBytes > 0, clientLeftover.count >= silentHeadBytes {
+                clientLeftover = Data(clientLeftover.dropFirst(silentHeadBytes))
+            }
+            let requestHead = silentRequestHead ?? Data()
+            upstream.send(content: requestHead, completion: .contentProcessed { [weak self] error in
+                guard let self else { return }
+                if let error {
+                    ProxyLog.error("明文隧道请求发送失败：\(error.localizedDescription)")
+                    self.close()
+                    return
+                }
+                self.sendLeftover(clientLeftover, to: upstream)
+                self.sendLeftover(Data(leftover), to: upstream)
+            })
+            return
+        }
+
         client.send(content: HTTPRewriter.connectEstablishedResponse, completion: .contentProcessed { [weak self] error in
             guard let self else { return }
             if let error {

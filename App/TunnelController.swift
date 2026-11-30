@@ -498,7 +498,7 @@ struct TunnelDiagnostics: Decodable {
     let gatewayProbe: String?
     /// 「云盘直连.apk」里 svpn.json 指的那条出口（220.181.7.1:443）探测结果。
     let apkExitProbe: String?
-    /// 那条唯一的网关通道当前归谁占用。
+    /// 网关并发占用（软上限，超发仍放行）。
     let gatewaySlot: String?
     /// 网关建隧道成功 / 失败的条数。
     let gatewayExits: String?

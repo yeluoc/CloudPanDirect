@@ -84,6 +84,7 @@ public final class LocalProxyServer {
         self.gateway = gateway
         self.gatewayForAll = gatewayForAll
         self.selector = gateway.map { GatewaySelector(servers: $0.servers) }
+        GatewaySlot.shared.configure(capacity: 8 * max(1, gateway?.servers.count ?? 1))
     }
 
     /// 先绑 `127.0.0.1`：这个地址在任何时刻都存在，隧道设置下发之前就能用。
@@ -167,10 +168,11 @@ public final class LocalProxyServer {
     private(set) var gatewayFailureCount = 0
     private(set) var lastGatewayOKAt: Date?
 
-    /// 诊断文案：这条唯一的网关通道现在归谁、用过几次。
+    /// 诊断文案：网关并发占用（软上限，超了照样走）。
     var gatewaySlotText: String {
         let snap = GatewaySlot.shared.snapshot()
-        return snap.busy ? "占用中（\(snap.label)，已 \(snap.seconds)s）" : "空闲"
+        let over = snap.oversubscribed > 0 ? "，超发 \(snap.oversubscribed) 次" : ""
+        return "并发 \(snap.count)/\(snap.capacity)\(over)（\(snap.detail)）"
     }
 
     var gatewayExitsText: String {
@@ -259,47 +261,48 @@ final class GatewayHealth {
     }
 }
 
-/// 网关一次只肯放行一条隧道：并发第二条立刻回 `503`（2026-11-30 实测：串行全 200，
-/// 任意两个网关并发 2 条全 503，5 个网关各发 3 条共 15 条全 503）。
-/// 所以本地排队——通道只给一条连接用，其余直接直连，别去抢着吃 503。
+/// 网关并发登记（v38 起是软限制，不是闸门）。
+/// 旧版按「一次只放行一条」把这里写成单通道，那条结论来自 11-29 的误测；
+/// 2026-11-30 10:00 重测：同一网关并发 1/2/4/8/16/32 条全 200，六网关并行全 200，
+/// 单条下载 65 Mbps。所以现在只登记并发数、超了照样放行，绝不再因为「通道被占」回退直连。
 final class GatewaySlot {
     static let shared = GatewaySlot()
-    private let lock = NSLock()
-    private var holder: UUID?
-    private var lastMatchedAt: Date?
-    private var holderLabel = ""
-    private var holderSince: Date?
 
-    /// 诊断用：当前是谁占着这条唯一的网关通道、占了多久。
-    func snapshot() -> (busy: Bool, label: String, seconds: Int) {
-        lock.lock()
-        defer { lock.unlock() }
-        guard holder != nil, let since = holderSince else { return (false, "空闲", 0) }
-        return (true, holderLabel, Int(Date().timeIntervalSince(since)))
+    private let lock = NSLock()
+    private var holders: [UUID: (label: String, since: Date)] = [:]
+    private var lastMatchedAt: Date?
+    private var capacity = 16
+    private(set) var oversubscribed = 0
+
+    /// 每网关 8 条 × 网关数量（至少 8）。
+    func configure(capacity: Int) {
+        lock.lock(); defer { lock.unlock() }
+        self.capacity = max(8, capacity)
     }
 
-    /// `matched` = 这条连接是规则域名（云盘）本来的出口。
+    func snapshot() -> (count: Int, capacity: Int, oversubscribed: Int, detail: String) {
+        lock.lock(); defer { lock.unlock() }
+        let detail = holders.values
+            .sorted { $0.since < $1.since }
+            .prefix(4)
+            .map { $0.label }
+            .joined(separator: "、")
+        return (holders.count, capacity, oversubscribed, detail.isEmpty ? "无" : detail)
+    }
+
+    /// 一律放行，只做登记与超发计数。`matched` = 规则域名（云盘）本来的出口。
+    @discardableResult
     func tryAcquire(_ id: UUID, matched: Bool, label: String) -> Bool {
-        lock.lock()
-        defer { lock.unlock() }
+        lock.lock(); defer { lock.unlock() }
         if matched { lastMatchedAt = Date() }
-        if holder != nil { return false }
-        // 云盘刚用过通道的 3 秒内，别让普通站点把这条唯一通道占走。
-        if !matched, let at = lastMatchedAt, Date().timeIntervalSince(at) < 3 { return false }
-        holder = id
-        holderLabel = label
-        holderSince = Date()
+        if holders.count >= capacity { oversubscribed += 1 }
+        holders[id] = (label, Date())
         return true
     }
 
     func release(_ id: UUID) {
-        lock.lock()
-        defer { lock.unlock() }
-        if holder == id {
-            holder = nil
-            holderLabel = ""
-            holderSince = nil
-        }
+        lock.lock(); defer { lock.unlock() }
+        holders.removeValue(forKey: id)
     }
 }
 
@@ -328,7 +331,7 @@ final class ProxySession {
     private var gatewayInbox = Data()
     /// 走网关前已把客户端请求头从 `pending` 摘掉，回退直连时不能再按 head.byteCount 再切一次。
     private var headTrimmedFromPending = false
-    /// 是否占着那条唯一的网关通道，关会话/回退时要还回去。
+    /// 是否已在网关并发表里登记，关会话/回退时要还回去。
     private var holdsGatewaySlot = false
     private let queue = DispatchQueue(label: "com.zaka.baidudirect.proxy.session")
 
@@ -460,22 +463,11 @@ final class ProxySession {
             }
         }
 
-        // 网关通道只有一条（硬限制），排队占用；占不到就直接直连，别拿 5 次 503 去换。
+        // v38：网关并发是软限制（实测单网关 32 条全 200），只登记不拦，不会再因为「通道被占」直连。
         if decision.mode == .gateway {
-            if GatewaySlot.shared.tryAcquire(id, matched: ruleMatchedGateway,
-                                             label: "\(realHost):\(realPort)") {
-                holdsGatewaySlot = true
-            } else {
-                holdsGatewaySlot = false
-                exitReason = ruleMatchedGateway ? "网关通道被占用（同时只 1 条）" : "网关通道正被云盘占用"
-                decision = RoutingDecision(upstreamHost: destination.host,
-                                           upstreamPort: destination.port,
-                                           template: config.core.https.first,
-                                           deletedHeaderNames: [],
-                                           scheme: .https,
-                                           mode: .passthrough,
-                                           gateway: nil)
-            }
+            holdsGatewaySlot = true
+            GatewaySlot.shared.tryAcquire(id, matched: ruleMatchedGateway,
+                                          label: "\(realHost):\(realPort)")
         }
 
         let label = isConnect ? "CONNECT" : head.method

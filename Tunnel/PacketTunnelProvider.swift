@@ -483,7 +483,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             switch state {
             case .ready:
                 let request = GatewayHandshake.connectRequest(host: target, port: 443,
-                                                              suffix: policy.activeSuffix, delHost: true)
+                                                              suffix: gatewayPolicy?.activeSuffix, delHost: true)
                 connection.send(content: request, completion: .contentProcessed { error in
                     if error != nil {
                         finish("发送失败")

@@ -29,6 +29,8 @@ struct ContentView: View {
     @State private var showingPanGateway = false
     @State private var showingShoutingGateway = false
     @State private var shoutingVariant: Int = ProfileStore.load().shoutingVariant
+    @State private var shoutingSuffixA: String = ProfileStore.load().shoutingSuffixA
+    @State private var shoutingSuffixB: String = ProfileStore.load().shoutingSuffixB
     @State private var draftSuffixA: String = ProfileStore.load().shoutingSuffixA
     @State private var draftSuffixB: String = ProfileStore.load().shoutingSuffixB
     @State private var editingKind: ProxyProfileKind = .pan

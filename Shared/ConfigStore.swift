@@ -2,8 +2,47 @@ import Foundation
 import os
 
 /// App Group，用于 App 与扩展共享配置文件。
+///
+/// v49：自签（自己的证书 / ldid / TrollStore）之后 Team 与 App Group 都会变，写死原工程的
+/// `group.97e2c3b828256b4e.1` 会让主 App 与扩展各回各的沙盒，配置同步直接失效。
+/// 签名后按三级顺序解析，尽量让两边指到同一个容器：
+/// 1. 包内 `embedded.mobileprovision` 的 Entitlements（证书签一定有，组就是签名时给的那个）；
+/// 2. Info.plist 的 `CloudPanAppGroup`（自签工具改了 Info.plist 的情况）；
+/// 3. 原工程默认值（ldid / TrollStore 无描述文件时走这里）。
 public enum AppGroup {
-    public static let identifier = "group.97e2c3b828256b4e.1"
+
+    /// 原工程（Team J5UV7P5T5C）的 App Group。
+    public static let fallbackIdentifier = "group.97e2c3b828256b4e.1"
+
+    public static let identifier: String = resolve()
+
+    private static func resolve() -> String {
+        if let group = profileGroup(), !group.isEmpty { return group }
+        if let group = Bundle.main.object(forInfoDictionaryKey: "CloudPanAppGroup") as? String,
+           !group.isEmpty {
+            return group
+        }
+        return fallbackIdentifier
+    }
+
+    /// 从包内描述文件里读应用组（证书签的包一定有这一份）。
+    private static func profileGroup() -> String? {
+        guard let url = Bundle.main.url(forResource: "embedded", withExtension: "mobileprovision"),
+              let data = try? Data(contentsOf: url),
+              let start = data.range(of: Data("<plist".utf8)),
+              let end = data.range(of: Data("</plist>".utf8), options: .backwards),
+              start.lowerBound < end.upperBound else {
+            return nil
+        }
+        let plistData = data.subdata(in: start.lowerBound..<end.upperBound)
+        guard let object = try? PropertyListSerialization.propertyList(from: plistData, options: [], format: nil),
+              let plist = object as? [String: Any],
+              let entitlements = plist["Entitlements"] as? [String: Any],
+              let groups = entitlements["com.apple.security.application-groups"] as? [String] else {
+            return nil
+        }
+        return groups.first
+    }
 }
 
 /// 配置的读取与写入。优先 App Group 共享目录，其次扩展内置资源，最后用兜底常量。

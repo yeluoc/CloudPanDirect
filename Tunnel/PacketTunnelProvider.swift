@@ -837,6 +837,8 @@ final class USTCPSession {
     var gatewayName = ""
     /// 是否尝试过网关：失败回退时 `gatewayHost` 会被清空，这一位单独记。
     var triedGateway = false
+    /// 这条会话已经试过几个网关：走完一圈还不通才直连，避免一次失败就把整条连接计费。
+    var gatewayAttempts = 0
     /// 上下行字节与「是否已落 SESSION」，关会话时写一行供导出按域名归账。
     var upBytes = 0
     var downBytes = 0
@@ -1270,8 +1272,9 @@ final class USForwarder {
             connectDirect(session)
             return
         }
-        let available = gateway.servers.filter { !isGatewaySkipped($0.host) }
-        let pool = available.isEmpty ? gateway.servers : available
+        let ordered = gateway.orderedServers
+        let available = ordered.filter { !isGatewaySkipped($0.host) }
+        let pool = available.isEmpty ? ordered : available
         let endpoint = pool[gatewayCursor % pool.count]
         gatewayCursor += 1
         session.gatewayHost = host
@@ -1296,10 +1299,9 @@ final class USForwarder {
                 case .failed, .cancelled:
                     guard !session.closed, session.connection === connection else { return }
                     self.noteGatewayResult(false, name: endpoint.name, target: host, detail: "连不上网关")
-                    // 只把这个网关晾 30 秒，换下一个；不再整条链路回退直连。
-                    self.gwSkipUntil[endpoint.host] = Date().addingTimeInterval(30)
-                    session.connection = nil
-                    self.connectViaGateway(session, host: host)
+                    // 只把这个网关晾 8 秒（v52 从 30 秒收紧），换下一个；不再整条链路回退直连。
+                    self.gwSkipUntil[endpoint.host] = Date().addingTimeInterval(8)
+                    self.gatewayRetryOrDirect(session, host: host)
                 default:
                     break
                 }
@@ -1334,19 +1336,17 @@ final class USForwarder {
                             return
                         }
                         // 非 200：这条网关不通，回退直连（目标数据还没开始，安全）
+                        // v52：这一次失败不再直接判死。先换下一个网关，整圈走完才直连——
+                        // 诊断里那条 1.3MB 的 csyrtcs 视频，就是一次握手失败被打成计费的。
                         self.noteGatewayResult(false, name: endpointName, target: host, detail: first)
-                        session.connection = nil
                         connection.cancel()
-                        self.directTcp += 1
-                        self.connectDirect(session)
+                        self.gatewayRetryOrDirect(session, host: host)
                         return
                     }
                     if isComplete || error != nil || buffer.count > 8192 {
                         self.noteGatewayResult(false, name: endpointName, target: host, detail: error?.localizedDescription ?? "应答断开")
-                        session.connection = nil
                         connection.cancel()
-                        self.directTcp += 1
-                        self.connectDirect(session)
+                        self.gatewayRetryOrDirect(session, host: host)
                         return
                     }
                     readHead()
@@ -1354,6 +1354,20 @@ final class USForwarder {
             }
         }
         readHead()
+    }
+
+    /// 网关这条不通时：先换下一个网关（最多把列表走完一圈），全不通才直连。
+    private func gatewayRetryOrDirect(_ session: USTCPSession, host: String) {
+        let total = max(1, gateway?.orderedServers.count ?? 1)
+        session.gatewayAttempts += 1
+        session.connection = nil
+        if session.gatewayAttempts < total {
+            ProxyLog.info("USGATEWAY 换下一个（第 \(session.gatewayAttempts) 次）：\(host)")
+            connectViaGateway(session, host: host)
+            return
+        }
+        directTcp += 1
+        connectDirect(session)
     }
 
     private func connectDirect(_ session: USTCPSession) {

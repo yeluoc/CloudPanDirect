@@ -83,15 +83,31 @@ public struct GatewayPolicy: Codable, Equatable {
     /// true 表示不发送默认的 `Host:` 头（对应 `del_host: true`）。
     public var delHost: Bool
     public var servers: [GatewayEndpoint]
+    /// v52：用户在 App 里手动点「用这个」指定的优先网关（存 host）。为空就按上次成功的顺序。
+    public var preferredHost: String?
 
     public init(name: String, note: String, pathHost: String, delHost: Bool,
-                suffixHosts: [String]? = nil, servers: [GatewayEndpoint]) {
+                suffixHosts: [String]? = nil, servers: [GatewayEndpoint],
+                preferredHost: String? = nil) {
         self.name = name
         self.note = note
         self.pathHost = pathHost
         self.delHost = delHost
         self.suffixHosts = suffixHosts
         self.servers = servers
+        self.preferredHost = preferredHost
+    }
+
+    /// 把「手动指定的优先网关」提到最前，其余保持原顺序。代理路径与用户态栈都用它。
+    public var orderedServers: [GatewayEndpoint] {
+        guard let preferredHost, !preferredHost.isEmpty,
+              let index = servers.firstIndex(where: { $0.host == preferredHost }) else {
+            return servers
+        }
+        var list = servers
+        let endpoint = list.remove(at: index)
+        list.insert(endpoint, at: 0)
+        return list
     }
 
     /// 当前要拼在 CONNECT 后面的白名单后缀（轮换用）。

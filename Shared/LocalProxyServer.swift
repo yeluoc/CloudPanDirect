@@ -84,7 +84,7 @@ public final class LocalProxyServer {
         self.config = config
         self.gateway = gateway
         self.gatewayForAll = gatewayForAll
-        self.selector = gateway.map { GatewaySelector(servers: $0.servers) }
+        self.selector = gateway.map { GatewaySelector(servers: $0.orderedServers) }
         GatewaySlot.shared.configure(capacity: 8 * max(1, gateway?.servers.count ?? 1))
     }
 

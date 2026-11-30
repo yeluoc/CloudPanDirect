@@ -23,6 +23,10 @@ final class TunnelController: ObservableObject {
     @Published private(set) var systemProxyText: String?
     @Published private(set) var gatewayProbeText: String?
     @Published private(set) var gatewayProbeResults: [GatewayProbeResult] = []
+    /// 每个网关的延迟（键是 host）：nil=没测过，-1=正在测，-2=不通，>=0 毫秒。
+    @Published private(set) var gatewayLatency: [String: Int] = [:]
+    /// 手动指定的优先网关 host：点「用这个」后写进 App Group，重连隧道生效。
+    @Published private(set) var preferredGatewayHost: String? = (ConfigStore.loadGateway() ?? .cloudPanDirect).preferredHost
     /// 实时流量曲线：最近 60 个采样点，每点 1 秒。
     @Published private(set) var trafficSeries: [TrafficSample] = []
     @Published private(set) var gatewayRateNow: Double = 0
@@ -289,6 +293,39 @@ final class TunnelController: ObservableObject {
         guard !servers.isEmpty else { return "至少要留一个网关" }
         var policy = ConfigStore.loadGateway() ?? .cloudPanDirect
         policy.servers = servers
+        return writeGatewayPolicy(policy)
+    }
+
+    /// 把某个网关设成优先：写进 `cloudpan-direct.json` 的 `preferredHost`，隧道下次启动按它排第一。
+    func setPreferredGateway(_ endpoint: GatewayEndpoint) -> String? {
+        var policy = ConfigStore.loadGateway() ?? .cloudPanDirect
+        policy.preferredHost = endpoint.host
+        guard let error = writeGatewayPolicy(policy) else {
+            preferredGatewayHost = endpoint.host
+            return nil
+        }
+        return error
+    }
+
+    /// 单个网关测延迟：TCP 连上 + CONNECT 握手完成的时间，口径与「直连测试」一致，不经隧道。
+    func measureGateway(host: String, port: Int) async {
+        let trimmed = host.trimmingCharacters(in: .whitespaces)
+        guard !trimmed.isEmpty, (1...65535).contains(port) else { return }
+        let policy = ConfigStore.loadGateway() ?? .cloudPanDirect
+        gatewayLatency[trimmed] = -1
+        let endpoint = GatewayEndpoint(name: trimmed, host: trimmed, port: port)
+        let result = await probe(endpoint: endpoint, pathHost: policy.pathHost, port: port, delHost: policy.delHost)
+        gatewayLatency[trimmed] = result.reachable ? result.milliseconds : -2
+    }
+
+    /// 列表里的网关依次测一遍（串行，免得并发抢同一条蜂窝链路把数字测飘）。
+    func measureAllGateways(_ endpoints: [GatewayEndpoint]) async {
+        for endpoint in endpoints {
+            await measureGateway(host: endpoint.host, port: endpoint.port)
+        }
+    }
+
+    private func writeGatewayPolicy(_ policy: GatewayPolicy) -> String? {
         guard let url = ConfigStore.containerURL()?.appendingPathComponent(TunnelConstants.gatewayFileName) else {
             return "App Group 不可用，网关配置写不进去"
         }

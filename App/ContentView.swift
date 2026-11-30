@@ -573,6 +573,17 @@ struct ContentView: View {
         }
     }
 
+    private func exportLogs() async {
+        exportStatus = "正在汇总日志…"
+        guard let url = await controller.exportLog() else {
+            exportStatus = "导出失败：日志为空，或 App Group 不可用（看「诊断」里「App Group 可用」是否为否）"
+            return
+        }
+        let size = (try? FileManager.default.attributesOfItem(atPath: url.path))?[.size] as? Int ?? 0
+        exportStatus = "已生成 \(url.lastPathComponent)（\(ByteCountFormatter.string(fromByteCount: Int64(size), countStyle: .file))），点右上角分享发回即可"
+        exportFile = ExportFile(url: url)
+    }
+
     private var tunnelBinding: Binding<Bool> {
         Binding(
             get: { controller.isActive },

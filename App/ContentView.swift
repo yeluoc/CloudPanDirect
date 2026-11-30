@@ -1,5 +1,6 @@
 import CFNetwork
 import SwiftUI
+import UIKit
 
 struct ContentView: View {
 
@@ -8,6 +9,9 @@ struct ContentView: View {
     @State private var alertMessage: String?
     /// 代理流量日志（TRAFFIC 行）：哪条连接、走了哪个出口。
     @State private var trafficLines: [String] = []
+    /// 导出的诊断文件（非空时弹系统分享面板）。
+    @State private var exportFile: ExportFile?
+    @State private var exportStatus: String?
 
     var body: some View {
         NavigationStack {
@@ -181,6 +185,25 @@ struct ContentView: View {
                         .foregroundStyle(.secondary)
                 }
 
+                Section("日志导出") {
+                    Button {
+                        Task { await exportLogs() }
+                    } label: {
+                        Label("导出诊断日志（发给作者定位没免流的站点）", systemImage: "square.and.arrow.up")
+                    }
+                    if let exportStatus {
+                        Text(exportStatus)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    Text("导出的是纯文本单文件：设备与隧道状态、免流/计费总量、按域名汇总（每个域名走网关多少、直连多少）、最近 300 条连接明细，以及扩展日志全文。上面「按域名汇总」就是「哪些没免」的答案；用微信/AirDrop/存储到文件发回来即可。")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                    Text("日志只保留最近 3000 行（约 768KB），攒太多会自动裁掉最旧的；清空日志会连这些一起清掉。")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+
                 Section("诊断") {
                     Button("刷新诊断") {
                         Task { await controller.refreshDiagnostics() }
@@ -274,6 +297,9 @@ struct ContentView: View {
                     }
                 )
             }
+            .sheet(item: $exportFile) { file in
+                ShareSheet(items: [file.url])
+            }
             .alert("提示", isPresented: alertBinding) {
                 Button("好", role: .cancel) {}
             } message: {
@@ -308,6 +334,18 @@ struct ContentView: View {
             }
         }
         trafficLines = Array(out.suffix(30).reversed())
+    }
+
+    /// 汇总日志 → 生成文本文件 → 弹系统分享面板（可存到「文件」或用微信发回）。
+    private func exportLogs() async {
+        exportStatus = "正在汇总日志…"
+        guard let url = await controller.exportLog() else {
+            exportStatus = "导出失败：日志为空，或 App Group 不可用（看「诊断」里「App Group 可用」是否为否）"
+            return
+        }
+        let size = (try? FileManager.default.attributesOfItem(atPath: url.path))?[.size] as? Int ?? 0
+        exportStatus = "已生成 \(url.lastPathComponent)（\(ByteCountFormatter.string(fromByteCount: Int64(size), countStyle: .file))），点右上角分享发回即可"
+        exportFile = ExportFile(url: url)
     }
 
     private var tunnelBinding: Binding<Bool> {
@@ -390,6 +428,23 @@ struct ContentView_Previews: PreviewProvider {
     static var previews: some View {
         ContentView()
     }
+}
+
+/// 待分享的导出文件（URL 本身不满足 Identifiable，套一层给 `.sheet(item:)` 用）。
+struct ExportFile: Identifiable {
+    let id = UUID()
+    let url: URL
+}
+
+/// 系统分享面板：AirDrop / 存储到「文件」/ 微信 都能把导出文件发出去。
+struct ShareSheet: UIViewControllerRepresentable {
+    let items: [Any]
+
+    func makeUIViewController(context: Context) -> UIActivityViewController {
+        UIActivityViewController(activityItems: items, applicationActivities: nil)
+    }
+
+    func updateUIViewController(_ uiViewController: UIActivityViewController, context: Context) {}
 }
 
 /// 实时流量曲线：绿色=走网关（免流），橙色=没走网关（计费）。

@@ -348,6 +348,12 @@ final class ProxySession {
     private let startedAt = Date()
     /// 同一连接只记一条 TRAFFIC，避免网关重试导致重复。
     private var loggedTraffic = false
+    /// 本会话上行 / 下行字节；关会话时写成一行 SESSION，导出后按域名归账。
+    private var upBytes = 0
+    private var downBytes = 0
+    /// 本会话最终出口的标记形式（`网关_云盘官方` / `直连` / `改写_...`）。
+    private var sessionExit = ""
+    private var loggedSession = false
 
     /// 上游建连超时：免流 IP 在非联通网络里往往不可达，没有超时会一直挂着。
     private static let connectTimeout: TimeInterval = 10
@@ -386,6 +392,7 @@ final class ProxySession {
     func close() {
         guard !isClosed else { return }
         isClosed = true
+        logSessionIfNeeded()
         if holdsGatewaySlot {
             GatewaySlot.shared.release(id)
             holdsGatewaySlot = false
@@ -649,6 +656,26 @@ final class ProxySession {
         ProxyLog.info("TRAFFIC \(realHost):\(realPort) → \(exit) \(ms)ms（\(method)）")
     }
 
+    /// 出口文字转成不含空格的标记：导出后按空格分词、按前缀判断「是否走了网关」。
+    static func exitToken(_ text: String) -> String {
+        text
+            .replacingOccurrences(of: " ", with: "_")
+            .replacingOccurrences(of: "（", with: ":")
+            .replacingOccurrences(of: "）", with: "")
+    }
+
+    /// 会话结束时写一行 SESSION：域名、端口、出口、上下行字节、耗时。
+    /// 这是「哪些站点没免流」的唯一一手依据——导出时按 host 汇总这几行。
+    private func logSessionIfNeeded() {
+        guard !loggedSession else { return }
+        loggedSession = true
+        guard !realHost.isEmpty || upBytes + downBytes > 0 else { return }
+        let ms = Int(Date().timeIntervalSince(startedAt) * 1000)
+        let exit = sessionExit.isEmpty ? (holdsGatewaySlot ? "网关" : "未完成") : sessionExit
+        let host = realHost.isEmpty ? "-" : realHost
+        ProxyLog.info("SESSION host=\(host) port=\(realPort) exit=\(exit) up=\(upBytes) down=\(downBytes) ms=\(ms) lane=proxy")
+    }
+
     private func cancelUpstream() {
         timeoutWork?.cancel()
         timeoutWork = nil
@@ -707,13 +734,15 @@ final class ProxySession {
     private func handleUpstreamReady(decision: RoutingDecision, head: HTTPRequestHead, isConnect: Bool) {
         guard let upstream else { return }
 
-        logTraffic(exit: {
+        let exitText: String = {
             switch decision.mode {
             case .gateway: return "网关 \(decision.gateway?.name ?? "-")"
             case .rewrite: return "改写 \(decision.authority)"
             case .passthrough: return exitReason.isEmpty ? "直连" : "直连（\(exitReason)）"
             }
-        }())
+        }()
+        sessionExit = Self.exitToken(exitText)
+        logTraffic(exit: exitText)
 
         let consumed = headTrimmedFromPending ? 0 : head.byteCount
         let leftover = pending.dropFirst(consumed)
@@ -797,6 +826,11 @@ final class ProxySession {
             guard let self, !self.isClosed else { return }
             if let data, !data.isEmpty {
                 // 双向都在这条 relay 上，按这条会话有没有占着网关分账。
+                if source === self.client {
+                    self.upBytes += data.count
+                } else {
+                    self.downBytes += data.count
+                }
                 TrafficMeter.shared.add(data.count, gateway: self.holdsGatewaySlot, lane: .proxy)
                 target.send(content: data, completion: .contentProcessed { [weak self] sendError in
                     guard let self else { return }

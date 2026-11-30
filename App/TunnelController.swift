@@ -2,6 +2,7 @@ import CFNetwork
 import Foundation
 import Network
 import NetworkExtension
+import UIKit
 
 /// App 侧对隧道的控制：安装/更新 VPN 配置、启动与停止、观察连接状态。
 @MainActor
@@ -308,7 +309,7 @@ final class TunnelController: ObservableObject {
     }
 
     var logLineCount: Int {
-        ProxyLog.recentLines(limit: 400).count
+        ProxyLog.recentLines(limit: 3000).count
     }
 
     /// 直连测试：App 自己连 5 个网关并发 `CONNECT hydownload.pan.wo.cn:443`，
@@ -525,6 +526,130 @@ final class TunnelController: ObservableObject {
     func clearLog() {
         ProxyLog.clearFile()
         Task { await refreshDiagnostics() }
+    }
+
+    // MARK: - 导出诊断日志
+
+    /// 把扩展写的日志汇总成一份可直接发人的文本：环境 + 流量总账 + 按域名归账（谁没走网关）
+    /// + 最近连接明细 + 日志全文。数据源是 App Group 里的 `proxy.log`，
+    /// 扩展每关一条会话就落一行 `SESSION host=… exit=… up=… down=…`。
+    func exportLog() async -> URL? {
+        await refreshDiagnostics()
+        let full = ProxyLog.fullText()
+        let lines = full.components(separatedBy: "\n").filter { !$0.isEmpty }
+
+        var stats: [String: HostStat] = [:]
+        var sessions: [String] = []
+        for line in lines {
+            guard let parsed = Self.parseSession(line) else { continue }
+            stats[parsed.host, default: HostStat()].merge(exit: parsed.exit, bytes: parsed.bytes, gateway: parsed.gateway)
+            sessions.append(line)
+        }
+
+        let d = diagnostics
+        let totalGateway = d?.trafficGateway ?? 0
+        let totalDirect = d?.trafficDirect ?? 0
+        let total = totalGateway + totalDirect
+        let ratio = total > 0 ? Int((Double(totalGateway) / Double(total)) * 100) : 0
+        let device = "\(UIDevice.current.model) · \(UIDevice.current.systemName) \(UIDevice.current.systemVersion)"
+        let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "-"
+        let build = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "-"
+
+        var out: [String] = []
+        out.append("CloudPanDirect 免流诊断导出")
+        out.append("导出时间：\(Self.stampFormatter.string(from: Date()))")
+        out.append("App：\(version)(\(build))    设备：\(device)")
+        out.append("隧道：\(statusText)    代理范围：\(scope.displayName)    接管默认路由：\(takeOverRoute ? "是" : "否")")
+        out.append("配置：\(config.name)\(config.note.isEmpty ? "" : "（\(config.note)）")")
+        out.append("免流出口：\(d?.gatewayText ?? (gatewayEnabled ? "已启用" : "未启用"))")
+        out.append("当前网关：\(d?.activeGatewayText ?? "未知")")
+        out.append("网关列表：\(d?.gatewayServersText ?? "无")")
+        out.append("App Group：\(appGroupAvailable ? "可用" : "不可用")    扩展运行：\(d?.running == true ? "是" : "否")")
+        if let d, !d.lastError.isEmpty {
+            out.append("最近错误：\(d.lastError)")
+        }
+        out.append("")
+        out.append("== 流量总账 ==")
+        out.append("免流（走网关）：\(TrafficFormat.bytes(totalGateway))")
+        out.append("计费（没走网关）：\(TrafficFormat.bytes(totalDirect))")
+        out.append("合计 \(TrafficFormat.bytes(total)) · 免流占比 \(ratio)%")
+        if let d {
+            out.append("拆分：代理路径走网关 \(TrafficFormat.bytes(d.trafficProxyGw ?? 0)) / 用户态栈走网关 \(TrafficFormat.bytes(d.trafficStackGw ?? 0))")
+            out.append("网关建隧道：\(d.gatewayExits ?? "未测")    并发：\(d.gatewaySlot ?? "未测")")
+            out.append("用户态栈：TCP \(d.usTcp ?? 0) 条 / UDP \(d.usUdp ?? 0) 个 / 丢弃 \(d.usDropped ?? 0)    走网关成功 \(d.usGwTcp ?? 0) / 失败 \(d.usGwFail ?? 0) / 直连 \(d.usDirect ?? 0) / 无域名 \(d.usHostMiss ?? 0)")
+            out.append("隧道内 IP 包 \(d.packetCount) / 网页 SYN \(d.webSynLeaked ?? 0) / UDP 包 \(d.udpPackets ?? 0)")
+            out.append("扩展出网自检：\(d.extProbe ?? "未测")")
+        }
+        out.append("")
+
+        let sorted = stats.sorted { a, b in
+            if a.value.direct == b.value.direct { return a.value.total > b.value.total }
+            return a.value.direct > b.value.direct
+        }
+        out.append("== 按域名汇总（按「计费字节」降序，共 \(sorted.count) 个域名）==")
+        if sorted.isEmpty {
+            out.append("（还没有 SESSION 记录：要么本次隧道没转流量，要么用的是旧包——旧包的日志没有逐连接明细）")
+        } else {
+            for (host, stat) in sorted {
+                out.append("\(host)    合计 \(TrafficFormat.bytes(stat.total))｜免流 \(TrafficFormat.bytes(stat.gateway))｜计费 \(TrafficFormat.bytes(stat.direct))｜\(stat.count) 条｜最近出口 \(stat.lastExit)")
+            }
+        }
+        out.append("")
+
+        let offenders = sorted.filter { $0.value.direct > 0 }
+        out.append("== 没走网关（不免流）的域名：\(offenders.count) 个 ==")
+        if offenders.isEmpty {
+            out.append("（没有：本次全部流量都走了网关）")
+        } else {
+            for (host, stat) in offenders.prefix(120) {
+                out.append("\(host)    计费 \(TrafficFormat.bytes(stat.direct))（合计 \(TrafficFormat.bytes(stat.total))，\(stat.count) 条，最近 \(stat.lastExit)）")
+            }
+        }
+        out.append("")
+        out.append("== 连接明细（最近 300 条 SESSION）==")
+        out.append(contentsOf: sessions.suffix(300))
+        out.append("")
+        out.append("== 扩展日志全文（共 \(lines.count) 行）==")
+        out.append(contentsOf: lines)
+
+        let text = out.joined(separator: "\n") + "\n"
+        let url = FileManager.default.temporaryDirectory
+            .appendingPathComponent("CloudPanDirect诊断-\(Self.fileStampFormatter.string(from: Date())).txt")
+        do {
+            try Data(text.utf8).write(to: url, options: .atomic)
+            return url
+        } catch {
+            errorMessage = "导出失败：\(error.localizedDescription)"
+            return nil
+        }
+    }
+
+    private static let stampFormatter: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "zh_CN")
+        formatter.dateFormat = "yyyy-MM-dd HH:mm:ss"
+        return formatter
+    }()
+
+    private static let fileStampFormatter: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.dateFormat = "yyyyMMdd-HHmmss"
+        return formatter
+    }()
+
+    /// 解析扩展写的 `SESSION host=… port=… exit=… up=… down=…`（空格分隔的 key=value）。
+    private static func parseSession(_ line: String) -> (host: String, exit: String, bytes: Int, gateway: Bool)? {
+        guard line.contains(" SESSION host=") else { return nil }
+        var fields: [String: String] = [:]
+        for token in line.split(separator: " ") {
+            guard let index = token.firstIndex(of: "=") else { continue }
+            fields[String(token[token.startIndex..<index])] = String(token[token.index(after: index)...])
+        }
+        guard let host = fields["host"], let exit = fields["exit"] else { return nil }
+        let up = Int(fields["up"] ?? "") ?? 0
+        let down = Int(fields["down"] ?? "") ?? 0
+        return (host.isEmpty ? "-" : host, exit, max(0, up) + max(0, down), exit.hasPrefix("网关"))
     }
 
     /// 诊断为空时的分级提示：区分「隧道没连上」与「连上了但扩展没响应」。
@@ -816,4 +941,20 @@ private struct TrafficPayload: Decodable {
     let proxyGateway: Int
     let stackGateway: Int
     let uptime: Int
+}
+
+/// 导出时按域名归账：合计 / 走网关 / 没走网关 / 连接数 / 最近出口。
+struct HostStat {
+    var total = 0
+    var gateway = 0
+    var direct = 0
+    var count = 0
+    var lastExit = ""
+
+    mutating func merge(exit: String, bytes: Int, gateway: Bool) {
+        total += bytes
+        if gateway { self.gateway += bytes } else { direct += bytes }
+        count += 1
+        lastExit = exit
+    }
 }

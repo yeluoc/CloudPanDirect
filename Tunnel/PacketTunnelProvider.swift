@@ -832,6 +832,14 @@ final class USTCPSession {
     var hostDeadline = Date()
     var sniffTries = 0
     var gatewayHost: String?
+    /// 实际用上的网关名，导出 SESSION 行时用来标出口。
+    var gatewayName = ""
+    /// 是否尝试过网关：失败回退时 `gatewayHost` 会被清空，这一位单独记。
+    var triedGateway = false
+    /// 上下行字节与「是否已落 SESSION」，关会话时写一行供导出按域名归账。
+    var upBytes = 0
+    var downBytes = 0
+    var loggedSession = false
 
     init(key: String, clientIP: [UInt8], clientPort: UInt16, targetIP: [UInt8], targetPort: UInt16, clientSequence: UInt32) {
         self.key = key
@@ -1165,6 +1173,7 @@ final class USForwarder {
             if tcp.seq == session.clientNext {
                 session.clientNext = end
                 if session.ready, let connection = session.connection {
+                    session.upBytes += tcp.payload.count
                     TrafficMeter.shared.add(tcp.payload.count, gateway: session.gatewayHost != nil, lane: .stack)
                     connection.send(content: Data(tcp.payload), completion: .contentProcessed { _ in })
                 } else {
@@ -1308,6 +1317,7 @@ final class USForwarder {
                             session.ready = true
                             self.noteGatewayResult(true, name: endpointName, target: "\(host):\(session.targetPort)", detail: first)
                             for chunk in session.pendingToUpstream {
+                                session.upBytes += chunk.count
                                 TrafficMeter.shared.add(chunk.count, gateway: true, lane: .stack)
                                 connection.send(content: chunk, completion: .contentProcessed { _ in })
                             }
@@ -1394,6 +1404,7 @@ final class USForwarder {
     }
 
     private func sendToClient(_ session: USTCPSession, payload: [UInt8]) {
+        session.downBytes += payload.count
         TrafficMeter.shared.add(payload.count, gateway: session.gatewayHost != nil, lane: .stack)
         var offset = 0
         while offset < payload.count {
@@ -1437,6 +1448,7 @@ final class USForwarder {
     private func resetSession(_ session: USTCPSession) {
         guard !session.closed else { return }
         session.closed = true
+        logSession(session)
         emitTCP(session: session, flags: USFlag.rst | USFlag.ack, seq: session.ourNext, ack: session.clientNext, payload: [])
         session.connection?.cancel()
         tcpSessions.removeValue(forKey: session.key)
@@ -1444,8 +1456,29 @@ final class USForwarder {
 
     private func teardown(_ session: USTCPSession) {
         session.closed = true
+        logSession(session)
         session.connection?.cancel()
         tcpSessions.removeValue(forKey: session.key)
+    }
+
+    /// 关会话时落一行 SESSION：域名（嗅探到的或 DNS 反查）、出口、上下行字节、耗时。
+    /// 用户态栈里多数是 App 的私有 TCP，这一行决定它在导出报告里算「免流」还是「计费」。
+    private func logSession(_ session: USTCPSession) {
+        guard !session.loggedSession else { return }
+        session.loggedSession = true
+        guard session.upBytes + session.downBytes > 0 else { return }
+        let ip = usDescription(session.targetIP)
+        let host = session.gatewayHost ?? USDNSMap.host(for: ip) ?? ip
+        let exit: String
+        if session.ready, session.triedGateway {
+            exit = "网关_\(session.gatewayName)"
+        } else if session.triedGateway {
+            exit = "直连:网关回退"
+        } else {
+            exit = "直连"
+        }
+        let ms = Int(Date().timeIntervalSince(session.startedAt) * 1000)
+        ProxyLog.info("SESSION host=\(host) port=\(session.targetPort) exit=\(exit) up=\(session.upBytes) down=\(session.downBytes) ms=\(ms) lane=stack")
     }
 
     // MARK: UDP

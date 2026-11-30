@@ -134,7 +134,12 @@ public enum ProxyLog {
 
     private static let logger = Logger(subsystem: "com.zaka.baidudirect", category: "proxy")
     private static let queue = DispatchQueue(label: "com.zaka.baidudirect.proxy.log")
-    private static let maxLines = 400
+    /// 保留行数上限：导出时「最近连接明细」与日志全文都按它裁剪。
+    private static let maxLines = 3000
+    /// 超限裁剪后保留的行数（比 maxLines 少一截，避免每次追加都重写文件）。
+    private static let trimLines = 2000
+    /// 文件体积上限，超过才裁一次；平时都是纯追加，不再每条日志重写整个文件。
+    private static let maxBytes = 512 * 1024
     private static let fileName = "proxy.log"
 
     public static func info(_ message: String) {
@@ -163,6 +168,12 @@ public enum ProxyLog {
         return Array(lines.suffix(max(1, limit)))
     }
 
+    /// 日志全文，供「导出诊断日志」整份带走。
+    public static func fullText() -> String {
+        guard let url = fileURL(), let text = try? String(contentsOf: url, encoding: .utf8) else { return "" }
+        return text
+    }
+
     public static func clearFile() {
         guard let url = fileURL() else { return }
         try? Data().write(to: url, options: .atomic)
@@ -171,17 +182,34 @@ public enum ProxyLog {
     private static func append(_ level: String, _ message: String) {
         queue.async {
             guard let url = fileURL() else { return }
-            let stamp = timestamp()
-            var lines = (try? String(contentsOf: url, encoding: .utf8))?
-                .components(separatedBy: "\n")
-                .filter { !$0.isEmpty } ?? []
-            lines.append("\(stamp) \(level) \(message)")
-            if lines.count > maxLines {
-                lines.removeFirst(lines.count - maxLines)
+            // 一条日志一行：消息里的换行折成「⏎」，否则导出后按行解析会断。
+            let flat = message
+                .replacingOccurrences(of: "\r\n", with: " ⏎ ")
+                .replacingOccurrences(of: "\n", with: " ⏎ ")
+            let line = "\(timestamp()) \(level) \(flat)\n"
+            let manager = FileManager.default
+            if !manager.fileExists(atPath: url.path) {
+                manager.createFile(atPath: url.path, contents: nil)
             }
-            let text = lines.joined(separator: "\n") + "\n"
-            try? Data(text.utf8).write(to: url, options: .atomic)
+            guard let handle = try? FileHandle(forWritingTo: url) else { return }
+            defer { try? handle.close() }
+            do {
+                try handle.seekToEnd()
+                try handle.write(contentsOf: Data(line.utf8))
+                let size = try handle.offset()
+                if size > UInt64(maxBytes) { trim(url) }
+            } catch {
+                return
+            }
         }
+    }
+
+    /// 超限时裁成最近 `maxLines` 行。只在体积越线那一刻做一次，平时都是纯追加。
+    private static func trim(_ url: URL) {
+        guard let text = try? String(contentsOf: url, encoding: .utf8) else { return }
+        let lines = text.components(separatedBy: "\n").filter { !$0.isEmpty }
+        let kept = lines.suffix(trimLines)
+        try? Data((kept.joined(separator: "\n") + "\n").utf8).write(to: url, options: .atomic)
     }
 
     private static func timestamp() -> String {

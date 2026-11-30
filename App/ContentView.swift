@@ -34,8 +34,6 @@ struct ContentView: View {
     @State private var draftSuffixA: String = ProfileStore.load().shoutingSuffixA
     @State private var draftSuffixB: String = ProfileStore.load().shoutingSuffixB
     @State private var editingKind: ProxyProfileKind = .pan
-    /// v57：正在编辑网关列表的那一套（nil = 只读）。
-    @State private var editingGatewayKind: ProxyProfileKind?
     @State private var gatewaySaveNote: String?
     /// v57：启动隧道后自检不通过时的提示。
     @State private var selfCheckAlert: String?
@@ -59,6 +57,8 @@ struct ContentView: View {
                             .buttonStyle(.borderless)
                             Spacer()
                         }
+                        .frame(maxWidth: .infinity)
+                        .listRowSeparator(.hidden)
                         if trafficLines.isEmpty {
                             Text(controller.scope == .all
                                  ? "全局代理已开启，但还没有流量经过。用 Safari 随便开个网页，这里会逐条出现：哪个站点 → 走了哪个网关、花了多少毫秒。"
@@ -455,14 +455,26 @@ struct ContentView: View {
         controller.reloadConfig()
         controller.reloadGatewayPolicy()
         await controller.start()
-        // v57：启动后默认自检一次，结果不是「系统代理已生效」就弹窗给原因与解决办法。
-        try? await Task.sleep(nanoseconds: 800_000_000)
-        await runLaunchSelfCheck()
+        // v58：等隧道真正连上再自检（start() 返回时通常还在 connecting），连不上也要给提示。
+        if await waitForTunnelActive() {
+            await runLaunchSelfCheck()
+        } else {
+            selfCheckAlert = "隧道一直没连上（系统没报告「已连接」），这次没有自检。\n\n怎么办：①确认当前是联通流量、不是 WiFi；②到「设置 → 通用 → VPN 与设备管理」允许本 App 的 VPN 配置；③断开重开一次；④仍不行就展开「免流出口」点「刷新全部延迟」，换一个延迟低的网关。"
+        }
         await controller.fetchCurrentIP()
     }
 
+    /// 轮询等隧道进入「已连接」（最多 8 秒）。
+    private func waitForTunnelActive(seconds: Double = 8) async -> Bool {
+        let deadline = Date().addingTimeInterval(seconds)
+        while Date() < deadline {
+            if controller.isActive { return true }
+            try? await Task.sleep(nanoseconds: 400_000_000)
+        }
+        return controller.isActive
+    }
+
     private func runLaunchSelfCheck() async {
-        guard controller.isActive else { return }
         await controller.runSelfTest()
         guard let text = controller.selfTestText else { return }
         guard !text.hasPrefix("系统代理已生效") else { return }
@@ -585,7 +597,6 @@ struct ContentView: View {
     private func gatewaySection(_ kind: ProxyProfileKind,
                                 isExpanded: Binding<Bool>,
                                 rows: Binding<[GatewayRow]>) -> some View {
-        let isEditing = editingGatewayKind == kind
         Section {
             HStack(spacing: 8) {
                 Button {
@@ -625,19 +636,16 @@ struct ContentView: View {
                         TextField("名称", text: $row.name)
                             .font(.system(.caption2, design: .monospaced))
                             .frame(width: 74)
-                            .disabled(!isEditing)
                         TextField("地址", text: $row.host)
                             .font(.system(.caption2, design: .monospaced))
                             .keyboardType(.numbersAndPunctuation)
                             .autocorrectionDisabled()
                             .textInputAutocapitalization(.never)
-                            .disabled(!isEditing)
                         TextField("端口", text: $row.port)
                             .font(.system(.caption2, design: .monospaced))
                             .keyboardType(.numberPad)
                             .frame(width: 48)
-                            .disabled(!isEditing)
-                        // v57：正在使用的网关，在「端口」与「删除」之间点一个绿点。
+                        // v58：正在使用的网关，在「端口」与「删除」之间点一个绿点。
                         Circle()
                             .fill(isCurrentGateway(kind, row) ? Color.green : Color.clear)
                             .frame(width: 8, height: 8)
@@ -648,10 +656,8 @@ struct ContentView: View {
                             Image(systemName: "trash")
                         }
                         .buttonStyle(.borderless)
-                        .foregroundStyle(isEditing ? Color.red : Color.secondary)
-                        .disabled(!isEditing)
+                        .foregroundStyle(.red)
                     }
-                    .foregroundStyle(isEditing ? Color.primary : Color.secondary)
                     HStack(spacing: 12) {
                         Text(gatewayLatencyText(kind, row))
                             .font(.system(.caption2, design: .monospaced))
@@ -705,21 +711,17 @@ struct ContentView: View {
             HStack(spacing: 12) {
                 Button("添加网关") {
                     rows.wrappedValue.append(GatewayRow(name: "新网关", host: "", port: "443"))
-                    editingGatewayKind = kind
                 }
                 .font(.caption)
-                Spacer()
-                Button(isEditing ? "完成" : "编辑") {
-                    editingGatewayKind = isEditing ? nil : kind
-                }
-                .font(.caption)
+                .buttonStyle(.borderless)
                 Spacer()
                 Button("保存网关列表") {
                     saveGatewayRows(kind, rows.wrappedValue)
-                    editingGatewayKind = nil
                 }
                 .font(.caption)
+                .buttonStyle(.borderless)
             }
+            .listRowSeparator(.hidden)
             if let gatewaySaveNote {
                 Text(gatewaySaveNote)
                     .font(.caption2)

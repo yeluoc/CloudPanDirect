@@ -74,18 +74,32 @@ public struct GatewayEndpoint: Codable, Equatable {
 public struct GatewayPolicy: Codable, Equatable {
     public var name: String
     public var note: String
-    /// CONNECT 请求行里使用的主机，也是计费侧看到的「免流域名」。
+    /// 免流域名（白名单域名）。v41 起它不再当 CONNECT 的目标，而是拼在目标后面的 `@` 后缀，
+    /// 供运营商 DPI 识别；`CONNECT 真实域名:端口@pathHost`。
     public var pathHost: String
+    /// `@` 后缀可轮换的备用白名单域名；为空时只用 `pathHost`。
+    /// 实测 `hydownload.pan.wo.cn` 与 `h5.pan.wo.cn` 都能通过，且不影响真实转发目标。
+    public var suffixHosts: [String]?
     /// true 表示不发送默认的 `Host:` 头（对应 `del_host: true`）。
     public var delHost: Bool
     public var servers: [GatewayEndpoint]
 
-    public init(name: String, note: String, pathHost: String, delHost: Bool, servers: [GatewayEndpoint]) {
+    public init(name: String, note: String, pathHost: String, delHost: Bool,
+                suffixHosts: [String]? = nil, servers: [GatewayEndpoint]) {
         self.name = name
         self.note = note
         self.pathHost = pathHost
         self.delHost = delHost
+        self.suffixHosts = suffixHosts
         self.servers = servers
+    }
+
+    /// 当前要拼在 CONNECT 后面的白名单后缀（轮换用）。
+    public var activeSuffix: String {
+        let list = (suffixHosts ?? []).filter { !$0.isEmpty }
+        guard !list.isEmpty else { return pathHost }
+        let index = Int(Date().timeIntervalSince1970) % list.count
+        return list[index]
     }
 
     /// 取自 Mihomo X v1.9.82 `data/proxies/云盘直连.yaml`（联通云盘免流）。
@@ -107,15 +121,28 @@ public struct GatewayPolicy: Codable, Equatable {
 /// 网关握手报文的构造，单独抽出来便于逐字节回归。
 public enum GatewayHandshake {
 
-    /// 建立隧道用的请求：`CONNECT <免流主机>:<端口> HTTP/1.1`。
-    /// `delHost` 为 true 时不写 `Host:` 行，与 mihomo 的 `del_host: true` 一致。
-    public static func connectRequest(pathHost: String, port: Int, delHost: Bool) -> Data {
-        var text = "CONNECT \(pathHost):\(port) HTTP/1.1\r\n"
-        if !delHost {
-            text += "Host: \(pathHost):\(port)\r\n"
+    /// 建立隧道用的请求。
+    ///
+    /// **v41 的核心修正**：`CONNECT <真实域名>:<端口>@<白名单域名> HTTP/1.1`。
+    /// - squid 只取 `host:port` 前缀做真实转发，`@` 之后当 userinfo 忽略（实测：
+    ///   带端口时 200 且 TLS 证书是真实站点的；不带端口会 503 ERR_DNS_FAIL）；
+    /// - 运营商 DPI 读同一行明文里的白名单域名，把这条连接归入联通云盘定向免流。
+    ///
+    /// 旧实现只发 `CONNECT host:port`，能上网但没有任何免流标识 —— 那是「走网关却一分不免」的根因。
+    public static func connectRequest(host: String, port: Int,
+                                      suffix: String? = nil,
+                                      delHost: Bool = true) -> Data {
+        let authority = "\(host):\(port)"
+        var line = "CONNECT \" + authority
+        if let suffix, !suffix.isEmpty {
+            line += "@" + suffix
         }
-        text += "\r\n"
-        return Data(text.utf8)
+        line += " HTTP/1.1\r\n"
+        if !delHost {
+            line += "Host: \(authority)\r\n"     // 网关见非空 Host 会 403，默认不写
+        }
+        line += "\r\n"
+        return Data(line.utf8)
     }
 
     /// 从网关响应里取状态码；不是 `HTTP/1.x 200` 就返回 nil。

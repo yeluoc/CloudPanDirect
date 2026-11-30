@@ -360,7 +360,7 @@ final class TunnelController: ObservableObject {
             connection.stateUpdateHandler = { state in
                 switch state {
                 case .ready:
-                    let request = GatewayHandshake.connectRequest(pathHost: pathHost, port: port, delHost: delHost)
+                    let request = GatewayHandshake.connectRequest(host: pathHost, port: port, delHost: delHost)
                     connection.send(content: request, completion: .contentProcessed { error in
                         if let error {
                             finish(false, nil, "握手发送失败：\(error.localizedDescription)")

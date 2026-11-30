@@ -248,7 +248,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         connection.stateUpdateHandler = { state in
             switch state {
             case .ready:
-                let handshake = "CONNECT \(policy.pathHost):443 HTTP/1.1\r\n\r\n"
+                let handshake = "CONNECT \(policy.pathHost):443@\(policy.activeSuffix) HTTP/1.1\r\n\r\n"
                 connection.send(content: Data(handshake.utf8), completion: .contentProcessed { error in
                     if error != nil { finish(false, "握手发送失败"); return }
                     connection.receive(minimumIncompleteLength: 1, maximumLength: 4096) { data, _, _, error in
@@ -386,7 +386,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             ("GET baidu@pan", "GET http://www.baidu.com/@hydownload.pan.wo.cn HTTP/1.1\r\nConnection: close\r\nUser-Agent: probe\r\n\r\n"),
             ("GET baidu+T5", "GET http://www.baidu.com/ HTTP/1.1\r\nHost: 153.3.236.22\r\nX-T5-Auth: 683556433\r\nConnection: close\r\nUser-Agent: probe\r\n\r\n"),
             ("CONNECT pan", "CONNECT hydownload.pan.wo.cn:443 HTTP/1.1\r\n\r\n"),
-            ("CONNECT baidu@pan", "CONNECT www.baidu.com:443@hydownload.pan.wo.cn HTTP/1.1\r\n\r\n")
+            ("免流形态", "CONNECT www.baidu.com:443@hydownload.pan.wo.cn HTTP/1.1\r\n\r\n")
         ]
         let lock = NSLock()
         var results = [String](repeating: "", count: cases.count)
@@ -482,7 +482,8 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         connection.stateUpdateHandler = { state in
             switch state {
             case .ready:
-                let request = GatewayHandshake.connectRequest(pathHost: target, port: 443, delHost: true)
+                let request = GatewayHandshake.connectRequest(host: target, port: 443,
+                                                              suffix: policy.activeSuffix, delHost: true)
                 connection.send(content: request, completion: .contentProcessed { error in
                     if error != nil {
                         finish("发送失败")
@@ -1273,7 +1274,9 @@ final class USForwarder {
                 switch state {
                 case .ready:
                     // 裸 CONNECT：不带 Host、不带 User-Agent —— 网关见这两个头（非空）一律 403
-                    let line = "CONNECT \(host):\(session.targetPort) HTTP/1.1\r\n\r\n"
+                    // v41：真实目标 + @白名单后缀。前半段让 squid 正常转发，后半段让 DPI 判免流。
+                    let suffix = gateway.activeSuffix
+                    let line = "CONNECT \(host):\(session.targetPort)@\(suffix) HTTP/1.1\r\n\r\n"
                     connection.send(content: line.data(using: .utf8), completion: .contentProcessed { _ in })
                     self.readGatewayReply(session, connection: connection, endpointName: endpoint.name, host: host)
                 case .failed, .cancelled:

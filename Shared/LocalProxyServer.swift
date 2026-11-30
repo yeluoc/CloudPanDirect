@@ -564,13 +564,14 @@ final class ProxySession {
 
     private func sendGatewayHandshake(gateway: GatewayPolicy, endpoint: GatewayEndpoint, head: HTTPRequestHead, attempt: Int) {
         guard let upstream else { return }
-        // 全局代理模式必须把「真实目标」写进 CONNECT：网关是通用 CONNECT 代理，
-        // 固定写白名单域名会把所有站点都拽到云盘 CDN 上（v26「开启全局没网」的根因）。
-        let connectHost = gatewayForAll ? realHost : gateway.pathHost
-        let request = GatewayHandshake.connectRequest(pathHost: connectHost,
+        // 目标必须是真实站点（写死白名单域名会把所有站点拽到云盘 CDN，v26 的「全局没网」）。
+        // v41：在真实目标后面拼「@白名单域名」，squid 只取前缀正常转发，DPI 读后缀判定免流。
+        let suffix = gateway.activeSuffix
+        let request = GatewayHandshake.connectRequest(host: realHost,
                                                       port: realPort,
+                                                      suffix: suffix,
                                                       delHost: gateway.delHost)
-        ProxyLog.info("网关握手：\(endpoint.name) ← CONNECT \(connectHost):\(realPort)")
+        ProxyLog.info("网关握手：\(endpoint.name) ← CONNECT \(realHost):\(realPort)@\(suffix)")
 
         upstream.send(content: request, completion: .contentProcessed { [weak self] error in
             guard let self, !self.isClosed else { return }

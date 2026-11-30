@@ -454,6 +454,8 @@ struct ContentView: View {
         profile = next
         controller.reloadConfig()
         controller.reloadGatewayPolicy()
+        // v59：开隧道前先刷新这套出口的延迟，挑最低的那个网关再启动。
+        await pickFastestGateway(kind)
         await controller.start()
         // v58：等隧道真正连上再自检（start() 返回时通常还在 connecting），连不上也要给提示。
         if await waitForTunnelActive() {
@@ -462,6 +464,41 @@ struct ContentView: View {
             selfCheckAlert = "隧道一直没连上（系统没报告「已连接」），这次没有自检。\n\n怎么办：①确认当前是联通流量、不是 WiFi；②到「设置 → 通用 → VPN 与设备管理」允许本 App 的 VPN 配置；③断开重开一次；④仍不行就展开「免流出口」点「刷新全部延迟」，换一个延迟低的网关。"
         }
         await controller.fetchCurrentIP()
+    }
+
+    /// v59：开隧道前先跑一遍这套方案的「刷新全部延迟」，把最低延迟的网关设为优先。
+    private func pickFastestGateway(_ kind: ProxyProfileKind) async {
+        let rows = kind == .pan ? panRows : shoutingRows
+        let endpoints = rows.compactMap { $0.endpoint }
+        guard !endpoints.isEmpty else { return }
+        gatewaySaveNote = "开隧道前先测这套出口的延迟（\(endpoints.count) 个）…"
+        await withTaskGroup(of: Void.self) { group in
+            for endpoint in endpoints {
+                group.addTask { [controller] in
+                    await controller.measureGateway(host: endpoint.host, port: endpoint.port)
+                }
+            }
+        }
+        let best = rows
+            .compactMap { row -> (row: GatewayRow, ms: Int)? in
+                guard let ms = controller.gatewayLatency[row.host], ms >= 0 else { return nil }
+                return (row, ms)
+            }
+            .min(by: { $0.ms < $1.ms })
+        if let best, let endpoint = best.row.endpoint {
+            if let error = controller.setPreferredGateway(endpoint, for: profile) {
+                gatewaySaveNote = "最快是 \(best.row.host)（\(best.ms)ms），但写盘失败：\(error)"
+            } else {
+                gatewaySaveNote = "已选最快网关 \(best.row.host)（\(best.ms)ms），开始打开隧道…"
+            }
+        } else {
+            gatewaySaveNote = "这套出口这次都没测通（或全超时），按原来的网关开隧道…"
+        }
+        if kind == .pan {
+            panRows = sortedRowsByLatency(panRows)
+        } else {
+            shoutingRows = sortedRowsByLatency(shoutingRows)
+        }
     }
 
     /// 轮询等隧道进入「已连接」（最多 8 秒）。

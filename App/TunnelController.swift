@@ -21,8 +21,6 @@ final class TunnelController: ObservableObject {
     @Published private(set) var selfTestText: String?
     /// 系统代理设置（App 侧读 CFNetwork）：显示成 `198.18.0.1:7078` 说明系统收下了，显示「未设置」就是没生效。
     @Published private(set) var systemProxyText: String?
-    @Published private(set) var gatewayProbeText: String?
-    @Published private(set) var gatewayProbeResults: [GatewayProbeResult] = []
     /// 本次流量的实时字节（来自扩展的 `traffic` 指令，每秒刷新，不依赖「刷新诊断」）。
     @Published private(set) var liveGatewayBytes = 0
     @Published private(set) var liveDirectBytes = 0
@@ -371,25 +369,6 @@ final class TunnelController: ObservableObject {
         preferredGatewayHost = ConfigStore.loadGateway()?.preferredHost
     }
 
-    /// 切换系统代理地址走法：127.0.0.1 或隧道地址 198.18.0.1（后者会把它自己的 /32 纳入隧道路由）。
-    func applyProxyAddressMode(_ mode: ProxyAddressMode) async {
-        ProxyAddressModePreference.current = mode
-        proxyAddressMode = mode
-        guard let manager, let proto = manager.protocolConfiguration as? NETunnelProviderProtocol else {
-            errorMessage = "配置尚未安装，先连接一次即可保存"
-            return
-        }
-        proto.providerConfiguration = providerConfiguration(scope: scope)
-        manager.protocolConfiguration = proto
-        do {
-            try await manager.saveToPreferences()
-            try await manager.loadFromPreferences()
-            errorMessage = "代理地址已改为 \(mode.displayName)，重新连接后生效"
-        } catch {
-            errorMessage = describe(error)
-        }
-    }
-
     /// App Group 是否可用：免费 Apple ID 自签时这一项通常是「否」，
     /// 连带 `proxy.log` 写不进也读不到，扩展日志永远是空的。
     var appGroupAvailable: Bool {
@@ -398,30 +377,6 @@ final class TunnelController: ObservableObject {
 
     var logLineCount: Int {
         ProxyLog.recentLines(limit: 3000).count
-    }
-
-    /// 直连测试：App 自己连 5 个网关并发 `CONNECT hydownload.pan.wo.cn:443`，
-    /// 完全不经过隧道，所以不依赖网络扩展能力，能单独验证「网关与免流握手」这一段。
-    func runGatewayProbe() async {
-        isBusy = true
-        defer { isBusy = false }
-        let policy = ConfigStore.loadGateway() ?? .cloudPanDirect
-        gatewayProbeText = "正在直连 \(policy.servers.count) 个网关（不经隧道）…"
-        var results: [GatewayProbeResult] = []
-        for endpoint in policy.servers {
-            let result = await probe(endpoint: endpoint,
-                                     pathHost: policy.pathHost,
-                                     port: policy.servers.first?.port ?? 443,
-                                     delHost: policy.delHost)
-            results.append(result)
-        }
-        gatewayProbeResults = results
-        let ok = results.filter { $0.reachable }.count
-        if ok > 0 {
-            gatewayProbeText = "\(ok)/\(results.count) 个网关握手成功：\(results.filter { $0.reachable }.map { $0.name }.joined(separator: "、"))"
-        } else {
-            gatewayProbeText = "\(results.count) 个网关全部失败：要么不在联通网络内，要么网关已下线"
-        }
     }
 
     private func probe(endpoint: GatewayEndpoint,
@@ -667,11 +622,6 @@ final class TunnelController: ObservableObject {
         } else {
             selfTestText = "请求失败：\(failureText)。代理连接 \(beforeProxy) → \(proxy)，TCP \(beforeUs) → \(us)，IP 包 \(beforePackets) → \(packets)。"
         }
-    }
-
-    func clearLog() {
-        ProxyLog.clearFile()
-        Task { await refreshDiagnostics() }
     }
 
     // MARK: - 导出诊断日志
@@ -987,12 +937,6 @@ struct GatewayProbeResult: Identifiable {
     let status: Int?
     let detail: String
     let milliseconds: Int
-
-    var summary: String {
-        let flag = reachable ? "通" : "不通"
-        let code = status.map { "\($0)" } ?? "-"
-        return "\(name) \(host) · \(flag)（\(code)，\(milliseconds)ms）· \(detail)"
-    }
 }
 
 final class ProbeOnce {

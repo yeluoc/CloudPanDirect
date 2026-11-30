@@ -19,6 +19,11 @@ struct ContentView: View {
     @State private var showingGateway = false
     @State private var showingScope = false
     @State private var showingExtLog = false
+    /// v53：当前方案（底部导航切换）与两处结果折叠。
+    @State private var profile: ProxyProfile = ProfileStore.load()
+    @State private var showingSelfCheck = false
+    @State private var showingProbeResult = false
+    @State private var showingPreset = false
     /// 可编辑的网关列表。
     @State private var gatewayRows: [GatewayRow] = GatewayRow.rows(from: ConfigStore.loadGateway() ?? .cloudPanDirect)
     @State private var gatewaySaveNote: String?
@@ -79,9 +84,6 @@ struct ContentView: View {
                     }
                     Toggle("启用隧道", isOn: tunnelBinding)
                         .disabled(controller.isBusy)
-                    Text("妖火牛逼3390")
-                        .font(.body)
-                        .foregroundStyle(.red)
                 }
 
                 DisclosureGroup(isExpanded: $showingRules) {
@@ -100,6 +102,9 @@ struct ContentView: View {
                     }
                     Button("重新读取配置") {
                         controller.reloadConfig()
+                    }
+                    Button("查看内置配置（Mihomo X 原文）") {
+                        showingPreset = true
                     }
                 }
 
@@ -170,8 +175,19 @@ struct ContentView: View {
                     Text("网关按顺序尝试，连不上自动换下一个；全部失败会回退直连（不免流，但不会断网）。改完点「保存网关列表」，重新连接后生效。")
                         .font(.caption2)
                         .foregroundStyle(.secondary)
+                    if profile.kind == .shouting {
+                        Picker("手厅白名单后缀", selection: Binding(get: { profile.shoutingVariant },
+                                                              set: { switchShoutingVariant($0) })) {
+                            Text("A · pull.free.video.10010.com").tag(0)
+                            Text("B · shoutingtoutiao3.10010.com").tag(1)
+                        }
+                        .pickerStyle(.segmented)
+                        Text("A/B 只是免流标识不同，网关 IP 相同；换后缀要重连隧道才生效。")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
                 } label: {
-                    Text("免流出口（云盘直连网关 · 可编辑）")
+                    Text("免流出口（\(profile.title) · 可编辑）")
                 }
 
                 DisclosureGroup(isExpanded: $showingScope) {
@@ -244,8 +260,8 @@ struct ContentView: View {
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }
-                    HStack {
-                        Button("刷新") { Task { await controller.refreshDiagnostics() } }
+                    HStack(spacing: 12) {
+                        Button("刷新诊断") { Task { await controller.refreshDiagnostics() } }
                             .font(.caption)
                         Button("清零计数") { Task { await controller.resetTraffic() } }
                             .font(.caption)
@@ -276,29 +292,44 @@ struct ContentView: View {
                 }
 
                 Section("诊断") {
-                    Button("刷新诊断") {
-                        Task { await controller.refreshDiagnostics() }
-                    }
                     Button("自检：请求是否走了代理") {
                         Task { await controller.runSelfTest() }
                     }
-                    Button("直连测试：五个网关是否可用（不经隧道）") {
+                    if controller.selfTestText != nil {
+                        DisclosureGroup(isExpanded: $showingSelfCheck) {
+                            if let text = controller.selfTestText {
+                                Text(text)
+                                    .font(.footnote)
+                                    .foregroundStyle(.secondary)
+                                    .textSelection(.enabled)
+                            }
+                        } label: {
+                            Text("自检结果")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    Button("直连测试：网关是否可用（不经隧道）") {
                         Task { await controller.runGatewayProbe() }
                     }
-                    if let text = controller.selfTestText {
-                        Text(text)
-                            .font(.footnote)
-                            .foregroundStyle(.secondary)
-                    }
-                    if let text = controller.gatewayProbeText {
-                        Text(text)
-                            .font(.footnote)
-                            .foregroundStyle(.secondary)
-                    }
-                    ForEach(controller.gatewayProbeResults) { result in
-                        Text(result.summary)
-                            .font(.system(.caption2, design: .monospaced))
-                            .foregroundStyle(result.reachable ? .green : .secondary)
+                    if controller.gatewayProbeText != nil || !controller.gatewayProbeResults.isEmpty {
+                        DisclosureGroup(isExpanded: $showingProbeResult) {
+                            if let text = controller.gatewayProbeText {
+                                Text(text)
+                                    .font(.footnote)
+                                    .foregroundStyle(.secondary)
+                                    .textSelection(.enabled)
+                            }
+                            ForEach(controller.gatewayProbeResults) { result in
+                                Text(result.summary)
+                                    .font(.system(.caption2, design: .monospaced))
+                                    .foregroundStyle(result.reachable ? .green : .secondary)
+                            }
+                        } label: {
+                            Text("直连测试结果（\(controller.gatewayProbeResults.count) 个网关）")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
                     }
                     if let d = controller.diagnostics {
                         Text("App Group 可用：\(controller.appGroupAvailable ? "是" : "否")（否则扩展日志写不进也读不到）")
@@ -358,6 +389,12 @@ struct ContentView: View {
                 }
             }
             .navigationTitle(controller.config.name)
+            .safeAreaInset(edge: .bottom) {
+                profileTabBar
+            }
+            .sheet(isPresented: $showingPreset) {
+                PresetConfigView(profile: profile)
+            }
             .sheet(isPresented: $showingEditor) {
                 ConfigEditorView(
                     initialText: ConfigStore.rawJSON(),
@@ -409,6 +446,55 @@ struct ContentView: View {
             }
         }
         trafficLines = Array(out.suffix(30).reversed())
+    }
+
+    /// 底部导航：左「联通云盘」右「手厅直连」，点一下切方案（写 App Group，重连隧道生效）。
+    private var profileTabBar: some View {
+        HStack(spacing: 0) {
+            profileTabButton(.pan, systemImage: "externaldrive.connected.to.line.below")
+            profileTabButton(.shouting, systemImage: "antenna.radiowaves.left.and.right")
+        }
+        .padding(.vertical, 6)
+        .background(.bar)
+        .overlay(alignment: .top) { Divider() }
+    }
+
+    private func profileTabButton(_ kind: ProxyProfileKind, systemImage: String) -> some View {
+        Button {
+            switchProfile(kind)
+        } label: {
+            VStack(spacing: 2) {
+                Image(systemName: systemImage)
+                    .font(.system(size: 17, weight: .semibold))
+                Text(kind.title)
+                    .font(.caption2.weight(.semibold))
+            }
+            .frame(maxWidth: .infinity)
+            .foregroundStyle(profile.kind == kind ? Color.accentColor : Color.secondary)
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func switchProfile(_ kind: ProxyProfileKind) {
+        guard profile.kind != kind else { return }
+        var next = profile
+        next.kind = kind
+        ProfileStore.save(next)
+        profile = next
+        gatewayRows = GatewayRow.rows(from: ConfigStore.loadGateway(next) ?? next.defaultPolicy)
+        controller.reloadGatewayPolicy()
+        gatewaySaveNote = "已切到「\(kind.title)」，重新连接隧道后生效"
+    }
+
+    private func switchShoutingVariant(_ variant: Int) {
+        guard profile.shoutingVariant != variant else { return }
+        var next = profile
+        next.shoutingVariant = variant
+        ProfileStore.save(next)
+        profile = next
+        gatewayRows = GatewayRow.rows(from: ConfigStore.loadGateway(next) ?? next.defaultPolicy)
+        controller.reloadGatewayPolicy()
+        gatewaySaveNote = "已切到「\(next.title)」\(variant == 0 ? "A" : "B")，重新连接隧道后生效"
     }
 
     private func removeGateway(_ row: GatewayRow) {
@@ -593,4 +679,43 @@ struct ShareSheet: UIViewControllerRepresentable {
     }
 
     func updateUIViewController(_ uiViewController: UIActivityViewController, context: Context) {}
+}
+
+/// 内置免流配置原文（Mihomo X v1.9.82 `data/proxies/*.yaml`）：只读展示，可导出。
+struct PresetConfigView: View {
+    let profile: ProxyProfile
+
+    @Environment(\.dismiss) private var dismiss
+    @State private var exportFile: ExportFile?
+
+    private var text: String { ProfileYAML.text(for: profile) }
+
+    var body: some View {
+        NavigationStack {
+            ScrollView {
+                Text(text)
+                    .font(.system(.caption, design: .monospaced))
+                    .textSelection(.enabled)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding()
+            }
+            .navigationTitle("\(profile.title) 配置原文")
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("关闭") { dismiss() }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("导出") {
+                        let url = FileManager.default.temporaryDirectory
+                            .appendingPathComponent("\(profile.title).yaml")
+                        try? text.write(to: url, atomically: true, encoding: .utf8)
+                        exportFile = ExportFile(url: url)
+                    }
+                }
+            }
+            .sheet(item: $exportFile) { file in
+                ShareSheet(items: [file.url])
+            }
+        }
+    }
 }

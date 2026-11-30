@@ -326,17 +326,13 @@ final class TunnelController: ObservableObject {
     }
 
     private func writeGatewayPolicy(_ policy: GatewayPolicy) -> String? {
-        guard let url = ConfigStore.containerURL()?.appendingPathComponent(TunnelConstants.gatewayFileName) else {
-            return "App Group 不可用，网关配置写不进去"
-        }
-        do {
-            let encoder = JSONEncoder()
-            encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-            try encoder.encode(policy).write(to: url, options: .atomic)
-            return nil
-        } catch {
-            return "写入失败：\(error.localizedDescription)"
-        }
+        guard ConfigStore.containerURL() != nil else { return "App Group 不可用，网关配置写不进去" }
+        return ConfigStore.saveGateway(policy, for: ProfileStore.load()) ? nil : "写入失败：磁盘不可写"
+    }
+
+    /// 切换方案后刷新「优先网关」显示（网关列表由界面自己重读）。
+    func reloadGatewayPolicy() {
+        preferredGatewayHost = ConfigStore.loadGateway()?.preferredHost
     }
 
     /// 切换系统代理地址走法：127.0.0.1 或隧道地址 198.18.0.1（后者会把它自己的 /32 纳入隧道路由）。
@@ -373,7 +369,7 @@ final class TunnelController: ObservableObject {
     func runGatewayProbe() async {
         isBusy = true
         defer { isBusy = false }
-        let policy = GatewayPolicy.cloudPanDirect
+        let policy = ConfigStore.loadGateway() ?? .cloudPanDirect
         gatewayProbeText = "正在直连 \(policy.servers.count) 个网关（不经隧道）…"
         var results: [GatewayProbeResult] = []
         for endpoint in policy.servers {

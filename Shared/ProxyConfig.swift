@@ -135,6 +135,228 @@ public struct GatewayPolicy: Codable, Equatable {
             GatewayEndpoint(name: "北京联通D", host: "39.156.69.198")
         ]
     )
+
+    /// 取自 Mihomo X v1.9.82 `data/proxies/手厅直连A.yaml`：网关 IP 与云盘那套一模一样，
+    /// 差别只在 `@` 后缀（`pull.free.video.10010.com`），所以网关列表不重复维护一份。
+    public static let shoutingDirectA = GatewayPolicy(
+        name: "手厅直连A",
+        note: "Mihomo X 手厅直连A · 后缀 pull.free.video.10010.com",
+        pathHost: "pull.free.video.10010.com",
+        delHost: true,
+        servers: shoutingGateways
+    )
+
+    public static let shoutingDirectB = GatewayPolicy(
+        name: "手厅直连B",
+        note: "Mihomo X 手厅直连B · 后缀 shoutingtoutiao3.10010.com",
+        pathHost: "shoutingtoutiao3.10010.com",
+        delHost: true,
+        servers: shoutingGateways
+    )
+
+    /// 手厅直连（A/B 共用）的五个联通网关，与云盘直连同 IP、同 443 端口。
+    public static let shoutingGateways: [GatewayEndpoint] = [
+        GatewayEndpoint(name: "保定联通A", host: "110.242.70.68"),
+        GatewayEndpoint(name: "保定联通B", host: "110.242.70.69"),
+        GatewayEndpoint(name: "南京联通A", host: "153.3.237.117"),
+        GatewayEndpoint(name: "苏州联通A", host: "157.0.146.158"),
+        GatewayEndpoint(name: "北京联通D", host: "39.156.69.198")
+    ]
+
+    public static func shoutingDirect(variant: Int) -> GatewayPolicy {
+        variant == 1 ? .shoutingDirectB : .shoutingDirectA
+    }
+}
+
+/// 两套免流方案：联通云盘 / 手厅直连。各自一份网关配置，互不覆盖。
+public enum ProxyProfileKind: String, Codable, CaseIterable {
+    case pan = "pan"
+    case shouting = "shouting"
+
+    public var title: String {
+        switch self {
+        case .pan: return "联通云盘"
+        case .shouting: return "手厅直连"
+        }
+    }
+
+    /// 该方案自己的网关配置文件（App Group 里）。
+    public var gatewayFileName: String {
+        switch self {
+        case .pan: return TunnelConstants.gatewayFileName   // cloudpan-direct.json
+        case .shouting: return "shouting-direct.json"
+        }
+    }
+}
+
+public struct ProxyProfile: Codable, Equatable {
+    public var kind: ProxyProfileKind
+    /// 手厅直连的两套白名单后缀（0=A、1=B）；云盘忽略。
+    public var shoutingVariant: Int
+
+    public init(kind: ProxyProfileKind = .pan, shoutingVariant: Int = 0) {
+        self.kind = kind
+        self.shoutingVariant = shoutingVariant
+    }
+
+    public var title: String { kind.title }
+
+    public var defaultPolicy: GatewayPolicy {
+        switch kind {
+        case .pan: return .cloudPanDirect
+        case .shouting: return .shoutingDirect(variant: shoutingVariant)
+        }
+    }
+}
+
+/// 当前生效的方案存在 App Group：扩展每次 startTunnel 读一次，决定用哪套网关与后缀。
+public enum ProfileStore {
+    private static let fileName = "active-profile.json"
+
+    public static func load() -> ProxyProfile {
+        guard let url = ConfigStore.containerURL()?.appendingPathComponent(fileName),
+              let data = try? Data(contentsOf: url),
+              let profile = try? JSONDecoder().decode(ProxyProfile.self, from: data) else {
+            return ProxyProfile()
+        }
+        return profile
+    }
+
+    @discardableResult
+    public static func save(_ profile: ProxyProfile) -> Bool {
+        guard let url = ConfigStore.containerURL()?.appendingPathComponent(fileName) else { return false }
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        guard let data = try? encoder.encode(profile) else { return false }
+        return (try? data.write(to: url, options: .atomic)) != nil
+    }
+}
+
+/// Mihomo X v1.9.82 里三份免流配置的原文（App 内可直接查看、导出，便于对照网关与后缀）。
+public enum ProfileYAML {
+    public static func text(for profile: ProxyProfile) -> String {
+        switch profile.kind {
+        case .pan: return cloudPan
+        case .shouting: return profile.shoutingVariant == 1 ? shoutingB : shoutingA
+        }
+    }
+
+    public static let cloudPan = """
+proxies:
+  - name: 保定联通A
+    server: 110.242.70.68
+    type: http
+    port: 443
+    path: "@hydownload.pan.wo.cn"
+    del_host: true
+    udp: false
+  - name: 保定联通B
+    server: 110.242.70.69
+    type: http
+    port: 443
+    path: "@hydownload.pan.wo.cn"
+    del_host: true
+    udp: false
+  - name: 南京联通A
+    server: 153.3.237.117
+    type: http
+    port: 443
+    path: "@hydownload.pan.wo.cn"
+    del_host: true
+    udp: false
+  - name: 苏州联通A
+    server: 157.0.146.158
+    type: http
+    port: 443
+    path: "@hydownload.pan.wo.cn"
+    del_host: true
+    udp: false
+  - name: 北京联通D
+    server: 39.156.69.198
+    type: http
+    port: 443
+    path: "@hydownload.pan.wo.cn"
+    del_host: true
+    udp: false
+"""
+
+    public static let shoutingA = """
+proxies:
+  - name: 保定联通A
+    server: 110.242.70.68
+    type: http
+    port: 443
+    path: "@pull.free.video.10010.com"
+    del_host: true
+    udp: false
+  - name: 保定联通B
+    server: 110.242.70.69
+    type: http
+    port: 443
+    path: "@pull.free.video.10010.com"
+    del_host: true
+    udp: false
+  - name: 南京联通A
+    server: 153.3.237.117
+    type: http
+    port: 443
+    path: "@pull.free.video.10010.com"
+    del_host: true
+    udp: false
+  - name: 苏州联通A
+    server: 157.0.146.158
+    type: http
+    port: 443
+    path: "@pull.free.video.10010.com"
+    del_host: true
+    udp: false
+  - name: 北京联通D
+    server: 39.156.69.198
+    type: http
+    port: 443
+    path: "@pull.free.video.10010.com"
+    del_host: true
+    udp: false
+"""
+
+    public static let shoutingB = """
+proxies:
+  - name: 保定联通A
+    server: 110.242.70.68
+    type: http
+    port: 443
+    path: "@shoutingtoutiao3.10010.com"
+    del_host: true
+    udp: false
+  - name: 保定联通B
+    server: 110.242.70.69
+    type: http
+    port: 443
+    path: "@shoutingtoutiao3.10010.com"
+    del_host: true
+    udp: false
+  - name: 南京联通A
+    server: 153.3.237.117
+    type: http
+    port: 443
+    path: "@shoutingtoutiao3.10010.com"
+    del_host: true
+    udp: false
+  - name: 苏州联通A
+    server: 157.0.146.158
+    type: http
+    port: 443
+    path: "@shoutingtoutiao3.10010.com"
+    del_host: true
+    udp: false
+  - name: 北京联通D
+    server: 39.156.69.198
+    type: http
+    port: 443
+    path: "@shoutingtoutiao3.10010.com"
+    del_host: true
+    udp: false
+"""
 }
 
 /// 网关握手报文的构造，单独抽出来便于逐字节回归。

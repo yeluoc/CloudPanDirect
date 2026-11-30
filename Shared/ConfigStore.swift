@@ -83,16 +83,38 @@ public enum ConfigStore {
         return .fallback
     }
 
-    /// 免流网关：App Group 里有 `cloudpan-direct.json` 就用它（可在 App 里覆盖），
-    /// 否则用内置的「云盘直连」策略（取自 Mihomo X v1.9.82）。
+    /// 当前方案的免流网关（扩展与 App 都走这里）。
     public static func loadGateway() -> GatewayPolicy? {
-        if let url = containerURL()?.appendingPathComponent(TunnelConstants.gatewayFileName),
-           let data = try? Data(contentsOf: url),
-           let policy = try? JSONDecoder().decode(GatewayPolicy.self, from: data),
-           !policy.servers.isEmpty {
-            return policy
+        loadGateway(ProfileStore.load())
+    }
+
+    /// 按方案取网关：先读该方案自己的 json（App 里改过的网关+优先项），否则用内置预设。
+    /// `pathHost`/`name`/`delHost` 一律以当前方案为准 —— 换 A/B 后缀或换方案时，
+    /// 存着的旧后缀不会跟着串过去。
+    public static func loadGateway(_ profile: ProxyProfile) -> GatewayPolicy? {
+        let template = profile.defaultPolicy
+        guard let url = containerURL()?.appendingPathComponent(profile.kind.gatewayFileName),
+              let data = try? Data(contentsOf: url),
+              var policy = try? JSONDecoder().decode(GatewayPolicy.self, from: data),
+              !policy.servers.isEmpty else {
+            return template
         }
-        return .cloudPanDirect
+        policy.pathHost = template.pathHost
+        policy.name = template.name
+        policy.note = template.note
+        policy.suffixHosts = template.suffixHosts
+        policy.delHost = template.delHost
+        return policy
+    }
+
+    /// 把某个方案的网关写回它自己的文件。
+    @discardableResult
+    public static func saveGateway(_ policy: GatewayPolicy, for profile: ProxyProfile) -> Bool {
+        guard let url = containerURL()?.appendingPathComponent(profile.kind.gatewayFileName) else { return false }
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        guard let data = try? encoder.encode(policy) else { return false }
+        return (try? data.write(to: url, options: .atomic)) != nil
     }
 
     /// 把配置写回 App Group，扩展在下次启动隧道时读取。

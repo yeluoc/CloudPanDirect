@@ -169,7 +169,7 @@ struct ContentView: View {
                             .font(.caption2)
                             .foregroundStyle(.secondary)
                     } else {
-                        Text("正在读隧道计数…（先刷新诊断）")
+                        Text("正在读隧道计数…（开隧道后自动更新）")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }

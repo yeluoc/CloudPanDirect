@@ -32,7 +32,7 @@ final class TunnelController: ObservableObject {
         return "合计 \(TrafficFormat.bytes(total)) · 免流占比 \(ratio)%"
     }
 
-    /// 出口 IP（点「显示当前 IP」才有）。
+    /// 出口 IP（打开页面自动查一次，清缓存后再查）。
     @Published private(set) var currentIP: String?
     @Published private(set) var currentIPNote: String?
     /// 每个网关的延迟（键是 host）：nil=没测过，-1=正在测，-2=不通，>=0 毫秒。
@@ -341,7 +341,7 @@ final class TunnelController: ObservableObject {
         }
     }
 
-    /// 单个网关测延迟：TCP 连上 + CONNECT 握手完成的时间，口径与「直连测试」一致，不经隧道。
+    /// 单个网关测延迟：TCP 连上 + CONNECT 握手完成的时间，不经隧道。
     func measureGateway(host: String, port: Int) async {
         let trimmed = host.trimmingCharacters(in: .whitespaces)
         guard !trimmed.isEmpty, (1...65535).contains(port) else { return }
@@ -509,7 +509,7 @@ final class TunnelController: ObservableObject {
         }
     }
 
-    /// 点「显示当前 IP」：问一次外部服务，看这条隧道真正的出口 IP。
+    /// 自动查出口 IP：问一次外部服务，看这条隧道真正的出口 IP。
     func fetchCurrentIP() async {
         currentIPNote = "正在查询…"
         let targets = ["https://api.ipify.org?format=json", "https://myip.ipip.net"]
@@ -752,9 +752,9 @@ final class TunnelController: ObservableObject {
     var diagnosticHint: String {
         switch status {
         case .connected:
-            return "隧道已连接，但扩展没返回诊断：可能是刚启动还没就绪，等 2 秒再点「刷新诊断」；若一直为空，说明扩展进程异常退出，请在系统「设置 → 通用 → VPN 与设备管理」里看是否有报错，或删掉旧 VPN 配置后重连。"
+            return "隧道已连接，但扩展没返回诊断：可能是刚启动还没就绪，等 2 秒再试；若一直为空，说明扩展进程异常退出，请在系统「设置 → 通用 → VPN 与设备管理」里看是否有报错，或删掉旧 VPN 配置后重连。"
         case .connecting, .reasserting, .disconnecting:
-            return "隧道正在连接（\(statusText)），等 2 秒再刷新诊断。"
+            return "隧道正在连接（\(statusText)），等 2 秒再试。"
         default:
             return "隧道未连接（当前状态：\(statusText)）。先在首页点「启用隧道」；如果开关自己弹回，说明扩展没被允许启动——免费证书签的包会这样，packet-tunnel-provider 需要付费开发者账号。"
         }

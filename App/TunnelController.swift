@@ -576,7 +576,7 @@ final class TunnelController: ObservableObject {
         if let d {
             out.append("拆分：代理路径走网关 \(TrafficFormat.bytes(d.trafficProxyGw ?? 0)) / 用户态栈走网关 \(TrafficFormat.bytes(d.trafficStackGw ?? 0))")
             out.append("网关建隧道：\(d.gatewayExits ?? "未测")    并发：\(d.gatewaySlot ?? "未测")")
-            out.append("用户态栈：TCP \(d.usTcp ?? 0) 条 / UDP \(d.usUdp ?? 0) 个 / 丢弃 \(d.usDropped ?? 0)    走网关成功 \(d.usGwTcp ?? 0) / 失败 \(d.usGwFail ?? 0) / 直连 \(d.usDirect ?? 0) / 无域名 \(d.usHostMiss ?? 0)")
+            out.append("用户态栈：TCP \(d.usTcp ?? 0) 条 / UDP \(d.usUdp ?? 0) 个 / 丢弃 \(d.usDropped ?? 0)    走网关成功 \(d.usGwTcp ?? 0) / 失败 \(d.usGwFail ?? 0) / 直连 \(d.usDirect ?? 0) / 按 IP 走网关 \(d.usIpTunnel ?? 0) / 缺域名 \(d.usHostMiss ?? 0)")
             out.append("隧道内 IP 包 \(d.packetCount) / 网页 SYN \(d.webSynLeaked ?? 0) / UDP 包 \(d.udpPackets ?? 0)")
             out.append("扩展出网自检：\(d.extProbe ?? "未测")")
         }
@@ -717,6 +717,8 @@ struct TunnelDiagnostics: Decodable {
     let usGwFail: Int?
     let usDirect: Int?
     let usHostMiss: Int?
+    /// 嗅探不到域名、按目标 IP 走网关的条数（v44）。
+    let usIpTunnel: Int?
     let trafficGateway: Int?
     let trafficDirect: Int?
     let trafficProxyGw: Int?
@@ -816,6 +818,7 @@ struct TunnelDiagnostics: Decodable {
             usGwFail: nil,
             usDirect: nil,
             usHostMiss: nil,
+            usIpTunnel: nil,
             trafficGateway: nil,
             trafficDirect: nil,
             trafficProxyGw: nil,
@@ -918,7 +921,7 @@ enum ProxyScopePreference {
             if UserDefaults.standard.object(forKey: legacyKey) != nil {
                 return UserDefaults.standard.bool(forKey: legacyKey) ? .all : .matched
             }
-            return .matched
+            return .all
         }
         set {
             UserDefaults.standard.set(newValue.rawValue, forKey: key)

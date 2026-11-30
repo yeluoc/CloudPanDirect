@@ -202,6 +202,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             "usGwFail": forwarder?.gwTcpFail ?? 0,
             "usDirect": forwarder?.directTcp ?? 0,
             "usHostMiss": forwarder?.hostMiss ?? 0,
+            "usIpTunnel": forwarder?.ipTunnel ?? 0,
             "trafficGateway": traffic.gatewayBytes,
             "trafficDirect": traffic.directBytes,
             "trafficProxyGw": traffic.proxyGateway,
@@ -1050,8 +1051,9 @@ final class USForwarder {
     private let write: ([Data]) -> Void
     private let gateway: GatewayPolicy?
     private var gatewayCursor = 0
-    private var gwFailStreak = 0
-    private var gwCooldownUntil: Date?
+    /// 单个网关连不上后的冷却（按网关 IP 记 30 秒）。不再「连续失败就整条链路停 60 秒」——
+    /// 那会把本来能免流的网页一起推去直连。
+    private var gwSkipUntil: [String: Date] = [:]
     private var tcpSessions: [String: USTCPSession] = [:]
     private var udpFlows: [String: USUDPFlow] = [:]
     private var timer: DispatchSourceTimer?
@@ -1069,6 +1071,9 @@ final class USForwarder {
     private(set) var gwTcp = 0
     private(set) var gwTcpFail = 0
     private(set) var directTcp = 0
+    /// 嗅探不到域名、按目标 IP 走网关的条数（v44）。
+    private(set) var ipTunnel = 0
+    /// 旧的「没域名就直连」计数，v44 起不再增长，保留字段兼容诊断输出。
     private(set) var hostMiss = 0
 
     init(gateway: GatewayPolicy?, write: @escaping ([Data]) -> Void) {
@@ -1207,9 +1212,9 @@ final class USForwarder {
     private func beginUpstream(_ session: USTCPSession) {
         guard !session.closed, session.connection == nil else { return }
         let webPort = session.targetPort == 443 || session.targetPort == 80
-        if gateway != nil, webPort, !isGatewayCoolingDown() {
+        if gateway != nil, webPort {
             // 先不建连：等客户端第一个载荷，从里面取域名。
-            // 网关只认「域名:80/443」，拿 IP 去 CONNECT 一律超时，没域名就没有免流的可能。
+            // 拿不到域名也不放弃——网关实测接受纯 IP 的 CONNECT，见 trySniff。
             session.waitingForHost = true
             session.hostDeadline = Date().addingTimeInterval(Self.hostWait)
             return
@@ -1233,33 +1238,28 @@ final class USForwarder {
                 connectViaGateway(session, host: host)
                 return
             }
-            hostMiss += 1
-            directTcp += 1
-            connectDirect(session)
+            // v44：没域名也不再直接放弃。实测网关接受纯 IP 的 CONNECT
+            // （`CONNECT 180.97.253.39:80@hydownload.pan.wo.cn` → 200），
+            // 腾讯视频 CDN 那 29.8MB 裸 IP 下载就是被旧规则「没域名就直连」漏掉的。
+            ipTunnel += 1
+            connectViaGateway(session, host: usDescription(session.targetIP))
         }
     }
 
-    private func isGatewayCoolingDown() -> Bool {
-        if let until = gwCooldownUntil, Date() < until { return true }
+    private func isGatewaySkipped(_ host: String) -> Bool {
+        guard let until = gwSkipUntil[host] else { return false }
+        if Date() < until { return true }
+        gwSkipUntil[host] = nil
         return false
     }
 
     private func noteGatewayResult(_ ok: Bool, name: String, target: String, detail: String) {
         if ok {
-            gwFailStreak = 0
-            gwCooldownUntil = nil
             gwTcp += 1
             ProxyLog.info("USGATEWAY 成功 \(name) → CONNECT \(target)")
         } else {
             gwTcpFail += 1
-            gwFailStreak += 1
-            if gwFailStreak >= 3 {
-                gwCooldownUntil = Date().addingTimeInterval(60)
-                gwFailStreak = 0
-                ProxyLog.error("USGATEWAY 连续失败，60 秒内不再走网关（\(detail)）")
-            } else {
-                ProxyLog.info("USGATEWAY 失败 \(name) → \(detail)")
-            }
+            ProxyLog.info("USGATEWAY 失败 \(name) → \(detail)")
         }
     }
 
@@ -1270,7 +1270,9 @@ final class USForwarder {
             connectDirect(session)
             return
         }
-        let endpoint = gateway.servers[gatewayCursor % gateway.servers.count]
+        let available = gateway.servers.filter { !isGatewaySkipped($0.host) }
+        let pool = available.isEmpty ? gateway.servers : available
+        let endpoint = pool[gatewayCursor % pool.count]
         gatewayCursor += 1
         session.gatewayHost = host
         let parameters = NWParameters.tcp
@@ -1291,9 +1293,10 @@ final class USForwarder {
                 case .failed, .cancelled:
                     guard !session.closed, session.connection === connection else { return }
                     self.noteGatewayResult(false, name: endpoint.name, target: host, detail: "连不上网关")
+                    // 只把这个网关晾 30 秒，换下一个；不再整条链路回退直连。
+                    self.gwSkipUntil[endpoint.host] = Date().addingTimeInterval(30)
                     session.connection = nil
-                    self.directTcp += 1
-                    self.connectDirect(session)
+                    self.connectViaGateway(session, host: host)
                 default:
                     break
                 }
@@ -1470,12 +1473,12 @@ final class USForwarder {
         let ip = usDescription(session.targetIP)
         let host = session.gatewayHost ?? USDNSMap.host(for: ip) ?? ip
         let exit: String
-        if session.ready, session.triedGateway {
+        if session.gatewayHost != nil, session.ready {
             exit = "网关_\(session.gatewayName)"
         } else if session.triedGateway {
             exit = "直连:网关回退"
         } else {
-            exit = "直连"
+            exit = "直连:无域名或非网页端口"
         }
         let ms = Int(Date().timeIntervalSince(session.startedAt) * 1000)
         ProxyLog.info("SESSION host=\(host) port=\(session.targetPort) exit=\(exit) up=\(session.upBytes) down=\(session.downBytes) ms=\(ms) lane=stack")
@@ -1568,6 +1571,10 @@ final class USForwarder {
                 session.waitingForHost = false
                 if let host = USDNSMap.host(for: usDescription(session.targetIP)) {
                     connectViaGateway(session, host: host)
+                } else if gateway != nil {
+                    // 同上：没域名就按目标 IP 走网关，不直连。
+                    ipTunnel += 1
+                    connectViaGateway(session, host: usDescription(session.targetIP))
                 } else {
                     hostMiss += 1
                     directTcp += 1

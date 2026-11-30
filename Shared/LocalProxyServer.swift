@@ -232,36 +232,6 @@ final class OnceFlag {
     }
 }
 
-/// 网关对「非白名单目标」的态度缓存。
-/// 只要有一条连接被明确拒绝，后面 2 分钟内的同类连接就不再逐条试 5 个网关，
-/// 直接直连并把原因写进日志——否则每条连接都要先耗掉一串握手。
-final class GatewayHealth {
-    static let shared = GatewayHealth()
-    private let lock = NSLock()
-    private var rejectedAt: Date?
-    private var reason = ""
-
-    func noteRejected(_ text: String) {
-        lock.lock()
-        rejectedAt = Date()
-        reason = text
-        lock.unlock()
-    }
-
-    /// 非 nil 表示应跳过网关，值是要写进日志的原因。
-    func skipReason() -> String? {
-        lock.lock()
-        defer { lock.unlock() }
-        guard let at = rejectedAt else { return nil }
-        if Date().timeIntervalSince(at) > 120 {
-            rejectedAt = nil
-            reason = ""
-            return nil
-        }
-        return reason.isEmpty ? "网关不接非白名单目标" : reason
-    }
-}
-
 /// 网关并发登记（v38 起是软限制，不是闸门）。
 /// 旧版按「一次只放行一条」把这里写成单通道，那条结论来自 11-29 的误测；
 /// 2026-11-30 10:00 重测：同一网关并发 1/2/4/8/16/32 条全 200，六网关并行全 200，
@@ -454,21 +424,16 @@ final class ProxySession {
                                         gateway: gateway)
         ruleMatchedGateway = decision.mode == .gateway
         // 全局代理模式：没命中规则的 CONNECT 也交给网关。
-        // 但若刚刚已经确认该网关不接非白名单目标，就不再逐条重试，直接直连并写明原因。
+        // v44 去掉了「一次 503 就 2 分钟内全站直连」的全局熔断：实测同一条 CONNECT 隔几秒就 200，
+        // 熔断只会把本来能免流的连接全推去计费。失败照旧换网关重试，六个都试完才回退直连。
         if decision.mode == .passthrough, isConnect, gatewayForAll, let gateway {
-            let skip = GatewayHealth.shared.skipReason()
-            if let skip {
-                exitReason = skip
-                ProxyLog.info("CONNECT \(destination.host):\(destination.port) → 直连（\(skip)）")
-            } else {
-                decision = RoutingDecision(upstreamHost: destination.host,
-                                           upstreamPort: destination.port,
-                                           template: config.core.https.first,
-                                           deletedHeaderNames: [],
-                                           scheme: .https,
-                                           mode: .gateway,
-                                           gateway: gateway)
-            }
+            decision = RoutingDecision(upstreamHost: destination.host,
+                                       upstreamPort: destination.port,
+                                       template: config.core.https.first,
+                                       deletedHeaderNames: [],
+                                       scheme: .https,
+                                       mode: .gateway,
+                                       gateway: gateway)
         }
 
         // v38：网关并发是软限制（实测单网关 32 条全 200），只登记不拦，不会再因为「通道被占」直连。
@@ -520,10 +485,7 @@ final class ProxySession {
                 GatewaySlot.shared.release(id)
                 holdsGatewaySlot = false
             }
-            // 只有「本来不该走网关」的连接才说明网关不接外站；云盘域名失败是另一回事。
-            if !ruleMatchedGateway {
-                GatewayHealth.shared.noteRejected(reason)
-            }
+            // v44：不再把一次失败记成「网关不接外站」的全局标记，失败只影响这一条连接。
             onGatewayFailure()
             ProxyLog.error("\(gateway.name) 的 \(candidates.count) 个网关都连不上（\(reason)），回退直连 \(self.realHost):\(self.realPort)")
             connectPassthrough(head: head)

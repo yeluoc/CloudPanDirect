@@ -12,11 +12,13 @@ struct ContentView: View {
     /// 导出的诊断文件（非空时弹系统分享面板）。
     @State private var exportFile: ExportFile?
     @State private var exportStatus: String?
+    /// 顶部日志默认折叠，需要时才展开。
+    @State private var showingTrafficLog = false
 
     var body: some View {
         NavigationStack {
             List {
-                Section {
+                DisclosureGroup(isExpanded: $showingTrafficLog) {
                     if trafficLines.isEmpty {
                         Text(controller.scope == .all
                              ? "全局代理已开启，但还没有流量经过。用 Safari 随便开个网页，这里会逐条出现：哪个站点 → 走了哪个网关、花了多少毫秒。"
@@ -30,18 +32,23 @@ struct ContentView: View {
                                 .textSelection(.enabled)
                         }
                     }
-                } header: {
                     HStack {
-                        Text(controller.scope == .all ? "全局代理日志（最近 30 条）" : "代理日志（最近 30 条）")
-                        Spacer()
                         Button("刷新") { refreshTrafficLog() }
                             .font(.caption)
                         Button("清空") {
                             ProxyLog.clearFile()
                             controller.refreshSystemProxy()
-                    refreshTrafficLog()
+                            refreshTrafficLog()
                         }
                         .font(.caption)
+                    }
+                } label: {
+                    HStack {
+                        Text(controller.scope == .all ? "全局代理日志（最近 30 条）" : "代理日志（最近 30 条）")
+                        Spacer()
+                        Text(showingTrafficLog ? "收起" : "展开")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
                     }
                 }
 

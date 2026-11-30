@@ -1229,12 +1229,23 @@ final class USForwarder {
         let buffered = Array(session.pendingToUpstream.joined().prefix(8192))
         if let host = USHostSniffer.host(from: buffered, port: session.targetPort) {
             session.waitingForHost = false
+            // v47：证书/App Store 校验域名一律直连，别送网关（送了会被拒，系统随后报「需要互联网连接」）。
+            if GatewayPolicy.shouldBypass(host) {
+                directTcp += 1
+                connectDirect(session)
+                return
+            }
             connectViaGateway(session, host: host)
             return
         }
         if buffered.count >= 8192 || session.sniffTries >= 24 {
             session.waitingForHost = false
             if let host = USDNSMap.host(for: usDescription(session.targetIP)) {
+                if GatewayPolicy.shouldBypass(host) {
+                    directTcp += 1
+                    connectDirect(session)
+                    return
+                }
                 connectViaGateway(session, host: host)
                 return
             }
@@ -1573,7 +1584,12 @@ final class USForwarder {
             if session.waitingForHost, now > session.hostDeadline {
                 session.waitingForHost = false
                 if let host = USDNSMap.host(for: usDescription(session.targetIP)) {
-                    connectViaGateway(session, host: host)
+                    if GatewayPolicy.shouldBypass(host) {
+                        directTcp += 1
+                        connectDirect(session)
+                    } else {
+                        connectViaGateway(session, host: host)
+                    }
                 } else if gateway != nil {
                     // 同上：没域名就按目标 IP 走网关，不直连。
                     ipTunnel += 1

@@ -427,6 +427,17 @@ final class ProxySession {
                                         config: config,
                                         gateway: gateway)
         ruleMatchedGateway = decision.mode == .gateway
+        // v47：Apple 校验类域名一律直连——隧道开着时把它们送去网关会被按非白名单拒绝，
+        // 系统随即报「需要互联网连接以验证是否信任开发者」，App 直接打不开。
+        if GatewayPolicy.shouldBypass(destination.host), decision.mode == .gateway {
+            ProxyLog.info("\(isConnect ? "CONNECT" : head.method) \(destination.host):\(destination.port) → 直连（系统校验域名不走免流）")
+            decision = RoutingDecision(upstreamHost: destination.host,
+                                       upstreamPort: destination.port,
+                                       template: config.core.https.first,
+                                       deletedHeaderNames: [],
+                                       scheme: .https,
+                                       mode: .passthrough)
+        }
         // 全局代理模式：没命中规则的 CONNECT 也交给网关。
         // v44 去掉了「一次 503 就 2 分钟内全站直连」的全局熔断：实测同一条 CONNECT 隔几秒就 200，
         // 熔断只会把本来能免流的连接全推去计费。失败照旧换网关重试，六个都试完才回退直连。

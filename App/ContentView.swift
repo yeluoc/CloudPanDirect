@@ -14,10 +14,6 @@ struct ContentView: View {
     @State private var exportStatus: String?
     /// 顶部日志默认折叠，需要时才展开。
     @State private var showingTrafficLog = false
-    /// 实时网速悬浮窗：开关 + 拖动位置。
-    @State private var showRateOverlay = FloatingRatePreference.enabled
-    @State private var overlayOffset: CGSize = .zero
-    @State private var overlayDrag: CGSize = .zero
     /// v45：各分区默认收起。
     @State private var showingRules = false
     @State private var showingGateway = false
@@ -225,9 +221,6 @@ struct ContentView: View {
                         Button("刷新诊断") { Task { await controller.refreshDiagnostics() } }
                             .font(.caption)
                         Spacer()
-                        Toggle("网速悬浮窗", isOn: overlayBinding)
-                            .font(.caption)
-                            .fixedSize()
                     }
                     Text("每秒自动刷新，不用再手点；计数只算这条隧道真正转发的字节（上下行都算），断开隧道后归零。")
                         .font(.caption2)
@@ -372,25 +365,6 @@ struct ContentView: View {
                     controller.errorMessage = nil
                 }
             }
-            .overlay(alignment: .topTrailing) {
-                if showRateOverlay {
-                    FloatingRateCard(downloadRate: controller.gatewayRateNow + controller.directRateNow,
-                                     gatewayBytes: gatewayBytes,
-                                     directBytes: directBytes)
-                        .padding(.top, 6)
-                        .offset(x: overlayOffset.width + overlayDrag.width,
-                                y: overlayOffset.height + overlayDrag.height)
-                        .gesture(
-                            DragGesture()
-                                .onChanged { overlayDrag = $0.translation }
-                                .onEnded { value in
-                                    overlayOffset.width += value.translation.width
-                                    overlayOffset.height += value.translation.height
-                                    overlayDrag = .zero
-                                }
-                        )
-                }
-            }
             .task {
                 while !Task.isCancelled {
                     refreshTrafficLog()
@@ -415,16 +389,6 @@ struct ContentView: View {
         let total = gatewayBytes + directBytes
         guard total > 0 else { return "0%" }
         return String(format: "%.1f%%", Double(gatewayBytes) / Double(total) * 100)
-    }
-
-    private var overlayBinding: Binding<Bool> {
-        Binding(
-            get: { showRateOverlay },
-            set: { newValue in
-                showRateOverlay = newValue
-                FloatingRatePreference.enabled = newValue
-            }
-        )
     }
 
     private func metric(title: String, value: String, color: Color) -> some View {
@@ -563,45 +527,6 @@ struct ConfigEditorView: View {
                 if text.isEmpty { text = initialText }
             }
         }
-    }
-}
-
-/// App 内实时网速悬浮窗：下载速率 + 免流/计费累计。iOS 不允许网络扩展画系统级悬浮窗，
-/// 所以它只在 App 界面上浮着，可拖动。
-struct FloatingRateCard: View {
-    let downloadRate: Double
-    let gatewayBytes: Int
-    let directBytes: Int
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 3) {
-            HStack(spacing: 4) {
-                Image(systemName: "speedometer")
-                    .font(.caption2)
-                    .foregroundStyle(.green)
-                Text(TrafficFormat.rate(downloadRate))
-                    .font(.footnote.weight(.semibold))
-                    .foregroundStyle(.green)
-                    .monospacedDigit()
-            }
-            Text("免流 \(TrafficFormat.bytes(gatewayBytes))")
-                .font(.caption2)
-                .foregroundStyle(.secondary)
-                .monospacedDigit()
-            Text("计费 \(TrafficFormat.bytes(directBytes))")
-                .font(.caption2)
-                .foregroundStyle(.orange)
-                .monospacedDigit()
-        }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 8)
-        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .strokeBorder(.quaternary, lineWidth: 0.5)
-        )
-        .shadow(color: .black.opacity(0.15), radius: 8, y: 2)
-        .accessibilityElement(children: .combine)
     }
 }
 

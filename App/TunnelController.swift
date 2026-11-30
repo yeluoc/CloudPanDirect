@@ -922,19 +922,6 @@ enum ProxyAddressModePreference {
     }
 }
 
-/// App 内实时网速悬浮窗的开关（iOS 不允许网络扩展画系统级悬浮窗，只能在 App 里浮）。
-enum FloatingRatePreference {
-    private static let key = "floatingRateEnabled"
-
-    static var enabled: Bool {
-        get {
-            if UserDefaults.standard.object(forKey: key) == nil { return false }
-            return UserDefaults.standard.bool(forKey: key)
-        }
-        set { UserDefaults.standard.set(newValue, forKey: key) }
-    }
-}
-
 enum GatewayPreference {
     private static let key = TunnelConstants.gatewayEnabledKey
 

@@ -102,6 +102,34 @@ public struct GatewayPolicy: Codable, Equatable {
         return list[index]
     }
 
+    /// 这些域名永不进网关，一律直连：iOS 校验开发者证书、App Store 与系统服务都靠它们。
+    /// 隧道开着时若把 `ocsp.apple.com` 也送去免流网关，网关按非白名单拒绝（4xx/5xx），
+    /// 系统随后弹「需要互联网连接以验证是否信任开发者」——App 直接打不开，这是首装进不去的一条真实路径。
+    public static let bypassSuffixes: [String] = [
+        "ocsp.apple.com",
+        "ocsp2.apple.com",
+        "crl.apple.com",
+        "gs.apple.com",
+        "ppq.apple.com",
+        "aaplimg.com",
+        "appldnld.apple.com",
+        "iosapps.itunes.apple.com",
+        "xp.apple.com",
+        "mesu.apple.com",
+        "gdmf.apple.com",
+        "albert.apple.com",
+        "humb.apple.com",
+        "configuration.apple.com",
+        "ocsp.apple.com.cn"
+    ]
+
+    /// 目标是否必须直连（忽略大小写，带子域匹配）。
+    public static func shouldBypass(_ host: String) -> Bool {
+        let lower = host.lowercased()
+        guard !lower.isEmpty else { return false }
+        return bypassSuffixes.contains { lower == $0 || lower.hasSuffix("." + $0) }
+    }
+
     /// 取自 Mihomo X v1.9.82 `data/proxies/云盘直连.yaml`（联通云盘免流）。
     public static let cloudPanDirect = GatewayPolicy(
         name: "云盘直连",

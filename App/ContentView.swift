@@ -29,6 +29,8 @@ struct ContentView: View {
     @State private var showingPanGateway = false
     @State private var showingShoutingGateway = false
     @State private var shoutingVariant: Int = ProfileStore.load().shoutingVariant
+    @State private var draftSuffixA: String = ProfileStore.load().shoutingSuffixA
+    @State private var draftSuffixB: String = ProfileStore.load().shoutingSuffixB
     @State private var editingKind: ProxyProfileKind = .pan
     @State private var gatewaySaveNote: String?
 
@@ -70,22 +72,6 @@ struct ContentView: View {
                 }
 
                 Section("状态") {
-                    HStack(spacing: 12) {
-                        Circle()
-                            .fill(controller.isActive ? Color.green : Color.secondary.opacity(0.4))
-                            .frame(width: 10, height: 10)
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(controller.statusText)
-                                .font(.headline)
-                            Text(controller.config.note.isEmpty ? controller.config.name : controller.config.note)
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                        }
-                        Spacer()
-                        if controller.isBusy {
-                            ProgressView()
-                        }
-                    }
                     tunnelRow(.pan)
                     tunnelRow(.shouting)
                 }
@@ -101,18 +87,33 @@ struct ContentView: View {
                 }
 
                 Section("配置") {
-                    Button("编辑云盘配置（svpn.json）") {
+                    Button {
                         editingKind = .pan
                         showingEditor = true
+                    } label: {
+                        HStack {
+                            Text("编辑云盘配置（svpn.json）")
+                            Spacer()
+                            if controller.isActive && profile.kind == .pan {
+                                Image(systemName: "checkmark.circle.fill")
+                                    .foregroundStyle(.green)
+                            }
+                        }
                     }
-                    Button("编辑手厅配置（shouting-svpn.json）") {
+                    Button {
                         editingKind = .shouting
                         showingEditor = true
+                    } label: {
+                        HStack {
+                            Text("编辑手厅配置（shouting-svpn.json）")
+                            Spacer()
+                            if controller.isActive && profile.kind == .shouting {
+                                Image(systemName: "checkmark.circle.fill")
+                                    .foregroundStyle(.green)
+                            }
+                        }
                     }
-                    Button("重新读取配置") {
-                        controller.reloadConfig()
-                    }
-                    Button("查看内置配置") {
+                    Button("当前使用的配置") {
                         showingPreset = true
                     }
                 }
@@ -397,11 +398,22 @@ struct ContentView: View {
             }
         )) {
             VStack(alignment: .leading, spacing: 2) {
-                Text(kind == .pan ? "云盘直连" : "手厅直连")
-                    .font(.headline)
+                HStack(spacing: 8) {
+                    Circle()
+                        .fill(controller.isActive && profile.kind == kind
+                              ? Color.green
+                              : Color.secondary.opacity(0.35))
+                        .frame(width: 9, height: 9)
+                    Text(kind == .pan ? "云盘直连" : "手厅直连")
+                        .font(.headline)
+                    if controller.isBusy && profile.kind == kind {
+                        ProgressView()
+                            .scaleEffect(0.6)
+                    }
+                }
                 Text(kind == .pan
                      ? "配置 svpn.json · 后缀 hydownload.pan.wo.cn · 云盘官方 + 五个联通网关"
-                     : "配置 shouting-svpn.json · 后缀 \(shoutingVariant == 0 ? "pull.free.video.10010.com" : "shoutingtoutiao3.10010.com") · 五个联通网关")
+                     : "配置 shouting-svpn.json · 后缀 \(shoutingVariant == 0 ? shoutingSuffixA : shoutingSuffixB) · 五个联通网关")
                     .font(.caption2)
                     .foregroundStyle(.secondary)
             }
@@ -423,6 +435,40 @@ struct ContentView: View {
         controller.reloadConfig()
         controller.reloadGatewayPolicy()
         await controller.start()
+    }
+
+    /// 提交 A/B 后缀：写进 profile + 把已存的手厅配置里旧后缀替换掉。
+    private func commitSuffixes() {
+        let a = draftSuffixA.trimmingCharacters(in: .whitespacesAndNewlines)
+        let b = draftSuffixB.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !a.isEmpty, !b.isEmpty else {
+            gatewaySaveNote = "后缀不能为空"
+            return
+        }
+        let oldA = shoutingSuffixA
+        let oldB = shoutingSuffixB
+        guard a != oldA || b != oldB else {
+            gatewaySaveNote = "后缀没变，不用保存"
+            return
+        }
+        shoutingSuffixA = a
+        shoutingSuffixB = b
+        draftSuffixA = a
+        draftSuffixB = b
+        var next = profile
+        next.kind = profile.kind
+        next.shoutingVariant = shoutingVariant
+        next.shoutingSuffixA = a
+        next.shoutingSuffixB = b
+        ProfileStore.save(next)
+        profile = next
+
+        var notes: [String] = []
+        if a != oldA, let error = controller.syncShoutingSuffix(from: oldA, to: a) { notes.append(error) }
+        if b != oldB, let error = controller.syncShoutingSuffix(from: oldB, to: b) { notes.append(error) }
+        gatewaySaveNote = notes.isEmpty
+            ? "手厅后缀已更新，手厅配置里跟着改了（回上面「当前使用的配置」可见）；重连手厅隧道后生效"
+            : notes.joined(separator: "；")
     }
 
     private func saveShoutingVariant(_ variant: Int) {
@@ -540,12 +586,37 @@ struct ContentView: View {
             }
             .onDelete { offsets in rows.wrappedValue.remove(atOffsets: offsets) }
             if kind == .shouting {
-                Picker("手厅白名单后缀", selection: Binding(get: { shoutingVariant },
-                                                     set: { saveShoutingVariant($0) })) {
-                    Text("A · pull.free.video.10010.com").tag(0)
-                    Text("B · shoutingtoutiao3.10010.com").tag(1)
+                Picker("用哪套后缀", selection: Binding(get: { shoutingVariant },
+                                                  set: { saveShoutingVariant($0) })) {
+                    Text("A").tag(0)
+                    Text("B").tag(1)
                 }
                 .pickerStyle(.segmented)
+                HStack(spacing: 6) {
+                    Text("A")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .frame(width: 14)
+                    TextField("A 后缀", text: $draftSuffixA)
+                        .font(.system(.caption2, design: .monospaced))
+                        .autocorrectionDisabled()
+                        .textInputAutocapitalization(.never)
+                }
+                HStack(spacing: 6) {
+                    Text("B")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .frame(width: 14)
+                    TextField("B 后缀", text: $draftSuffixB)
+                        .font(.system(.caption2, design: .monospaced))
+                        .autocorrectionDisabled()
+                        .textInputAutocapitalization(.never)
+                }
+                Button("保存手厅后缀") { commitSuffixes() }
+                    .font(.caption)
+                Text("后缀就是 CONNECT 里 `@` 后面那段白名单域名。改完点保存，会一起写进手厅配置的 https 模板，「当前使用的配置」里能看到。")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
             }
             HStack(spacing: 12) {
                 Button("添加网关") {
@@ -710,18 +781,35 @@ struct PresetConfigView: View {
     @Environment(\.dismiss) private var dismiss
     @State private var exportFile: ExportFile?
 
-    private var text: String { ProfileYAML.text(for: profile) }
+    private var text: String { ConfigStore.rawJSON(for: profile) }
+
+    private var summary: String {
+        let gatewayCount = ConfigStore.loadGateway(profile)?.servers.count ?? 0
+        let suffix = profile.kind == .pan ? "hydownload.pan.wo.cn" : profile.shoutingSuffix
+        return [
+            "方案：\(profile.title)",
+            "配置文件：\(profile.kind.configFileName)",
+            "白名单后缀：\(suffix)",
+            "网关：\(gatewayCount) 个"
+        ].joined(separator: "\n")
+    }
 
     var body: some View {
         NavigationStack {
             ScrollView {
-                Text(text)
-                    .font(.system(.caption, design: .monospaced))
-                    .textSelection(.enabled)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding()
+                VStack(alignment: .leading, spacing: 10) {
+                    Text(summary)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    Text(text)
+                        .font(.system(.caption, design: .monospaced))
+                        .textSelection(.enabled)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .padding()
             }
-            .navigationTitle("\(profile.title) 配置原文")
+            .navigationTitle("当前使用的配置")
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("关闭") { dismiss() }
@@ -729,7 +817,7 @@ struct PresetConfigView: View {
                 ToolbarItem(placement: .confirmationAction) {
                     Button("导出") {
                         let url = FileManager.default.temporaryDirectory
-                            .appendingPathComponent("\(profile.title).yaml")
+                            .appendingPathComponent("\(profile.kind.configFileName)")
                         try? text.write(to: url, atomically: true, encoding: .utf8)
                         exportFile = ExportFile(url: url)
                     }

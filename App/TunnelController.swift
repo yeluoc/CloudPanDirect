@@ -307,6 +307,26 @@ final class TunnelController: ObservableObject {
         return error
     }
 
+    /// 改了手厅白名单后缀后，把已存的手厅配置里的旧后缀一起换掉（配置里跟着体现）。
+    func syncShoutingSuffix(from old: String, to new: String) -> String? {
+        guard !old.isEmpty, !new.isEmpty, old != new else { return nil }
+        let current = ProfileStore.load()
+        let profile = ProxyProfile(kind: .shouting,
+                                   shoutingVariant: current.shoutingVariant,
+                                   shoutingSuffixA: current.shoutingSuffixA,
+                                   shoutingSuffixB: current.shoutingSuffixB)
+        let text = ConfigStore.rawJSON(for: profile)
+        guard text.contains(old) else { return nil }
+        let updated = text.replacingOccurrences(of: old, with: new)
+        switch ConfigStore.saveRawJSON(updated, for: profile) {
+        case .success:
+            if current.kind == .shouting { config = ConfigStore.load() }
+            return nil
+        case .failure(let error):
+            return error.errorDescription ?? "手厅配置写入失败"
+        }
+    }
+
     /// 单个网关测延迟：TCP 连上 + CONNECT 握手完成的时间，口径与「直连测试」一致，不经隧道。
     func measureGateway(host: String, port: Int) async {
         let trimmed = host.trimmingCharacters(in: .whitespaces)

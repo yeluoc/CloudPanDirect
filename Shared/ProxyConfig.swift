@@ -136,23 +136,18 @@ public struct GatewayPolicy: Codable, Equatable {
         ]
     )
 
-    /// 取自 Mihomo X v1.9.82 `data/proxies/手厅直连A.yaml`：网关 IP 与云盘那套一模一样，
-    /// 差别只在 `@` 后缀（`pull.free.video.10010.com`），所以网关列表不重复维护一份。
-    public static let shoutingDirectA = GatewayPolicy(
-        name: "手厅直连A",
-        note: "Mihomo X 手厅直连A · 后缀 pull.free.video.10010.com",
-        pathHost: "pull.free.video.10010.com",
-        delHost: true,
-        servers: shoutingGateways
-    )
+    /// 手厅直连：网关 IP 与云盘那套一模一样（Mihomo X v1.9.82 原样），
+    /// 差别只在 `@` 后面的白名单后缀，所以按后缀现造，App 里可以把后缀改成自己的。
+    public static func shoutingDirect(suffix: String, name: String) -> GatewayPolicy {
+        GatewayPolicy(name: name,
+                      note: "手厅直连 · 后缀 \(suffix)",
+                      pathHost: suffix,
+                      delHost: true,
+                      servers: shoutingGateways)
+    }
 
-    public static let shoutingDirectB = GatewayPolicy(
-        name: "手厅直连B",
-        note: "Mihomo X 手厅直连B · 后缀 shoutingtoutiao3.10010.com",
-        pathHost: "shoutingtoutiao3.10010.com",
-        delHost: true,
-        servers: shoutingGateways
-    )
+    public static let shoutingDirectA = shoutingDirect(suffix: ProxyProfile.defaultSuffixA, name: "手厅直连A")
+    public static let shoutingDirectB = shoutingDirect(suffix: ProxyProfile.defaultSuffixB, name: "手厅直连B")
 
     /// 手厅直连（A/B 共用）的五个联通网关，与云盘直连同 IP、同 443 端口。
     public static let shoutingGateways: [GatewayEndpoint] = [
@@ -198,21 +193,56 @@ public enum ProxyProfileKind: String, Codable, CaseIterable {
 }
 
 public struct ProxyProfile: Codable, Equatable {
-    public var kind: ProxyProfileKind
-    /// 手厅直连的两套白名单后缀（0=A、1=B）；云盘忽略。
-    public var shoutingVariant: Int
 
-    public init(kind: ProxyProfileKind = .pan, shoutingVariant: Int = 0) {
+    /// 手厅两套白名单后缀的默认值（取自 Mihomo X `手厅直连A/B.yaml`），App 里可改。
+    public static let defaultSuffixA = "pull.free.video.10010.com"
+    public static let defaultSuffixB = "shoutingtoutiao3.10010.com"
+
+    public var kind: ProxyProfileKind
+    /// 手厅直连当前用哪一套后缀（0=A、1=B）；云盘忽略。
+    public var shoutingVariant: Int
+    /// 手厅 A/B 两套后缀，可编辑；改完会同步写进手厅配置的 https 模板。
+    public var shoutingSuffixA: String
+    public var shoutingSuffixB: String
+
+    public init(kind: ProxyProfileKind = .pan,
+                shoutingVariant: Int = 0,
+                shoutingSuffixA: String = ProxyProfile.defaultSuffixA,
+                shoutingSuffixB: String = ProxyProfile.defaultSuffixB) {
         self.kind = kind
         self.shoutingVariant = shoutingVariant
+        self.shoutingSuffixA = shoutingSuffixA
+        self.shoutingSuffixB = shoutingSuffixB
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case kind, shoutingVariant, shoutingSuffixA, shoutingSuffixB
+    }
+
+    /// 老版本只存了 kind/variant，缺字段时给默认值，不整份解码失败。
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        kind = (try? container.decode(ProxyProfileKind.self, forKey: .kind)) ?? .pan
+        shoutingVariant = (try? container.decode(Int.self, forKey: .shoutingVariant)) ?? 0
+        let a = (try? container.decode(String.self, forKey: .shoutingSuffixA)) ?? ""
+        let b = (try? container.decode(String.self, forKey: .shoutingSuffixB)) ?? ""
+        shoutingSuffixA = a.isEmpty ? ProxyProfile.defaultSuffixA : a
+        shoutingSuffixB = b.isEmpty ? ProxyProfile.defaultSuffixB : b
     }
 
     public var title: String { kind.title }
 
+    /// 当前选中的手厅后缀。
+    public var shoutingSuffix: String {
+        shoutingVariant == 1 ? shoutingSuffixB : shoutingSuffixA
+    }
+
     public var defaultPolicy: GatewayPolicy {
         switch kind {
         case .pan: return .cloudPanDirect
-        case .shouting: return .shoutingDirect(variant: shoutingVariant)
+        case .shouting:
+            return .shoutingDirect(suffix: shoutingSuffix,
+                                   name: "手厅直连\(shoutingVariant == 1 ? "B" : "A")")
         }
     }
 }
@@ -558,6 +588,16 @@ public extension ProxyConfig {
             )
         )
     )
+
+    /// 手厅直连的默认配置：结构照 `svpn.json`，把 https 模板里的白名单后缀换成手厅的。
+    static func shouting(suffix: String) -> ProxyConfig {
+        var config = ProxyConfig.fallback
+        config.name = "联通手厅直连"
+        config.note = "手厅直连 · 后缀 \(suffix)"
+        config.core.https.ip = ""
+        config.core.https.first = "[M] [H]@\(suffix) [V]\r\n"
+        return config
+    }
 
     /// 把逗号分隔的请求头名拆成集合，忽略空白与空项。
     static func headerNames(from list: String) -> Set<String> {

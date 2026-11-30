@@ -80,6 +80,10 @@ public enum ConfigStore {
         if let url = configURL(profile), let config = load(from: url), config.validationIssues().isEmpty {
             return config
         }
+        // 手厅没存过自己的配置时，用按它后缀现造的那份，别拿云盘的 svpn.json 顶。
+        if profile.kind == .shouting {
+            return defaultConfig(for: profile)
+        }
         if let url = bundle.url(forResource: "svpn", withExtension: "json"),
            let config = load(from: url),
            config.validationIssues().isEmpty {
@@ -141,10 +145,26 @@ public enum ConfigStore {
         }
     }
 
+    /// 当前方案在没有自定义文件时的默认配置（手厅按它的后缀现造）。
+    public static func defaultConfig(for profile: ProxyProfile) -> ProxyConfig {
+        switch profile.kind {
+        case .pan: return .fallback
+        case .shouting: return .shouting(suffix: profile.shoutingSuffix)
+        }
+    }
+
     /// 原始 JSON 文本，供 App 内的配置编辑器展示。
     public static func rawJSON(bundle: Bundle = .main, for profile: ProxyProfile = ProfileStore.load()) -> String {
         if let url = configURL(profile), let text = try? String(contentsOf: url, encoding: .utf8) {
             return text
+        }
+        if profile.kind == .shouting {
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.prettyPrinted, .withoutEscapingSlashes]
+            if let data = try? encoder.encode(defaultConfig(for: profile)),
+               let text = String(data: data, encoding: .utf8) {
+                return text
+            }
         }
         if let url = bundle.url(forResource: "svpn", withExtension: "json"),
            let text = try? String(contentsOf: url, encoding: .utf8) {

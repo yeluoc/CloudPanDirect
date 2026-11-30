@@ -389,3 +389,57 @@ public extension ProxyConfig {
         }
     }
 }
+
+/// 流量计量：分「走网关（免流）」与「没走网关（计费）」两条账，再按来源拆成代理路径与用户态栈。
+/// 计数发生在真正转发字节的地方，所以它就是「这条隧道自己转了多少流量」，不含系统其它进程。
+public final class TrafficMeter {
+    public static let shared = TrafficMeter()
+
+    public enum Lane { case proxy, stack }
+
+    private let lock = NSLock()
+    private var proxyGatewayBytes = 0
+    private var proxyDirectBytes = 0
+    private var stackGatewayBytes = 0
+    private var stackDirectBytes = 0
+    private var since = Date()
+
+    public func add(_ bytes: Int, gateway: Bool, lane: Lane) {
+        guard bytes > 0 else { return }
+        lock.lock(); defer { lock.unlock() }
+        switch (lane, gateway) {
+        case (.proxy, true): proxyGatewayBytes += bytes
+        case (.proxy, false): proxyDirectBytes += bytes
+        case (.stack, true): stackGatewayBytes += bytes
+        case (.stack, false): stackDirectBytes += bytes
+        }
+    }
+
+    public var gatewayBytes: Int { lock.lock(); defer { lock.unlock() }; return proxyGatewayBytes + stackGatewayBytes }
+    public var directBytes: Int { lock.lock(); defer { lock.unlock() }; return proxyDirectBytes + stackDirectBytes }
+    public var proxyGateway: Int { lock.lock(); defer { lock.unlock() }; return proxyGatewayBytes }
+    public var stackGateway: Int { lock.lock(); defer { lock.unlock() }; return stackGatewayBytes }
+    public var startedAt: Date { lock.lock(); defer { lock.unlock() }; return since }
+
+    public func reset() {
+        lock.lock(); defer { lock.unlock() }
+        proxyGatewayBytes = 0
+        proxyDirectBytes = 0
+        stackGatewayBytes = 0
+        stackDirectBytes = 0
+        since = Date()
+    }
+}
+
+/// 字节数转人话。
+public enum TrafficFormat {
+    public static func bytes(_ value: Int) -> String {
+        guard value > 0 else { return "0 B" }
+        let d = Double(value)
+        if value < 1024 { return "\(value) B" }
+        if d < 1024 * 1024 { return String(format: "%.1f KB", d / 1024) }
+        if d < 1024 * 1024 * 1024 { return String(format: "%.1f MB", d / 1024 / 1024) }
+        return String(format: "%.2f GB", d / 1024 / 1024 / 1024)
+    }
+}
+

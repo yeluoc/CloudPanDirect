@@ -1,6 +1,7 @@
 import AVFoundation
 import AVKit
 import CFNetwork
+import CoreText
 import Foundation
 import Network
 import NetworkExtension
@@ -1217,42 +1218,12 @@ final class NetSpeedPiP: NSObject {
     }
 
     private func renderFrame() {
-        let width = 320
-        let height = 180
-        // v71：黑块的原因是把 UIKit 文字画在「已翻转」的位图上下文里，文字落到了可视区外，
-        // 只剩我们自己填的黑底。现在先用 UIGraphicsImageRenderer 在标准 UIKit 坐标里把整帧画成 UIImage，
-        // 再翻一次坐标系把 CGImage 贴进 CVPixelBuffer —— 只翻一次，位置就对了。
-        let format = UIGraphicsImageRendererFormat.default()
-        format.scale = 1
-        format.opaque = true
-        let renderer = UIGraphicsImageRenderer(size: CGSize(width: width, height: height), format: format)
-        let image = renderer.image { rendererContext in
-            UIColor.black.setFill()
-            rendererContext.fill(CGRect(x: 0, y: 0, width: width, height: height))
-            let paragraph = NSMutableParagraphStyle()
-            paragraph.alignment = .center
-            let gatewayAttributes: [NSAttributedString.Key: Any] = [
-                .font: UIFont.monospacedDigitSystemFont(ofSize: 24, weight: .semibold),
-                .foregroundColor: UIColor(red: 0.35, green: 0.92, blue: 0.55, alpha: 1),
-                .paragraphStyle: paragraph
-            ]
-            let directAttributes: [NSAttributedString.Key: Any] = [
-                .font: UIFont.monospacedDigitSystemFont(ofSize: 20, weight: .medium),
-                .foregroundColor: UIColor(red: 1.0, green: 0.66, blue: 0.30, alpha: 1),
-                .paragraphStyle: paragraph
-            ]
-            (lines.gateway as NSString).draw(in: CGRect(x: 0, y: 42, width: CGFloat(width), height: 32),
-                                             withAttributes: gatewayAttributes)
-            (lines.direct as NSString).draw(in: CGRect(x: 0, y: 96, width: CGFloat(width), height: 30),
-                                            withAttributes: directAttributes)
-        }
-        guard let cgImage = image.cgImage else {
-            ProxyLog.error("画中画：UIImage 取不到 cgImage，本帧跳过")
-            return
-        }
+        // v74：帧尺寸收到 240×72（10:3）。画中画窗口大小由视频尺寸决定，320×180 出来的框太大；
+        // 文字改用 Core Text 直接画进 CGContext —— 之前在 UIKit 与 CGContext 两套坐标系之间翻转，
+        // 结果整帧 180° 倒过来（用户截图）。Core Text 与 CGContext 同一套左下原点，不翻转就是正的。
+        let width = 240
+        let height = 72
         var buffer: CVPixelBuffer?
-        // v73：必须带 IOSurface 属性。普通 CVPixelBuffer 没有 IOSurface 后备存储时，
-        // AVSampleBufferDisplayLayer 会静默拒收，层一直 idle、画面全黑。
         let attributes: [CFString: Any] = [
             kCVPixelBufferCGImageCompatibilityKey: true,
             kCVPixelBufferCGBitmapContextCompatibilityKey: true,
@@ -1276,10 +1247,36 @@ final class NetSpeedPiP: NSObject {
                                       bitmapInfo: info) else { return }
         context.setFillColor(UIColor.black.cgColor)
         context.fill(CGRect(x: 0, y: 0, width: CGFloat(width), height: CGFloat(height)))
-        context.translateBy(x: 0, y: CGFloat(height))
-        context.scaleBy(x: 1, y: -1)
-        context.draw(cgImage, in: CGRect(x: 0, y: 0, width: CGFloat(width), height: CGFloat(height)))
+        drawText(lines.gateway,
+                 in: context,
+                 width: CGFloat(width),
+                 fontSize: 16,
+                 baseline: 46,
+                 color: UIColor(red: 0.35, green: 0.92, blue: 0.55, alpha: 1))
+        drawText(lines.direct,
+                 in: context,
+                 width: CGFloat(width),
+                 fontSize: 13,
+                 baseline: 16,
+                 color: UIColor(red: 1.0, green: 0.66, blue: 0.30, alpha: 1))
         enqueue(pixelBuffer)
+    }
+
+    /// 用 Core Text 画一行居中文字：坐标与 CGContext 一致（左下原点），不需要任何翻转。
+    private func drawText(_ text: String, in context: CGContext, width: CGFloat,
+                          fontSize: CGFloat, baseline: CGFloat, color: UIColor) {
+        let font = CTFontCreateWithName("Menlo-Bold" as CFString, fontSize, nil)
+        let attributes: [CFString: Any] = [
+            kCTFontAttributeName: font,
+            kCTForegroundColorAttributeName: color.cgColor
+        ]
+        guard let attributed = CFAttributedStringCreate(kCFAllocatorDefault,
+                                                       text as CFString,
+                                                       attributes as CFDictionary) else { return }
+        let line = CTLineCreateWithAttributedString(attributed)
+        let bounds = CTLineGetBoundsWithOptions(line, .useOpticalBounds)
+        context.textPosition = CGPoint(x: (width - bounds.width) / 2, y: baseline)
+        CTLineDraw(line, context)
     }
 
     private func enqueue(_ pixelBuffer: CVPixelBuffer) {

@@ -180,7 +180,7 @@ struct ContentView: View {
                     // 系统才取得到完整画面；v71 把它塞进 2×2 的视图里，浮窗就只剩黑底。
                     HStack(spacing: 10) {
                         PiPAnchorView()
-                            .frame(width: 96, height: 54)
+                            .frame(width: 120, height: 24)
                             .clipShape(RoundedRectangle(cornerRadius: 8))
                             .overlay(
                                 RoundedRectangle(cornerRadius: 8)
@@ -188,7 +188,7 @@ struct ContentView: View {
                             )
                         VStack(alignment: .leading, spacing: 2) {
                             Text("浮窗画面预览").font(.caption)
-                            Text("开关打开后，这 96×54 的小块会原样浮到所有 App 之上；放小是为了不挡界面。")
+                            Text("开关打开后，这块 5:1 的小条会原样浮到所有 App 之上；系统固定按视频比例给窗口，App 改不了尺寸，你可以在浮窗上双击或拖边角调整。")
                                 .font(.caption2)
                                 .foregroundStyle(.secondary)
                         }
@@ -1109,7 +1109,7 @@ final class PiPLayerHostView: UIView {
 struct PiPAnchorView: UIViewRepresentable {
 
     func makeUIView(context: Context) -> PiPLayerHostView {
-        let view = PiPLayerHostView(frame: CGRect(x: 0, y: 0, width: 96, height: 54))
+        let view = PiPLayerHostView(frame: CGRect(x: 0, y: 0, width: 120, height: 24))
         view.backgroundColor = .black
         view.isUserInteractionEnabled = false
         view.clipsToBounds = false

@@ -1218,11 +1218,10 @@ final class NetSpeedPiP: NSObject {
     }
 
     private func renderFrame() {
-        // v74：帧尺寸收到 240×72（10:3）。画中画窗口大小由视频尺寸决定，320×180 出来的框太大；
-        // 文字改用 Core Text 直接画进 CGContext —— 之前在 UIKit 与 CGContext 两套坐标系之间翻转，
-        // 结果整帧 180° 倒过来（用户截图）。Core Text 与 CGContext 同一套左下原点，不翻转就是正的。
-        let width = 240
-        let height = 72
+        // v75：帧尺寸再压到 300×60（5:1）。画中画窗口大小由系统按视频比例给，
+        // 比例越扁、高度越小（宽度有系统下限，改不动）；240×72 出来的条还是偏高。
+        let width = 300
+        let height = 60
         var buffer: CVPixelBuffer?
         let attributes: [CFString: Any] = [
             kCVPixelBufferCGImageCompatibilityKey: true,
@@ -1250,14 +1249,14 @@ final class NetSpeedPiP: NSObject {
         drawText(lines.gateway,
                  in: context,
                  width: CGFloat(width),
-                 fontSize: 16,
-                 baseline: 46,
+                 fontSize: 17,
+                 baseline: 38,
                  color: UIColor(red: 0.35, green: 0.92, blue: 0.55, alpha: 1))
         drawText(lines.direct,
                  in: context,
                  width: CGFloat(width),
-                 fontSize: 13,
-                 baseline: 16,
+                 fontSize: 14,
+                 baseline: 11,
                  color: UIColor(red: 1.0, green: 0.66, blue: 0.30, alpha: 1))
         enqueue(pixelBuffer)
     }

@@ -176,7 +176,6 @@ struct ContentView: View {
                         }))
                         .labelsHidden()
                     }
-                    PiPAnchorView().frame(width: 1, height: 1)
                     if let d = controller.diagnostics {
                         HStack(alignment: .top) {
                             VStack(alignment: .leading, spacing: 2) {
@@ -389,6 +388,12 @@ struct ContentView: View {
                         }
                     }
                 )
+            }
+            // v70：画中画的锚点挂在 List 的 overlay 上，滚动/折叠都不会被回收。
+            .overlay(alignment: .topLeading) {
+                PiPAnchorView()
+                    .frame(width: 2, height: 2)
+                    .allowsHitTesting(false)
             }
             .sheet(item: $exportFile) { file in
                 ShareSheet(items: [file.url])
@@ -1078,13 +1083,15 @@ struct LiveLogView: View {
     }
 }
 
-/// v69：画中画的锚点视图。必须真的挂在视图层级里（1×1 就够），系统才知道浮窗从哪“升空”。
+/// v70：画中画的锚点视图。必须真的常驻在视图层级里（2×2 就够），
+/// 显示层 `AVSampleBufferDisplayLayer` 就挂在这个视图上，系统据此把浮窗“升空”。
 struct PiPAnchorView: UIViewRepresentable {
 
     func makeUIView(context: Context) -> UIView {
-        let view = UIView(frame: CGRect(x: 0, y: 0, width: 1, height: 1))
+        let view = UIView(frame: CGRect(x: 0, y: 0, width: 2, height: 2))
         view.backgroundColor = .clear
         view.isUserInteractionEnabled = false
+        view.clipsToBounds = true
         NetSpeedPiP.shared.attach(view)
         return view
     }

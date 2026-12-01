@@ -1064,116 +1064,233 @@ struct HostStat {
 }
 
 
-// MARK: - 网速悬浮窗（画中画，v69）
+// MARK: - 网速悬浮窗（画中画，v70）
 
-/// App 外的网速浮窗。走「视频通话画中画」这条官方通道：不用真放视频，
-/// 只要有一个在视图层级里的锚点视图 + 一份活跃的音频会话，系统就允许把这块内容
-/// 浮在所有 App 之上，可拖动、可缩放、能后台常驻。数字由采样循环每秒推进来。
+/// App 外的网速浮窗。v69 走「视频通话画中画」，在没有真实通话的 App 里系统直接不理
+/// `startPictureInPicture()`（用户反馈「没反应」，日志里连一行都没有）；v70 换成
+/// 「sample buffer 画中画」这条常规通道：我们自己往 `AVSampleBufferDisplayLayer` 喂帧，
+/// 每秒一帧就够，系统把它当成一个正在播放的流，浮窗就能升空。
+/// 每个阶段都写日志（支持/锚点/首帧/possible/启动/失败），下次一看诊断就知道卡在哪。
 @MainActor
 final class NetSpeedPiP: NSObject {
 
     static let shared = NetSpeedPiP()
 
+    private let layer = AVSampleBufferDisplayLayer()
     private var controller: AVPictureInPictureController?
+    private var timer: Timer?
     private weak var anchor: UIView?
-    private var content: NetSpeedPiPView?
-    private(set) var isRunning = false
+    private var lines: (gateway: String, direct: String) = ("免流 —", "计费 —")
+    private(set) var isActive = false
+    private var wantRunning = false
+    private var lastPossible = false
 
     var isSupported: Bool { AVPictureInPictureController.isPictureInPictureSupported() }
 
-    /// 锚点：随便一个挂在层级里的视图（1×1 就够），系统据此知道浮窗从哪里升空。
-    func attach(_ view: UIView) { anchor = view }
+    /// 锚点：一个常驻在层级里的视图（2×2 就够），显示层挂在它身上。
+    func attach(_ view: UIView) {
+        anchor = view
+        guard layer.superlayer == nil else { return }
+        layer.frame = CGRect(x: 0, y: 0, width: 2, height: 2)
+        layer.videoGravity = .resize
+        view.layer.addSublayer(layer)
+    }
 
     @discardableResult
     func start() -> Bool {
-        guard isSupported, let anchor, anchor.window != nil else { return false }
-        let session = AVAudioSession.sharedInstance()
-        try? session.setCategory(.playback, mode: .moviePlayback, options: [.mixWithOthers])
-        try? session.setActive(true)
-        if controller == nil {
-            let viewController = NetSpeedPiPView()
-            content = viewController
-            let source = AVPictureInPictureController.ContentSource(
-                activeVideoCallSourceView: anchor,
-                contentViewController: viewController)
-            let made = AVPictureInPictureController(contentSource: source)
-            made.delegate = self
-            controller = made
+        guard isSupported else {
+            ProxyLog.error("画中画：本机不支持（isPictureInPictureSupported=false）")
+            return false
         }
-        controller?.startPictureInPicture()
-        isRunning = true
+        guard let anchor, anchor.window != nil else {
+            ProxyLog.error("画中画：锚点视图还没进窗口层级")
+            return false
+        }
+        wantRunning = true
+        activateAudio()
+        if controller == nil { buildController() }
+        renderFrame()
+        poll()
+        timer?.invalidate()
+        let timer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
+            Task { @MainActor in self?.poll() }
+        }
+        self.timer = timer
+        ProxyLog.info("画中画：已请求（possible=\(controller?.isPictureInPicturePossible ?? false)）")
         return true
     }
 
     func stop() {
+        wantRunning = false
         controller?.stopPictureInPicture()
         controller = nil
-        content = nil
-        isRunning = false
+        timer?.invalidate()
+        timer = nil
+        isActive = false
+        lastPossible = false
+        layer.flush()
         try? AVAudioSession.sharedInstance().setActive(false, options: [.notifyOthersOnDeactivation])
+        ProxyLog.info("画中画：已关闭")
     }
 
-    /// 每秒推进一次：免流速率 / 计费速率 / 免流总量 / 计费总量。
+    /// 每秒由采样循环推进：免流速率 / 计费速率 / 免流总量 / 计费总量。
     func update(gatewayRate: String, directRate: String, gatewayTotal: String, directTotal: String) {
-        guard isRunning else { return }
-        content?.update(gatewayRate: gatewayRate,
-                        directRate: directRate,
-                        gatewayTotal: gatewayTotal,
-                        directTotal: directTotal)
+        lines = ("免流 \(gatewayTotal)  \(gatewayRate)", "计费 \(directTotal)  \(directRate)")
+    }
+
+    // MARK: 内部
+
+    private func activateAudio() {
+        do {
+            let session = AVAudioSession.sharedInstance()
+            try session.setCategory(.playback, mode: .moviePlayback, options: [.mixWithOthers])
+            try session.setActive(true)
+        } catch {
+            ProxyLog.error("画中画：音频会话没起来 \(error.localizedDescription)")
+        }
+    }
+
+    private func buildController() {
+        let source = AVPictureInPictureController.ContentSource(sampleBufferDisplayLayer: layer,
+                                                                playbackDelegate: self)
+        let made = AVPictureInPictureController(contentSource: source)
+        made.delegate = self
+        made.canStartPictureInPictureAutomaticallyFromInline = true
+        controller = made
+    }
+
+    private func poll() {
+        guard wantRunning else { return }
+        renderFrame()
+        guard let controller else { return }
+        let possible = controller.isPictureInPicturePossible
+        if possible != lastPossible {
+            lastPossible = possible
+            ProxyLog.info("画中画：isPictureInPicturePossible=\(possible)")
+        }
+        if possible, !controller.isPictureInPictureActive, !isActive {
+            controller.startPictureInPicture()
+        }
+    }
+
+    private func renderFrame() {
+        let width = 320
+        let height = 96
+        var buffer: CVPixelBuffer?
+        let attributes: [CFString: Any] = [
+            kCVPixelBufferCGImageCompatibilityKey: true,
+            kCVPixelBufferCGBitmapContextCompatibilityKey: true
+        ]
+        guard CVPixelBufferCreate(kCFAllocatorDefault, width, height,
+                                  kCVPixelFormatType_32BGRA,
+                                  attributes as CFDictionary, &buffer) == kCVReturnSuccess,
+              let pixelBuffer = buffer else { return }
+        CVPixelBufferLockBaseAddress(pixelBuffer, [])
+        defer { CVPixelBufferUnlockBaseAddress(pixelBuffer, []) }
+        guard let base = CVPixelBufferGetBaseAddress(pixelBuffer) else { return }
+        let space = CGColorSpaceCreateDeviceRGB()
+        let info = CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue
+        guard let context = CGContext(data: base,
+                                      width: width,
+                                      height: height,
+                                      bitsPerComponent: 8,
+                                      bytesPerRow: CVPixelBufferGetBytesPerRow(pixelBuffer),
+                                      space: space,
+                                      bitmapInfo: info) else { return }
+        context.setFillColor(UIColor.black.cgColor)
+        context.fill(CGRect(x: 0, y: 0, width: CGFloat(width), height: CGFloat(height)))
+        // UIKit 的画字坐标是左上原点，先翻转一次，否则文字会倒过来。
+        context.translateBy(x: 0, y: CGFloat(height))
+        context.scaleBy(x: 1, y: -1)
+        UIGraphicsPushContext(context)
+        let paragraph = NSMutableParagraphStyle()
+        paragraph.alignment = .center
+        let gatewayAttributes: [NSAttributedString.Key: Any] = [
+            .font: UIFont.monospacedDigitSystemFont(ofSize: 19, weight: .semibold),
+            .foregroundColor: UIColor(red: 0.35, green: 0.92, blue: 0.55, alpha: 1),
+            .paragraphStyle: paragraph
+        ]
+        let directAttributes: [NSAttributedString.Key: Any] = [
+            .font: UIFont.monospacedDigitSystemFont(ofSize: 16, weight: .medium),
+            .foregroundColor: UIColor(red: 1.0, green: 0.66, blue: 0.30, alpha: 1),
+            .paragraphStyle: paragraph
+        ]
+        (lines.gateway as NSString).draw(in: CGRect(x: 0, y: 12, width: CGFloat(width), height: 28),
+                                         withAttributes: gatewayAttributes)
+        (lines.direct as NSString).draw(in: CGRect(x: 0, y: 48, width: CGFloat(width), height: 26),
+                                        withAttributes: directAttributes)
+        UIGraphicsPopContext()
+        enqueue(pixelBuffer)
+    }
+
+    private func enqueue(_ pixelBuffer: CVPixelBuffer) {
+        if layer.status == .failed { layer.flush() }
+        guard layer.status != .failed else {
+            ProxyLog.error("画中画：显示层处于 failed 状态，已弃帧")
+            return
+        }
+        var format: CMVideoFormatDescription?
+        guard CMVideoFormatDescriptionCreateForImageBuffer(allocator: kCFAllocatorDefault,
+                                                          imageBuffer: pixelBuffer,
+                                                          formatDescriptionOut: &format) == noErr,
+              let formatDescription = format else { return }
+        var timing = CMSampleTimingInfo(duration: CMTime(value: 1, timescale: 1),
+                                        presentationTimeStamp: CMClockGetTime(CMClockGetHostTimeClock()),
+                                        decodeTimeStamp: .invalid)
+        var sample: CMSampleBuffer?
+        guard CMSampleBufferCreateReadyWithImageBuffer(allocator: kCFAllocatorDefault,
+                                                      imageBuffer: pixelBuffer,
+                                                      formatDescription: formatDescription,
+                                                      sampleTiming: &timing,
+                                                      sampleBufferOut: &sample) == noErr,
+              let sampleBuffer = sample else { return }
+        if let attachments = CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, createIfNecessary: true),
+           CFArrayGetCount(attachments) > 0 {
+            let raw = CFArrayGetValueAtIndex(attachments, 0)
+            let dictionary = unsafeBitCast(raw, to: CFMutableDictionary.self)
+            CFDictionarySetValue(dictionary,
+                                 Unmanaged.passUnretained(kCMSampleAttachmentKey_DisplayImmediately).toOpaque(),
+                                 Unmanaged.passUnretained(kCFBooleanTrue).toOpaque())
+        }
+        layer.enqueue(sampleBuffer)
     }
 }
 
 extension NetSpeedPiP: AVPictureInPictureControllerDelegate {
 
+    func pictureInPictureControllerDidStartPictureInPicture(_ controller: AVPictureInPictureController) {
+        isActive = true
+        ProxyLog.info("画中画：已启动")
+    }
+
     func pictureInPictureControllerDidStopPictureInPicture(_ controller: AVPictureInPictureController) {
-        isRunning = false
+        isActive = false
+        ProxyLog.info("画中画：已停止")
     }
 
     func pictureInPictureController(_ controller: AVPictureInPictureController,
                                     failedToStartPictureInPictureWithError error: Error) {
-        isRunning = false
-        ProxyLog.error("网速悬浮窗启动失败：\(error.localizedDescription)")
+        isActive = false
+        ProxyLog.error("画中画：启动失败 \(error.localizedDescription)")
     }
 }
 
-/// 画中画里显示的那块内容：两行数字，一行免流、一行计费。
-final class NetSpeedPiPView: AVPictureInPictureVideoCallViewController {
+extension NetSpeedPiP: AVPictureInPictureSampleBufferPlaybackDelegate {
 
-    private let gatewayLine = UILabel()
-    private let directLine = UILabel()
+    func pictureInPictureController(_ controller: AVPictureInPictureController, setPlaying playing: Bool) {}
 
-    init() {
-        super.init(nibName: nil, bundle: nil)
-        preferredContentSize = CGSize(width: 300, height: 110)
+    func pictureInPictureControllerTimeRangeForPlayback(_ controller: AVPictureInPictureController) -> CMTimeRange {
+        CMTimeRange(start: .negativeInfinity, duration: .positiveInfinity)
     }
 
-    required init?(coder: NSCoder) { nil }
+    func pictureInPictureControllerIsPlaybackPaused(_ controller: AVPictureInPictureController) -> Bool { false }
 
-    override func viewDidLoad() {
-        super.viewDidLoad()
-        view.backgroundColor = .black
-        gatewayLine.textColor = UIColor(red: 0.35, green: 0.92, blue: 0.55, alpha: 1)
-        directLine.textColor = UIColor(red: 1.0, green: 0.66, blue: 0.30, alpha: 1)
-        for label in [gatewayLine, directLine] {
-            label.font = .monospacedDigitSystemFont(ofSize: 15, weight: .medium)
-            label.textAlignment = .center
-            label.adjustsFontSizeToFitWidth = true
-            label.minimumScaleFactor = 0.7
-            label.translatesAutoresizingMaskIntoConstraints = false
-            view.addSubview(label)
-        }
-        NSLayoutConstraint.activate([
-            gatewayLine.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 8),
-            gatewayLine.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -8),
-            gatewayLine.centerYAnchor.constraint(equalTo: view.centerYAnchor, constant: -12),
-            directLine.leadingAnchor.constraint(equalTo: gatewayLine.leadingAnchor),
-            directLine.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -8),
-            directLine.topAnchor.constraint(equalTo: gatewayLine.bottomAnchor, constant: 6)
-        ])
-    }
+    func pictureInPictureController(_ controller: AVPictureInPictureController,
+                                    didTransitionToRenderSize newRenderSize: CMVideoDimensions) {}
 
-    func update(gatewayRate: String, directRate: String, gatewayTotal: String, directTotal: String) {
-        gatewayLine.text = "免流 \(gatewayTotal)　\(gatewayRate)"
-        directLine.text = "计费 \(directTotal)　\(directRate)"
+    func pictureInPictureController(_ controller: AVPictureInPictureController,
+                                    skipByInterval skipInterval: CMTime,
+                                    completion completionHandler: @escaping () -> Void) {
+        completionHandler()
     }
 }

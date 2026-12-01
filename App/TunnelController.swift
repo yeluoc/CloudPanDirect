@@ -1095,6 +1095,9 @@ final class NetSpeedPiP: NSObject {
     private var wantRunning = false
     private var lastPossible = false
     private var loggedFirstFrame = false
+    /// v73：显示层的时间基。`AVSampleBufferDisplayLayer` 没有 timebase 时会一直停在 idle，
+    /// enqueue 的帧不渲染（用户看到的黑底 + 系统"视频占位"图标就是 idle）。
+    private var timebase: CMTimebase?
 
     var isSupported: Bool { AVPictureInPictureController.isPictureInPictureSupported() }
 
@@ -1106,8 +1109,28 @@ final class NetSpeedPiP: NSObject {
         if layer.superlayer == nil {
             layer.videoGravity = .resizeAspect
             view.layer.addSublayer(layer)
+            prepareTimebase()
         }
         layer.frame = view.bounds
+    }
+
+    /// 给显示层挂一个跟着系统时钟走的时间基，并把 rate 设为 1（正常播放速度）。
+    private func prepareTimebase() {
+        guard timebase == nil else { return }
+        let clock = CMClockGetHostTimeClock()
+        var made: CMTimebase?
+        guard CMTimebaseCreateWithSourceClock(allocator: kCFAllocatorDefault,
+                                              sourceClock: clock,
+                                              timebaseOut: &made) == noErr,
+              let tb = made else {
+            ProxyLog.error("画中画：时间基创建失败，帧不会渲染")
+            return
+        }
+        CMTimebaseSetTime(tb, time: CMClockGetTime(clock))
+        CMTimebaseSetRate(tb, rate: 1)
+        timebase = tb
+        layer.controlTimebase = tb
+        ProxyLog.info("画中画：时间基已就绪")
     }
 
     /// 锚点布局变化时同步显示层尺寸（UIView 子类在 layoutSubviews 里调）。
@@ -1228,9 +1251,12 @@ final class NetSpeedPiP: NSObject {
             return
         }
         var buffer: CVPixelBuffer?
+        // v73：必须带 IOSurface 属性。普通 CVPixelBuffer 没有 IOSurface 后备存储时，
+        // AVSampleBufferDisplayLayer 会静默拒收，层一直 idle、画面全黑。
         let attributes: [CFString: Any] = [
             kCVPixelBufferCGImageCompatibilityKey: true,
-            kCVPixelBufferCGBitmapContextCompatibilityKey: true
+            kCVPixelBufferCGBitmapContextCompatibilityKey: true,
+            kCVPixelBufferIOSurfacePropertiesKey: [:] as CFDictionary
         ]
         guard CVPixelBufferCreate(kCFAllocatorDefault, width, height,
                                   kCVPixelFormatType_32BGRA,
@@ -1257,18 +1283,19 @@ final class NetSpeedPiP: NSObject {
     }
 
     private func enqueue(_ pixelBuffer: CVPixelBuffer) {
-        if layer.status == .failed { layer.flush() }
-        guard layer.status != .failed else {
-            ProxyLog.error("画中画：显示层处于 failed 状态，已弃帧")
-            return
+        // v73：failed 或「解码器要求 flush」时先把层复位，否则后面所有帧都会被丢掉。
+        if layer.status == .failed || layer.requiresFlushToResumeDecoding {
+            layer.flush()
         }
         var format: CMVideoFormatDescription?
         guard CMVideoFormatDescriptionCreateForImageBuffer(allocator: kCFAllocatorDefault,
                                                           imageBuffer: pixelBuffer,
                                                           formatDescriptionOut: &format) == noErr,
               let formatDescription = format else { return }
+        // v73：PTS 必须来自时间基（或单调递增），否则层认为「没有可播的时间轴」，画面不动。
+        let now = timebase.map { CMTimebaseGetTime($0) } ?? CMClockGetTime(CMClockGetHostTimeClock())
         var timing = CMSampleTimingInfo(duration: CMTime(value: 1, timescale: 1),
-                                        presentationTimeStamp: CMClockGetTime(CMClockGetHostTimeClock()),
+                                        presentationTimeStamp: now,
                                         decodeTimeStamp: .invalid)
         var sample: CMSampleBuffer?
         guard CMSampleBufferCreateReadyWithImageBuffer(allocator: kCFAllocatorDefault,
@@ -1288,7 +1315,8 @@ final class NetSpeedPiP: NSObject {
         layer.enqueue(sampleBuffer)
         if !loggedFirstFrame {
             loggedFirstFrame = true
-            ProxyLog.info("画中画：首帧已入队 \(Int(layer.frame.width))×\(Int(layer.frame.height)) 层，status=\(layer.status.rawValue)")
+            ProxyLog.info("画中画：首帧已入队 \(Int(layer.frame.width))×\(Int(layer.frame.height))，status=\(layer.status.rawValue)"
+                + "，ready=\(layer.isReadyForMoreMediaData)，timebase=\(timebase != nil)")
         }
     }
 }

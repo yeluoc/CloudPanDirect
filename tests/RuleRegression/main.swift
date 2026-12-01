@@ -104,10 +104,10 @@ let gwDecision = RuleEngine.decide(host: "hydownload.pan.wo.cn", port: 443, isCo
 check("命中网关 → mode", gwDecision.mode.rawValue, "gateway")
 check("命中网关 → upstream 仍是原域名", "\(gwDecision.upstreamHost):\(gwDecision.upstreamPort)", "hydownload.pan.wo.cn:443")
 checkData("网关握手报文（del_host = true 时不写 Host）",
-          GatewayHandshake.connectRequest(pathHost: gw.pathHost, port: 443, delHost: gw.delHost),
+          GatewayHandshake.connectRequest(host: gw.pathHost, port: 443, delHost: gw.delHost),
           "CONNECT hydownload.pan.wo.cn:443 HTTP/1.1\r\n\r\n")
 checkData("网关握手报文（del_host = false 时带 Host）",
-          GatewayHandshake.connectRequest(pathHost: gw.pathHost, port: 443, delHost: false),
+          GatewayHandshake.connectRequest(host: gw.pathHost, port: 443, delHost: false),
           "CONNECT hydownload.pan.wo.cn:443 HTTP/1.1\r\nHost: hydownload.pan.wo.cn:443\r\n\r\n")
 check("200 状态解析", "\(GatewayHandshake.statusCode(in: Data("HTTP/1.1 200 Connection Established\r\n\r\n".utf8)) ?? -1)", "200")
 check("403 状态解析", "\(GatewayHandshake.statusCode(in: Data("HTTP/1.1 403 Forbidden\r\n\r\n".utf8)) ?? -1)", "403")

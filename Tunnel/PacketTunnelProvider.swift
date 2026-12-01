@@ -1391,15 +1391,13 @@ final class USForwarder {
         connectDirect(session)
     }
 
-    /// v68：直连一律钉成 IPv4。`NWConnection` 拿到双栈域名时会先试 AAAA，而这套隧道只接管 IPv4，
-    /// IPv6 出口在联通网络下常常直接卡住——日志里 `api.ipify.org:443 连接超时（4 秒）`、
-    /// 以及 `2402:4e00:1a04:100:0:9519:73aa:1b53:443` 连续 4 次 4 秒超时，都是这一步白等出来的。
+    /// v68：直连用的一组参数（集中一处，别的地方别再手搓）。
+    /// 原本想把直连钉成 IPv4（日志里 `api.ipify.org:443`、`2402:…` 都是 AAAA 先试 4 秒超时），
+    /// 但 `NWProtocolIP.Options` 在这套 SDK 里没有可用的公开初始化器（CI 报 no accessible initializers），
+    /// 所以退回普通 TCP 参数；IPv6 那条改成「IPv6 字面量目标超时收到 2 秒」来止损。
     private func directParameters() -> NWParameters {
         let parameters = NWParameters.tcp
         parameters.allowLocalEndpointReuse = true
-        let ip = NWProtocolIP.Options()
-        ip.version = .ipv4
-        parameters.defaultProtocolStack.internetProtocol = ip
         return parameters
     }
 

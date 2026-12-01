@@ -754,14 +754,11 @@ final class ProxySession {
         connectDirect(decision: decision, head: head, isConnect: head.method.uppercased() == "CONNECT")
     }
 
-    /// v68：直连钉 IPv4。域名双栈时 `NWConnection` 先试 AAAA，而隧道只接管 IPv4，
-    /// IPv6 出口常直接卡住（日志：`上游 api.ipify.org:443 连接超时（4 秒）`）。
+    /// v68：直连参数集中一处。原本想在协议栈层钉 IPv4（治 `api.ipify.org` 那种 AAAA 先试的 4 秒超时），
+    /// 但 `NWProtocolIP.Options` 这套 SDK 没有可用公开初始化器，CI 直接编译不过，故退回普通 TCP 参数。
     private func directParameters() -> NWParameters {
         let parameters = NWParameters.tcp
         parameters.allowLocalEndpointReuse = true
-        let ip = NWProtocolIP.Options()
-        ip.version = .ipv4
-        parameters.defaultProtocolStack.internetProtocol = ip
         return parameters
     }
 

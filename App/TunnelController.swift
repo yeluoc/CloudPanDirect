@@ -114,7 +114,7 @@ final class TunnelController: ObservableObject {
             // 不用再手动「一键清除缓存」。等 1.2 秒让扩展就绪，否则 resetTraffic 会打空。
             Task { @MainActor [weak self] in
                 try? await Task.sleep(nanoseconds: 1_200_000_000)
-                await self?.clearCache()
+                await self?.autoClearOnStart()
             }
         } catch {
             errorMessage = describe(error)
@@ -495,6 +495,16 @@ final class TunnelController: ObservableObject {
 
     /// 把扩展里的流量计量清零（只清计数，不动隧道）。
     /// 「一键清除缓存」：清日志、清计数、清曲线、删临时导出文件。
+    /// v64：启动隧道后的自动清理。只清「本次会话」的东西——日志、流量计数、速率曲线——
+    /// 不动当前 IP（启动流程里紧接着就要查），也不删临时目录（用户可能正在导出文件）。
+    func autoClearOnStart() async {
+        ProxyLog.clearFile()
+        await resetTraffic()
+        resetTrafficSeries()
+        liveGatewayBytes = 0
+        liveDirectBytes = 0
+    }
+
     func clearCache() async {
         ProxyLog.clearFile()
         await resetTraffic()

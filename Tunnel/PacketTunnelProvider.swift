@@ -1380,7 +1380,7 @@ final class USForwarder {
                         if first.contains(" 503"), !GatewayPortPolicy.isWeb(Int(session.targetPort)) {
                             GatewaySkipCache.shared.skip(host: usDescription(session.targetIP),
                                                          port: Int(session.targetPort),
-                                                         seconds: 600)
+                                                         seconds: 120)
                         }
                         // 非 200：这条网关不通，回退直连（目标数据还没开始，安全）
                         // v52：这一次失败不再直接判死。先换下一个网关，整圈走完才直连——
@@ -1423,7 +1423,7 @@ final class USForwarder {
         if !GatewayPortPolicy.isWeb(Int(session.targetPort)) {
             GatewaySkipCache.shared.skip(host: usDescription(session.targetIP),
                                          port: Int(session.targetPort),
-                                         seconds: 300)
+                                         seconds: 90)
         }
         directTcp += 1
         connectDirect(session)

@@ -22,7 +22,7 @@ on:
         type: choice
         options: [development, ad-hoc, app-store-connect, enterprise]
   push:
-    branches: [main, master, v62, v63, v64]
+    branches: [main, master, v62, v63, v64, v65]
 
 concurrency:
   group: build-ipa-${{ github.ref }}

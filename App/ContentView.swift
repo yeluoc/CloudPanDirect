@@ -132,6 +132,16 @@ struct ContentView: View {
                     Button("当前使用的配置") {
                         showingPreset = true
                     }
+                    // v65：动态 DNS —— 启动隧道前自动测速择优，这里显示这次用的是哪个、多快。
+                    HStack {
+                        Text(controller.dnsSummary.isEmpty ? "DNS \(controller.dnsServer)" : controller.dnsSummary)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        Text("自动择优")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
                 }
 
                 Section("本次流量") {

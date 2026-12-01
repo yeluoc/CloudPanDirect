@@ -554,8 +554,9 @@ final class ProxySession {
             // v44：不再把一次失败记成「网关不接外站」的全局标记，失败只影响这一条连接。
             // v63：非常规端口整圈都失败，说明这个目标端口给网关就是不合适（实测网关对没开的
             // 目标端口要 6 秒才超时），记进跳过表，5 分钟内同 host:port 直接直连，不再重复白等。
+            // v65：跳过时长收到 90 秒。P2P/视频端口是 200/503 交替，跳过 5 分钟会让视频长时间卡在直连。
             if !GatewayPortPolicy.isWeb(realPort) {
-                GatewaySkipCache.shared.skip(host: realHost, port: realPort, seconds: 300)
+                GatewaySkipCache.shared.skip(host: realHost, port: realPort, seconds: 90)
             }
             onGatewayFailure()
             ProxyLog.error("\(gateway.name) 的 \(candidates.count) 个网关都连不上（\(reason)），回退直连 \(self.realHost):\(self.realPort)")
@@ -649,7 +650,7 @@ final class ProxySession {
                     // 哪个出口都还是 403，每条连接都要把 5 个网关串一遍（日志里 bls-log 一条耗时 18 秒）。
                     // 记进跳过表：10 分钟内同 host:port 直接直连。
                     if code == "403" {
-                        GatewaySkipCache.shared.skip(host: self.realHost, port: self.realPort, seconds: 600)
+                        GatewaySkipCache.shared.skip(host: self.realHost, port: self.realPort, seconds: 120)
                     } else if code == "503", !GatewayPortPolicy.isWeb(self.realPort) {
                         // v64：503 = squid 连不上目标（P2P 端口 200/503 交替）。同样记跳过，
                         // 免得视频分片每条都要把网关串一遍。

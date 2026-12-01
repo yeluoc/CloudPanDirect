@@ -112,7 +112,8 @@ public enum DirectAllowlist {
             guard let range = line.range(of: "GATEWAY403 host=") else { continue }
             let tail = line[range.upperBound...]
             let raw = tail.split(whereSeparator: { $0 == " " || $0 == "\t" }).first.map(String.init) ?? ""
-            if let value = normalize(raw) { hosts.insert(value) }
+            // v86（评审 MINOR）：403 目标是裸 IP 时不进名单——名单是域名后缀匹配，塞 IP 既无意义也污染界面。
+            if let value = normalize(raw), !isIPv4Literal(value) { hosts.insert(value) }
         }
         guard !hosts.isEmpty else { return [] }
 
@@ -137,6 +138,16 @@ public enum DirectAllowlist {
         guard !fresh.isEmpty else { return [] }
         save(domains() + fresh)
         return fresh
+    }
+
+    /// v86：判断是不是 IPv4 字面量（403 目标常常是裸 IP，不该进域名名单）。
+    static func isIPv4Literal(_ value: String) -> Bool {
+        let parts = value.split(separator: ".", omittingEmptySubsequences: false)
+        guard parts.count == 4 else { return false }
+        return parts.allSatisfy { part in
+            guard let number = Int(part), String(number) == part, (0...255).contains(number) else { return false }
+            return true
+        }
     }
 
     /// 注册域（eTLD+1）的简化算法：常见多段后缀取三段，其余取两段。

@@ -48,11 +48,29 @@ public enum AppGroup {
 /// 配置的读取与写入。优先 App Group 共享目录，其次扩展内置资源，最后用兜底常量。
 public enum ConfigStore {
 
+    private static let containerURLLock = NSLock()
+    private static var cachedContainerURL: URL?
+    private static var cachedContainerAt = Date.distantFuture
+
+    /// v86（代码评审 MAJOR）：`ProxyLog.fileURL()` 每条日志都会调到这里，原来每次都是一次系统调用，
+    /// 走回退分支时还要 fileExists/createDirectory。这里缓存结果：成功缓存 1 小时，失败 30 秒后重试。
     public static func containerURL() -> URL? {
-        if let group = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: AppGroup.identifier) {
-            return group
+        containerURLLock.lock()
+        if Date() < cachedContainerAt {
+            let value = cachedContainerURL
+            containerURLLock.unlock()
+            return value
         }
-        return fallbackContainerURL()
+        containerURLLock.unlock()
+
+        let resolved = FileManager.default.containerURL(
+            forSecurityApplicationGroupIdentifier: AppGroup.identifier) ?? fallbackContainerURL()
+
+        containerURLLock.lock()
+        cachedContainerURL = resolved
+        cachedContainerAt = Date().addingTimeInterval(resolved == nil ? 30 : 3600)
+        containerURLLock.unlock()
+        return resolved
     }
 
     /// v80：伪签名安装（TrollStore / 自签）拿不到 App Group 容器时的回退目录。

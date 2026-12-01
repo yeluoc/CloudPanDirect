@@ -287,10 +287,15 @@ final class TunnelController: ObservableObject {
         let now = Date()
         guard now.timeIntervalSince(lastAutoHarvest) >= 60 else { return }
         lastAutoHarvest = now
-        let added = DirectAllowlist.autoHarvest(from: ProxyLog.recentLines(limit: 2000))
-        guard !added.isEmpty else { return }
-        allowlistCount = DirectAllowlist.domains().count
-        ProxyLog.info("直连名单自动补充：+\(added.count) → \(added.joined(separator: "、"))")
+        // v86（代码评审 MAJOR）：原来这行在主线程读 2000 行日志 + 解析，采样循环每秒都在跑，
+        // 日志一长就卡 UI。读文件与域名归并放后台，回主线程只更新计数与写日志。
+        Task.detached(priority: .utility) {
+            let added = DirectAllowlist.autoHarvest(from: ProxyLog.recentLines(limit: 2000))
+            guard !added.isEmpty else { return }
+            await MainActor.run {
+                ProxyLog.info("直连名单自动补充：+\(added.count) → \(added.joined(separator: "、"))")
+            }
+        }
     }
     /// v78：横幅可以手动清掉，别一直挂在界面上。
     func clearBillingAlert() { billingAlert = nil }

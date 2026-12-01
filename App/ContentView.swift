@@ -457,8 +457,9 @@ struct ContentView: View {
             .task {
                 var tick = 0
                 while !Task.isCancelled {
-                    refreshTrafficLog()
                     tick += 1
+                    // v86（评审 MINOR）：原来每 2 秒在主线程读 300 行日志，降到 6 秒一次，与诊断错开 tick。
+                    if tick % 3 == 1 { refreshTrafficLog() }
                     // v85：每 3 个采样（约 6 秒）主动补一次诊断。原来只在连上/点按钮时读，
                     // 一旦那次消息丢了，界面就一直是「正在读隧道计数」。
                     if tick % 3 == 0 { await controller.refreshDiagnostics() }

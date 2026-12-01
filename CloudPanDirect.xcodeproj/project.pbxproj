@@ -28,6 +28,8 @@
 		ECE8992D534A97D6A8E448A9 /* Network.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = D21B679CB0918C4976090BD5 /* Network.framework */; };
 		9164F1F74DDAC411DAC3F809 /* NetworkExtension.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 20AA79D3D2AC43DAA95B5830 /* NetworkExtension.framework */; };
 		1929D3335287FE9D01356095 /* CloudPanDirectTunnel.appex in Embed Foundation Extensions */ = {isa = PBXBuildFile; fileRef = 091100710234317184990ECC /* CloudPanDirectTunnel.appex */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, CodeSignOnCopy, ); }; };
+		A7B8C9D0E1F20304050607A2 /* DirectAllowlist.swift in Sources */ = {isa = PBXBuildFile; fileRef = A7B8C9D0E1F20304050607A1 /* DirectAllowlist.swift */; };
+		A7B8C9D0E1F20304050607A3 /* DirectAllowlist.swift in Sources */ = {isa = PBXBuildFile; fileRef = A7B8C9D0E1F20304050607A1 /* DirectAllowlist.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -59,6 +61,7 @@
 		0CA0DAD2CD8E8CCF3E6A6AFF /* ConfigStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ConfigStore.swift; sourceTree = "<group>"; };
 		93649DC6EFB4182F8938B9E7 /* TemplateExpander.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TemplateExpander.swift; sourceTree = "<group>"; };
 		D0F9C810CDE3946578F172F1 /* RuleEngine.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RuleEngine.swift; sourceTree = "<group>"; };
+		A7B8C9D0E1F20304050607A1 /* DirectAllowlist.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DirectAllowlist.swift; sourceTree = "<group>"; };
 		BC0B33A694FDDD15F480F46C /* HTTPMessage.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HTTPMessage.swift; sourceTree = "<group>"; };
 		106BD4C4FE0D1ECAA8A79C90 /* LocalProxyServer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LocalProxyServer.swift; sourceTree = "<group>"; };
 		B3BE584026060D16FF3CB43D /* CloudPanDirectApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CloudPanDirectApp.swift; sourceTree = "<group>"; };
@@ -121,6 +124,7 @@
 				0CA0DAD2CD8E8CCF3E6A6AFF /* ConfigStore.swift */,
 				93649DC6EFB4182F8938B9E7 /* TemplateExpander.swift */,
 				D0F9C810CDE3946578F172F1 /* RuleEngine.swift */,
+				A7B8C9D0E1F20304050607A1 /* DirectAllowlist.swift */,
 				BC0B33A694FDDD15F480F46C /* HTTPMessage.swift */,
 				106BD4C4FE0D1ECAA8A79C90 /* LocalProxyServer.swift */,
 			);
@@ -291,6 +295,7 @@
 				3572F04B0827379B28F45B81 /* ConfigStore.swift in Sources */,
 				9AFC093AB22BD85184DBCB6A /* TemplateExpander.swift in Sources */,
 				1C33D676291D42EBFCA91101 /* RuleEngine.swift in Sources */,
+				A7B8C9D0E1F20304050607A2 /* DirectAllowlist.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -303,6 +308,7 @@
 				6DBDC7A09355C83576007F08 /* ConfigStore.swift in Sources */,
 				024A80A0DDD6CC5293B3852E /* TemplateExpander.swift in Sources */,
 				178FB07E0E4AE9A5D7E01D0C /* RuleEngine.swift in Sources */,
+				A7B8C9D0E1F20304050607A3 /* DirectAllowlist.swift in Sources */,
 				0B1BC76F20CD46FC1F48820E /* HTTPMessage.swift in Sources */,
 				3815E835E6BF94118ACF6A4B /* LocalProxyServer.swift in Sources */,
 			);

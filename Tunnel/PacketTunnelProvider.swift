@@ -1041,6 +1041,8 @@ final class USForwarder {
     /// v69：判定错的「热目标」晾多久。诊断 20261201-174148 里 `free-c1-ykx…:443` 单条 1.2MB 的
     /// 视频流被当成轮询改直连，3MB 计费——所以只要看到单条超过 8KB 就地取消并晾 10 分钟。
     private var hotBlocked: [String: Date] = [:]
+    /// v79：直连名单命中的日志节流（同一域名 60 秒只记一行，别把 3000 行日志挤爆）。
+    private var allowlistLoggedAt: [String: Date] = [:]
     private(set) var gwTcp = 0
     private(set) var gwTcpFail = 0
     private(set) var directTcp = 0
@@ -1200,6 +1202,15 @@ final class USForwarder {
             connectDirect(session)
             return
         }
+        // v79：直连名单命中就直接直连。用户态栈只能靠 DNS 反查到的域名来判断，
+        // 反查不到域名时按 IP 走，名单管不到（与代理路径的后缀匹配口径一致）。
+        let knownHost = USDNSMap.host(for: usDescription(session.targetIP))
+        if let knownHost, DirectAllowlist.matches(knownHost) {
+            noteAllowlistHit(knownHost)
+            directTcp += 1
+            connectDirect(session)
+            return
+        }
         let gatewayPort = GatewayPortPolicy.allowsGateway(Int(targetPort))
             && !GatewaySkipCache.shared.isSkipped(host: usDescription(session.targetIP), port: Int(targetPort))
         if gateway != nil, gatewayPort {
@@ -1208,9 +1219,8 @@ final class USForwarder {
             // QQ 空间视频那 13 条发往 121.29.2.x:443 的会话就是这个死法。
             // 网关实测接受裸 IP 的 CONNECT（`CONNECT 121.29.2.30:443@hydownload.pan.wo.cn` → 200），
             // 所以直接按 DNS 反查到的域名、拿不到就拿目标 IP 建连；SNI 只留给重试时改名用。
-            let known = USDNSMap.host(for: usDescription(session.targetIP))
-            if known == nil { ipTunnel += 1 }
-            connectViaGateway(session, host: known ?? usDescription(session.targetIP))
+            if knownHost == nil { ipTunnel += 1 }
+            connectViaGateway(session, host: knownHost ?? usDescription(session.targetIP))
             return
         }
         directTcp += 1
@@ -1248,6 +1258,14 @@ final class USForwarder {
             dropQUIC = UserDefaults(suiteName: AppGroup.identifier)?.bool(forKey: "us.dropQUIC") ?? false
         }
         return dropQUIC
+    }
+
+    /// v79：名单命中记一行日志（节流），方便事后在诊断里对账。
+    private func noteAllowlistHit(_ host: String) {
+        let now = Date()
+        if let last = allowlistLoggedAt[host], now.timeIntervalSince(last) < 60 { return }
+        allowlistLoggedAt[host] = now
+        ProxyLog.info("直连名单命中：\(host)（按名单直连，不试网关）")
     }
 
     private func isGatewaySkipped(_ host: String) -> Bool {

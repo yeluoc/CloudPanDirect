@@ -26,6 +26,8 @@ struct ContentView: View {
     @State private var showingLiveLog = false
     /// v77：计费异常日志查看器。
     @State private var showingBillingLogs = false
+    /// v79：域名直连名单编辑器。
+    @State private var showingDirectAllowlist = false
     /// v67：隧道内丢 QUIC（UDP 443）开关。存 App Group，扩展侧 2 秒刷新一次，拨完不用重开隧道。
     @AppStorage("us.dropQUIC", store: UserDefaults(suiteName: AppGroup.identifier)) private var dropQUIC = false
     /// 可编辑的网关列表。
@@ -136,6 +138,9 @@ struct ContentView: View {
                     }
                     Button("当前使用的配置") {
                         showingPreset = true
+                    }
+                    Button("域名直连名单") {
+                        showingDirectAllowlist = true
                     }
                     // v67：QUIC 在隧道里只能直连转发（免不了流、还常卡）。丢掉 UDP 443，App 退回 TCP 走网关。
                     Toggle(isOn: $dropQUIC) {
@@ -420,6 +425,9 @@ struct ContentView: View {
             }
             .sheet(isPresented: $showingBillingLogs) {
                 BillingAlertLogView()
+            }
+            .sheet(isPresented: $showingDirectAllowlist) {
+                DirectAllowlistView()
             }
             .alert("自检结果", isPresented: selfCheckAlertBinding) {
                 Button("知道了", role: .cancel) {}
@@ -1157,5 +1165,98 @@ struct BillingAlertLogView: View {
                 guard let text = try? String(contentsOf: url, encoding: .utf8) else { return nil }
                 return LogFile(id: url.lastPathComponent, text: text)
             }
+    }
+}
+
+/// v79：域名直连名单编辑器。
+/// 名单存 App Group UserDefaults，扩展侧 2 秒刷新一次，改完不用重连隧道。
+struct DirectAllowlistView: View {
+    @Environment(\.dismiss) private var dismiss
+    @State private var rows: [String] = DirectAllowlist.rawDomains()
+    @State private var input = ""
+    @State private var hint: String?
+
+    var body: some View {
+        NavigationStack {
+            List {
+                Section {
+                    if rows.isEmpty {
+                        Text("名单是空的：所有域名都会先试网关")
+                            .font(.callout)
+                            .foregroundStyle(.secondary)
+                    }
+                    ForEach(rows, id: \.self) { domain in
+                        HStack {
+                            Text(domain).font(.callout.monospaced())
+                            Spacer()
+                            Text(DirectAllowlist.matches(domain, in: [domain]) ? "后缀匹配" : "")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    .onDelete { indexSet in
+                        rows.remove(atOffsets: indexSet)
+                        save()
+                    }
+                } header: {
+                    Text("当前名单（\(rows.count) 条）")
+                } footer: {
+                    Text("命中后一律直连，不再先试免流网关。按后缀匹配：填 bcebos.com 同时覆盖 x.bcebos.com；写成 *.example.com 或 .example.com 也认。")
+                }
+
+                Section {
+                    HStack {
+                        TextField("example.com", text: $input)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                            .onSubmit { add() }
+                        Button("添加") { add() }
+                            .disabled(input.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    }
+                    if let hint {
+                        Text(hint)
+                            .font(.caption2)
+                            .foregroundStyle(.red)
+                    }
+                } footer: {
+                    Text("保存后 2 秒内生效，扩展侧自动刷新，不用重连隧道。左滑可删除。")
+                }
+            }
+            .navigationTitle("域名直连名单")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    Button("恢复默认") {
+                        DirectAllowlist.reset()
+                        rows = DirectAllowlist.rawDomains()
+                        hint = "已恢复默认：" + DirectAllowlist.builtInDefaults.joined(separator: "、")
+                    }
+                }
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("完成") { dismiss() }
+                }
+            }
+        }
+    }
+
+    private func add() {
+        guard let value = DirectAllowlist.normalize(input) else {
+            hint = "认不出来：只填域名，比如 bcebos.com，别带端口或路径"
+            return
+        }
+        if rows.contains(value) {
+            hint = "\(value) 已经在名单里了"
+            input = ""
+            return
+        }
+        rows.append(value)
+        input = ""
+        hint = nil
+        save()
+    }
+
+    private func save() {
+        DirectAllowlist.save(rows)
+        rows = DirectAllowlist.rawDomains()
     }
 }

@@ -28,6 +28,8 @@ public struct RoutingDecision {
     public let mode: RoutingMode
     /// 命中免流网关时带出来的网关策略；其余模式为 nil。
     public let gateway: GatewayPolicy?
+    /// v79：命中了用户的「域名直连名单」，一律直连（不试网关、不改写）。
+    public let allowlisted: Bool
 
     /// 兼容 v5 语义：没命中规则时为 true。
     public var isPassThrough: Bool { mode == .passthrough }
@@ -43,7 +45,8 @@ public struct RoutingDecision {
                 deletedHeaderNames: Set<String>,
                 scheme: ProxyScheme,
                 mode: RoutingMode,
-                gateway: GatewayPolicy? = nil) {
+                gateway: GatewayPolicy? = nil,
+                allowlisted: Bool = false) {
         self.upstreamHost = upstreamHost
         self.upstreamPort = upstreamPort
         self.template = template
@@ -51,6 +54,7 @@ public struct RoutingDecision {
         self.scheme = scheme
         self.mode = mode
         self.gateway = gateway
+        self.allowlisted = allowlisted
     }
 }
 
@@ -75,10 +79,24 @@ public enum RuleEngine {
                               port: Int,
                               isConnect: Bool,
                               config: ProxyConfig,
-                              gateway: GatewayPolicy? = nil) -> RoutingDecision {
+                              gateway: GatewayPolicy? = nil,
+                              directAllowlist: [String] = []) -> RoutingDecision {
         let httpsRule = config.core.https
         let httpRule = config.core.http
         let matched = config.matches(host: host)
+
+        // v79：直连名单优先于一切——名单里的域名既不试网关，也不做改写，按原目标直连。
+        if DirectAllowlist.matches(host, in: directAllowlist) {
+            let isHTTPSPort = isConnect || port == httpsRule.port
+            return RoutingDecision(upstreamHost: host,
+                                   upstreamPort: port > 0 ? port : (isHTTPSPort ? httpsRule.port : 80),
+                                   template: isHTTPSPort ? httpsRule.first : httpRule.first,
+                                   deletedHeaderNames: [],
+                                   scheme: isHTTPSPort ? .https : .http,
+                                   mode: .passthrough,
+                                   gateway: nil,
+                                   allowlisted: true)
+        }
 
         let whitelistHost = ProxyConfig.whitelistHost(inTemplate: httpsRule.first)
         let isWhitelistHost = whitelistHost.map { host.caseInsensitiveCompare($0) == .orderedSame } ?? false

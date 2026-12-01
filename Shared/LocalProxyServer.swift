@@ -431,8 +431,11 @@ final class ProxySession {
                                         port: destination.port,
                                         isConnect: isConnect,
                                         config: config,
-                                        gateway: gateway)
+                                        gateway: gateway,
+                                        directAllowlist: DirectAllowlist.domains())
         ruleMatchedGateway = decision.mode == .gateway
+        // v79：直连名单命中，出口标签写清楚原因（SESSION 行里看得到）。
+        if decision.allowlisted { exitReason = "直连名单" }
         // v63：目标如果是 IPv6 字面量，网关百分之百过不去（`CONNECT 2408:...:443@后缀` 被 squid 403），
         // 连规则命中的也直接改成直连，省掉「5 个网关 × 4 秒」的白等。
         // 日志里 34 条 `未完成` 全是这种，占满了 QQ 空间视频/图片的 IPv6 CDN 请求。
@@ -459,6 +462,7 @@ final class ProxySession {
         let gatewayPort = GatewayPortPolicy.allowsGateway(destination.port)
             && GatewayHostPolicy.canUseGateway(destination.host)
             && !DirectHostPolicy.isDirectOnly(destination.host)
+            && !DirectAllowlist.matches(destination.host)
             && !GatewaySkipCache.shared.isSkipped(host: destination.host, port: destination.port)
         if decision.mode == .passthrough, isConnect, gatewayForAll, let gateway, gatewayPort {
             decision = RoutingDecision(upstreamHost: destination.host,

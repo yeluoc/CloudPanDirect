@@ -339,7 +339,7 @@ struct ContentView: View {
                             Text("隧道内网页 SYN：\(d.webSynLeaked ?? 0)（正常应为 0，非 0 说明 HTTP 连接绕过了代理）")
                             Text("隧道内 UDP 包：\(d.udpPackets ?? 0)（腾讯视频离线下载、QUIC、语音都在这类）")
                             Text("用户态栈：TCP \(d.usTcp ?? 0) 条 / UDP \(d.usUdp ?? 0) 个 / 丢弃 \(d.usDropped ?? 0)（非零=这些流量已被转发，不再丢）")
-                            Text("用户态栈免流：走网关成功 \(d.usGwTcp ?? 0) / 失败 \(d.usGwFail ?? 0) / 直连 \(d.usDirect ?? 0) / 无域名直连 \(d.usHostMiss ?? 0)（成功=这些 TCP 已经走联通网关）")
+                            Text("用户态栈免流：走网关成功 \(d.usGwTcp ?? 0) / 失败 \(d.usGwFail ?? 0) / 直连 \(d.usDirect ?? 0)（成功=这些 TCP 已经走联通网关）")
                             Text("扩展出网：\(d.extProbe ?? "未测")（接管路由后扩展自己还能不能出网）")
                             Text("已绑定监听：\(d.boundHostsText)")
                             Text("改写域名：\(d.matchHostsText)")

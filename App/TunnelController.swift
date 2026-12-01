@@ -757,20 +757,31 @@ final class TunnelController: ObservableObject {
 
         var requestSucceeded = false
         var failureText = ""
-        if let url = URL(string: "https://www.baidu.com/") {
+        // v82：每次自检用一次性会话 + 随机查询参数。
+        // 原来走 URLSession.shared：第二次起点自检会复用 keep-alive / HTTP/2 连接，不再新建 TCP、
+        // 不再新增代理 accept，三个计数都不涨，于是被判成「完全绕过了隧道」——纯假阴性。
+        let nonce = UUID().uuidString.prefix(8).lowercased()
+        if let url = URL(string: "https://www.baidu.com/?_selftest=\(nonce)") {
+            let configuration = URLSessionConfiguration.ephemeral
+            configuration.httpMaximumConnectionsPerHost = 1
+            configuration.requestCachePolicy = .reloadIgnoringLocalCacheData
+            configuration.timeoutIntervalForRequest = 8
+            let session = URLSession(configuration: configuration)
             var request = URLRequest(url: url)
             request.timeoutInterval = 8
             request.httpMethod = "HEAD"
+            request.setValue("no-cache", forHTTPHeaderField: "Cache-Control")
             do {
-                _ = try await URLSession.shared.data(for: request)
+                _ = try await session.data(for: request)
                 requestSucceeded = true
             } catch {
                 failureText = error.localizedDescription
             }
+            session.invalidateAndCancel()
         }
 
-        // 用户态栈接管是异步的：等半秒再读，免得把手快当成没生效。
-        try? await Task.sleep(nanoseconds: 600_000_000)
+        // v82：等 1.5 秒再读（原来 600ms，包计数常常还没落账）。
+        try? await Task.sleep(nanoseconds: 1_500_000_000)
         await refreshDiagnostics()
         let proxy = diagnostics?.proxyConnections ?? 0
         let us = diagnostics?.usTcp ?? 0
@@ -785,7 +796,9 @@ final class TunnelController: ObservableObject {
         } else if packets > beforePackets {
             selfTestText = "请求只以 IP 包进了隧道（\(beforePackets) → \(packets)），没建 TCP：多半是 UDP/QUIC 流量。这类不过网关，不免流。"
         } else if requestSucceeded {
-            selfTestText = "请求成功了，但隧道没看到它：这条请求完全绕过了隧道（既没走系统代理，也没走用户态栈）。代理连接 \(beforeProxy) → \(proxy)，TCP \(beforeUs) → \(us)，IP 包 \(beforePackets) → \(packets)。"
+            refreshSystemProxy()
+            let proxyState = systemProxyText ?? "未知"
+            selfTestText = "请求成功了，但这次没观察到新连接（代理连接 \(beforeProxy) → \(proxy)，TCP \(beforeUs) → \(us)，IP 包 \(beforePackets) → \(packets)）。系统代理：\(proxyState)。系统代理已设置时这多半是采样时差，不影响免流；显示「未设置」才说明 App 设的代理没被系统收下。"
         } else {
             selfTestText = "请求失败：\(failureText)。代理连接 \(beforeProxy) → \(proxy)，TCP \(beforeUs) → \(us)，IP 包 \(beforePackets) → \(packets)。"
         }
@@ -839,7 +852,7 @@ final class TunnelController: ObservableObject {
         if let d {
             out.append("拆分：代理路径走网关 \(TrafficFormat.bytes(d.trafficProxyGw ?? 0)) / 用户态栈走网关 \(TrafficFormat.bytes(d.trafficStackGw ?? 0))")
             out.append("网关建隧道：\(d.gatewayExits ?? "未测")    并发：\(d.gatewaySlot ?? "未测")")
-            out.append("用户态栈：TCP \(d.usTcp ?? 0) 条 / UDP \(d.usUdp ?? 0) 个 / 丢弃 \(d.usDropped ?? 0)    走网关成功 \(d.usGwTcp ?? 0) / 失败 \(d.usGwFail ?? 0) / 直连 \(d.usDirect ?? 0) / 按 IP 走网关 \(d.usIpTunnel ?? 0) / 缺域名 \(d.usHostMiss ?? 0)"
+            out.append("用户态栈：TCP \(d.usTcp ?? 0) 条 / UDP \(d.usUdp ?? 0) 个 / 丢弃 \(d.usDropped ?? 0)    走网关成功 \(d.usGwTcp ?? 0) / 失败 \(d.usGwFail ?? 0) / 直连 \(d.usDirect ?? 0) / 按 IP 走网关 \(d.usIpTunnel ?? 0)"
                 + ((d.usQuicDropped ?? 0) > 0 ? " / QUIC 丢弃 \(d.usQuicDropped ?? 0)" : ""))
             out.append("隧道内 IP 包 \(d.packetCount) / 网页 SYN \(d.webSynLeaked ?? 0) / UDP 包 \(d.udpPackets ?? 0)")
             out.append("扩展出网自检：\(d.extProbe ?? "未测")")
@@ -980,7 +993,6 @@ struct TunnelDiagnostics: Decodable {
     let usGwTcp: Int?
     let usGwFail: Int?
     let usDirect: Int?
-    let usHostMiss: Int?
     /// 嗅探不到域名、按目标 IP 走网关的条数（v44）。
     let usIpTunnel: Int?
     /// v67：隧道内被主动丢掉的 QUIC（UDP 443）包数。
@@ -1075,7 +1087,6 @@ struct TunnelDiagnostics: Decodable {
             usGwTcp: nil,
             usGwFail: nil,
             usDirect: nil,
-            usHostMiss: nil,
             usIpTunnel: nil,
             usQuicDropped: nil,
             trafficGateway: nil,

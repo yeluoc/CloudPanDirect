@@ -202,7 +202,6 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             "usGwTcp": forwarder?.gwTcp ?? 0,
             "usGwFail": forwarder?.gwTcpFail ?? 0,
             "usDirect": forwarder?.directTcp ?? 0,
-            "usHostMiss": forwarder?.hostMiss ?? 0,
             "usIpTunnel": forwarder?.ipTunnel ?? 0,
             "usQuicDropped": forwarder?.quicDropped ?? 0,
             "trafficGateway": traffic.gatewayBytes,
@@ -1072,8 +1071,6 @@ final class USForwarder {
     private(set) var directTcp = 0
     /// 嗅探不到域名、按目标 IP 走网关的条数（v44）。
     private(set) var ipTunnel = 0
-    /// 旧的「没域名就直连」计数，v44 起不再增长，保留字段兼容诊断输出。
-    private(set) var hostMiss = 0
 
     init(gateway: GatewayPolicy?, write: @escaping ([Data]) -> Void) {
         self.gateway = gateway

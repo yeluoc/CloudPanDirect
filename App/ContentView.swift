@@ -239,7 +239,7 @@ struct ContentView: View {
                             .font(.caption2)
                             .foregroundStyle(.secondary)
                     } else {
-                        Text("正在读隧道计数…（开隧道后自动更新）")
+                        Text(controller.diagnosticsNote ?? "正在读隧道计数…（开隧道后自动更新）")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }
@@ -455,8 +455,13 @@ struct ContentView: View {
                 }
             }
             .task {
+                var tick = 0
                 while !Task.isCancelled {
                     refreshTrafficLog()
+                    tick += 1
+                    // v85：每 3 个采样（约 6 秒）主动补一次诊断。原来只在连上/点按钮时读，
+                    // 一旦那次消息丢了，界面就一直是「正在读隧道计数」。
+                    if tick % 3 == 0 { await controller.refreshDiagnostics() }
                     try? await Task.sleep(nanoseconds: 2_000_000_000)
                 }
             }

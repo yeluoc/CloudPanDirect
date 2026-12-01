@@ -14,6 +14,8 @@ final class TunnelController: ObservableObject {
     @Published private(set) var isBusy = false
     @Published var errorMessage: String?
     @Published private(set) var diagnostics: TunnelDiagnostics?
+    /// v85：读诊断失败的真实原因（界面直接显示，不再永远停在「正在读隧道计数」）。
+    @Published private(set) var diagnosticsNote: String?
     @Published private(set) var scope: ProxyScope = ProxyScopePreference.current
     @Published private(set) var gatewayEnabled: Bool = GatewayPreference.enabled
     @Published private(set) var proxyAddressMode: ProxyAddressMode = ProxyAddressModePreference.current
@@ -192,13 +194,8 @@ final class TunnelController: ObservableObject {
               let session = manager?.connection as? NETunnelProviderSession else { return }
         trafficPolling = true
         defer { trafficPolling = false }
-        let data: Data? = await withCheckedContinuation { cont in
-            do {
-                try session.sendProviderMessage(Data("traffic".utf8)) { cont.resume(returning: $0) }
-            } catch {
-                cont.resume(returning: nil)
-            }
-        }
+        // v85：同样加 2 秒超时，扩展不回包时不至于让 trafficPolling 永远为 true。
+        let data = await providerMessage(session, "traffic", timeout: 2)
         guard let data,
               let payload = try? JSONDecoder().decode(TrafficPayload.self, from: data) else { return }
         let now = Date()
@@ -605,41 +602,51 @@ final class TunnelController: ObservableObject {
     /// 1. 优先问扩展（`sendProviderMessage`），拿实时计数；
     /// 2. 扩展不回话时，直接读 App Group 里的 `proxy.log`——扩展写的日志 App 进程也能读，
     ///    这样「扩展到底跑没跑、走到哪一步」不再依赖那条 ad hoc 消息是否通。
+    /// v85：给 provider 消息加超时兜底。
+    /// 原来 `sendProviderMessage` 不回包时 continuation 永不 resume，`diagnostics` 一直是 nil，
+    /// 界面就永远停在「正在读隧道计数」（用户报的「时间长了或杀后台进去不计数」就是这个）。
+    private func providerMessage(_ session: NETunnelProviderSession,
+                                 _ command: String,
+                                 timeout: TimeInterval) async -> Data? {
+        let once = ProviderMessageOnce()
+        DispatchQueue.main.asyncAfter(deadline: .now() + timeout) { once.finish(nil) }
+        return await withCheckedContinuation { (cont: CheckedContinuation<Data?, Never>) in
+            once.arm(cont)
+            do {
+                try session.sendProviderMessage(Data(command.utf8)) { data in once.finish(data) }
+            } catch {
+                once.finish(nil)
+            }
+        }
+    }
+
     func refreshDiagnostics() async {
+        // v85：App 被杀后重启时 manager 可能是 nil，先自己重新加载一次，不再干等。
+        if manager == nil { _ = try? await loadOrCreateManager() }
         guard let manager, let session = manager.connection as? NETunnelProviderSession else {
-            diagnostics = TunnelDiagnostics.fallback(
-                config: config,
-                log: ProxyLog.recentLines(limit: 40),
-                note: "取不到 NETunnelProviderSession（VPN 配置可能未安装）"
-            )
+            if diagnostics == nil {
+                diagnostics = TunnelDiagnostics.fallback(config: config,
+                                                        log: ProxyLog.recentLines(limit: 40),
+                                                        note: "取不到 NETunnelProviderSession（VPN 配置可能未安装）")
+            }
+            diagnosticsNote = "取不到 NETunnelProviderSession（VPN 配置可能未安装）"
+            refreshSystemProxy()
             return
         }
-        do {
-            let response = try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Data?, Error>) in
-                do {
-                    try session.sendProviderMessage(Data("diag".utf8)) { data in
-                        cont.resume(returning: data)
-                    }
-                } catch {
-                    cont.resume(throwing: error)
-                }
+
+        let response = await providerMessage(session, "diag", timeout: 3)
+        if let response, !response.isEmpty,
+           let decoded = try? JSONDecoder().decode(TunnelDiagnostics.self, from: response) {
+            diagnostics = decoded
+            diagnosticsNote = nil
+        } else {
+            // v85：读不到就保留上一次成功的计数，别把界面打成 0；只有从未成功过才给占位。
+            if diagnostics == nil {
+                diagnostics = TunnelDiagnostics.fallback(config: config,
+                                                        log: ProxyLog.recentLines(limit: 40),
+                                                        note: "扩展 3 秒没回诊断")
             }
-            if let response, !response.isEmpty,
-               let decoded = try? JSONDecoder().decode(TunnelDiagnostics.self, from: response) {
-                diagnostics = decoded
-            } else {
-                diagnostics = TunnelDiagnostics.fallback(
-                    config: config,
-                    log: ProxyLog.recentLines(limit: 40),
-                    note: "扩展没返回数据"
-                )
-            }
-        } catch {
-            diagnostics = TunnelDiagnostics.fallback(
-                config: config,
-                log: ProxyLog.recentLines(limit: 40),
-                note: describe(error)
-            )
+            diagnosticsNote = response == nil ? "扩展 3 秒没回诊断（隧道可能正在重启）" : "扩展回的诊断解析失败"
         }
         refreshSystemProxy()
     }
@@ -1242,5 +1249,36 @@ enum BillingGuardPreference {
             return value > 0 ? value : 100
         }
         set { UserDefaults.standard.set(newValue, forKey: thresholdKey) }
+    }
+}
+
+/// v85：provider 消息的回调只允许结算一次（超时与正常回包竞速），否则 continuation 会被 resume 两次。
+private final class ProviderMessageOnce: @unchecked Sendable {
+    private let lock = NSLock()
+    private var finished = false
+    private var continuation: CheckedContinuation<Data?, Never>?
+
+    func arm(_ continuation: CheckedContinuation<Data?, Never>) {
+        lock.lock()
+        if finished {
+            lock.unlock()
+            continuation.resume(returning: nil)
+            return
+        }
+        self.continuation = continuation
+        lock.unlock()
+    }
+
+    func finish(_ value: Data?) {
+        lock.lock()
+        if finished {
+            lock.unlock()
+            return
+        }
+        finished = true
+        let pending = continuation
+        continuation = nil
+        lock.unlock()
+        pending?.resume(returning: value)
     }
 }

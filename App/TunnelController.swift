@@ -110,6 +110,12 @@ final class TunnelController: ObservableObject {
             self.manager = manager
             try manager.connection.startVPNTunnel()
             refreshStatus()
+            // v64：每次启动隧道后自动清一次日志与流量计数，导出的诊断只含本次会话，
+            // 不用再手动「一键清除缓存」。等 1.2 秒让扩展就绪，否则 resetTraffic 会打空。
+            Task { @MainActor [weak self] in
+                try? await Task.sleep(nanoseconds: 1_200_000_000)
+                await self?.clearCache()
+            }
         } catch {
             errorMessage = describe(error)
         }

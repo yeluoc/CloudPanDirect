@@ -808,13 +808,22 @@ public enum TrafficFormat {
 public enum GatewayPortPolicy {
 
     /// 必须直连、绝不给网关的端口。
+    ///
+    /// v64 的两处修正（都有实测/日志依据）：
+    /// - **14000 移出黑名单**：上一版把 QQ 的 14000 一起排除了，但 QQ 空间视频真正的传输通道
+    ///   就是 `123.125.0.210:14000`、`153.3.244.48:14000`，实测网关 CONNECT 直接 200（57–81ms）。
+    ///   视频播不动正是因为它被排除、只能走计费直连（日志里 3.2MB 用了 116 秒）。
+    /// - **8081 加入黑名单**：`ins-*.ias.tencent-cloud.net:8081` 在日志里 242 条，每条都被网关
+    ///   晾 4.4 秒只回 109 字节错误页，纯浪费。
+    /// 5533/5005/5010 保持直连：实测网关对它们只回 503，且是 P2P 私有协议，走网关没意义。
     public static let forcedDirect: Set<Int> = [
         21, 22, 23, 25,           // 文件/邮件/SSH/ftp
         53, 123,                  // DNS / NTP
         110, 143, 465, 587,       // 收信与提交邮件
         993, 995, 554,            // IMAPS / POP3S / RTSP
         5223, 5228,               // APNs：走网关会掉推送，Apple 也校验来源
-        5533, 5005, 5010, 14000   // QQ 的 P2P/中转端口：走网关 6 秒超时且不免流
+        5533, 5005, 5010,         // QQ 的 P2P 私有协议：实测网关 503
+        8081                      // 腾讯云监控上报：实测网关只回 109 字节错误页
     ]
 
     /// 常规网页端口：直接走网关，不必额外试探。
@@ -893,5 +902,31 @@ public enum GatewayHostPolicy {
     /// 值不值得交给网关试。
     public static func canUseGateway(_ host: String) -> Bool {
         !host.isEmpty && !isIPv6Literal(host)
+    }
+}
+
+/// v64：一律直连、不给网关的主机白名单。
+///
+/// 日志里 `api.ipify.org` 走网关是 `exit=未完成 ms=4733`——网关连不上它，
+/// 「显示当前 IP」这个功能就一直查不出来。IP 查询本身没有免流价值，
+/// 直接把这几家查询服务钉死成直连，功能才稳。
+public enum DirectHostPolicy {
+
+    private static let hosts: Set<String> = [
+        "api.ipify.org",
+        "ipify.org",
+        "myip.ipip.net",
+        "ipip.net",
+        "ipinfo.io",
+        "api.ip.sb",
+        "ip.sb",
+        "ifconfig.me",
+        "icanhazip.com"
+    ]
+
+    public static func isDirectOnly(_ host: String) -> Bool {
+        let value = host.lowercased()
+        if hosts.contains(value) { return true }
+        return hosts.contains { value.hasSuffix("." + $0) }
     }
 }

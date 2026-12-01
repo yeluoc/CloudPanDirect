@@ -987,6 +987,28 @@ enum USDNSMap {
         return entry.host
     }
 
+    /// v64：把 AAAA 查询的响应改写成「NOERROR + 0 条记录」。
+    ///
+    /// 日志里 34 条 `exit=未完成 up=0 down=0` 全是 IPv6 目标（`2408:871a:1901:15:2e:::443` 之类）：
+    /// 隧道只做了 IPv4，App 拿到 AAAA 去连就是死路——QQ 空间的视频/图片 CDN 一走 IPv6 就卡住。
+    /// 把这个响应抹成空答，App 会立刻退回 A 记录（IPv4）走隧道，不再空等。
+    static func stripAAAA(_ bytes: [UInt8]) -> [UInt8]? {
+        guard bytes.count >= 12 else { return nil }
+        let qd = Int(bytes[4]) << 8 | Int(bytes[5])
+        guard qd == 1 else { return nil }
+        guard let (_, afterName) = readName(bytes, 12) else { return nil }
+        var i = afterName
+        guard i + 4 <= bytes.count else { return nil }
+        let qtype = Int(bytes[i]) << 8 | Int(bytes[i + 1])
+        guard qtype == 28 else { return nil }          // 28 = AAAA
+        i += 4
+        var out = Array(bytes[0..<2])                   // 原 ID
+        out += [0x81, 0x80]                             // QR=1 RD=1 RA=1，RCODE=0
+        out += [0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]
+        out += Array(bytes[12..<i])                     // 原 question 段
+        return out
+    }
+
     static func parse(_ bytes: [UInt8]) {
         guard bytes.count >= 12 else { return }
         let qd = Int(bytes[4]) << 8 | Int(bytes[5])
@@ -1257,15 +1279,12 @@ final class USForwarder {
             // v44：没域名也不再直接放弃。实测网关接受纯 IP 的 CONNECT
             // （`CONNECT 180.97.253.39:80@hydownload.pan.wo.cn` → 200），
             // 腾讯视频 CDN 那 29.8MB 裸 IP 下载就是被旧规则「没域名就直连」漏掉的。
-            // v63：只有常规网页端口才按 IP 走网关。非常规端口（CDN 的 58001/4430 之类）拿不到域名
-            // 就别试了——网关对这些端口要 3 秒才超时，而游戏/私有协议永远给不出域名，白等只会卡连接。
-            if GatewayPortPolicy.isWeb(Int(session.targetPort)) {
-                ipTunnel += 1
-                connectViaGateway(session, host: usDescription(session.targetIP))
-            } else {
-                directTcp += 1
-                connectDirect(session)
-            }
+            // v63 曾让非常规端口在这种情况直接直连。v64 撤回：QQ 空间视频的传输通道
+            // （`123.125.0.210:14000`、`36.135.25.88:49155`、`119.188.3.198:55001`）
+            // 实测网关 CONNECT 直接 200，走网关才免流；拿不到域名不代表不能走，按 IP 试一次。
+            // 非常规端口只试 1 个网关（见 gatewayRetryOrDirect），失败就直连并记 5 分钟跳过。
+            ipTunnel += 1
+            connectViaGateway(session, host: usDescription(session.targetIP))
         }
     }
 
@@ -1356,6 +1375,13 @@ final class USForwarder {
                             self.pumpUpstream(session)
                             return
                         }
+                        // v64：503 是 squid 连不上目标（P2P 端口常见，实测同一目标 200/503 交替），
+                        // 记进跳过表，10 分钟内同目标 IP:端口 直接直连，别每条都串一遍。
+                        if first.contains(" 503"), !GatewayPortPolicy.isWeb(Int(session.targetPort)) {
+                            GatewaySkipCache.shared.skip(host: usDescription(session.targetIP),
+                                                         port: Int(session.targetPort),
+                                                         seconds: 600)
+                        }
                         // 非 200：这条网关不通，回退直连（目标数据还没开始，安全）
                         // v52：这一次失败不再直接判死。先换下一个网关，整圈走完才直连——
                         // 诊断里那条 1.3MB 的 csyrtcs 视频，就是一次握手失败被打成计费的。
@@ -1380,7 +1406,11 @@ final class USForwarder {
     /// 网关这条不通时：换下一个网关，最多再试 2 个（共 3 次），全不通才直连。
     /// v62：原来要把 5–6 个网关走完一圈，每圈单次超时上限又长，长连接被拖死；3 次足够判定。
     private func gatewayRetryOrDirect(_ session: USTCPSession, host: String) {
-        let total = min(3, max(1, gateway?.orderedServers.count ?? 1))
+        // v64：非常规端口只试 1 个网关。实测这类端口要么直接 200，要么 503/超时，
+        // 轮换 3 个网关只会把首次建连拖到 9 秒（视频分片等不起）；失败后靠跳过缓存直连。
+        let total = GatewayPortPolicy.isWeb(Int(session.targetPort))
+            ? min(3, max(1, gateway?.orderedServers.count ?? 1))
+            : 1
         session.gatewayAttempts += 1
         session.connection = nil
         if session.gatewayAttempts < total {
@@ -1587,10 +1617,15 @@ final class USForwarder {
             self.queue.async {
                 if let data, !data.isEmpty {
                     flow.lastActive = Date()
-                    if flow.targetPort == 53 { USDNSMap.parse([UInt8](data)) }
+                    var payload = [UInt8](data)
+                    if flow.targetPort == 53 {
+                        USDNSMap.parse(payload)
+                        // v64：AAAA 空答，堵掉 IPv6 死路（见 stripAAAA 注释）。
+                        if let patched = USDNSMap.stripAAAA(payload) { payload = patched }
+                    }
                     let udpBytes = USUDP.build(src: flow.targetIP, srcPort: flow.targetPort,
                                                dst: flow.clientIP, dstPort: flow.clientPort,
-                                               payload: [UInt8](data))
+                                               payload: payload)
                     self.write([USIP.build(src: flow.targetIP, dst: flow.clientIP, proto: USProto.udp, payload: udpBytes)])
                 }
                 if error != nil || isComplete {
@@ -1617,8 +1652,8 @@ final class USForwarder {
                 session.waitingForHost = false
                 if let host = USDNSMap.host(for: usDescription(session.targetIP)) {
                     connectViaGateway(session, host: host)
-                } else if gateway != nil, GatewayPortPolicy.isWeb(Int(session.targetPort)) {
-                    // 同上：没域名就按目标 IP 走网关，不直连。v63 起只对常规网页端口这么做。
+                } else if gateway != nil {
+                    // 同上：没域名就按目标 IP 走网关，不直连。v64 起非常规端口也这么走。
                     ipTunnel += 1
                     connectViaGateway(session, host: usDescription(session.targetIP))
                 } else {

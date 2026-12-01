@@ -434,6 +434,17 @@ final class ProxySession {
         // v63：目标如果是 IPv6 字面量，网关百分之百过不去（`CONNECT 2408:...:443@后缀` 被 squid 403），
         // 连规则命中的也直接改成直连，省掉「5 个网关 × 4 秒」的白等。
         // 日志里 34 条 `未完成` 全是这种，占满了 QQ 空间视频/图片的 IPv6 CDN 请求。
+        // v64：IP 查询服务一律直连（走网关会「未完成」，显示当前 IP 就永远查不出来）。
+        if decision.mode == .gateway, DirectHostPolicy.isDirectOnly(destination.host) {
+            decision = RoutingDecision(upstreamHost: destination.host,
+                                       upstreamPort: destination.port,
+                                       template: config.core.https.first,
+                                       deletedHeaderNames: [],
+                                       scheme: isConnect ? .https : .http,
+                                       mode: .passthrough,
+                                       gateway: nil)
+            ruleMatchedGateway = false
+        }
         if decision.mode == .gateway, !GatewayHostPolicy.canUseGateway(destination.host) {
             decision = RoutingDecision(upstreamHost: destination.host,
                                        upstreamPort: destination.port,
@@ -530,7 +541,9 @@ final class ProxySession {
         let candidates = selector.ordered()
         // v62：最多试 3 个网关。原来要把 5–6 个全走完，每次失败/超时串行叠加，
         // QQ 的登录与测速连接因此被拖到 30–40 秒（日志：configsvr 31.4s、xmaterial 36.9s、rmonitor 39.8s）。
-        let maxAttempts = min(candidates.count, 3)
+        // v64：非常规端口只试 1 个网关（实测这类端口要么 200 要么 503，轮换只会白等 3 倍时间）；
+        // 常规网页端口仍最多 3 个。
+        let maxAttempts = GatewayPortPolicy.isWeb(realPort) ? min(candidates.count, 3) : 1
         guard attempt < maxAttempts else {
             let reason = lastGatewayNote.isEmpty ? "网关握手失败" : lastGatewayNote
             exitReason = reason
@@ -636,6 +649,10 @@ final class ProxySession {
                     // 哪个出口都还是 403，每条连接都要把 5 个网关串一遍（日志里 bls-log 一条耗时 18 秒）。
                     // 记进跳过表：10 分钟内同 host:port 直接直连。
                     if code == "403" {
+                        GatewaySkipCache.shared.skip(host: self.realHost, port: self.realPort, seconds: 600)
+                    } else if code == "503", !GatewayPortPolicy.isWeb(self.realPort) {
+                        // v64：503 = squid 连不上目标（P2P 端口 200/503 交替）。同样记跳过，
+                        // 免得视频分片每条都要把网关串一遍。
                         GatewaySkipCache.shared.skip(host: self.realHost, port: self.realPort, seconds: 600)
                     }
                     self.cancelUpstream()

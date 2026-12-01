@@ -444,8 +444,10 @@ final class ProxySession {
         // 网关接受 `CONNECT host:80@白名单`（实测 iacc.qq.com:80、pgdt.gtimg.cn:80 全 200），
         // 隧道建好后把 origin-form 请求递进去、响应原样回给客户端——客户端以为在跟源站说话，不能回 200。
         // 这条修的是「腾讯视频广告/埋点的明文 GET 全走计费」那 1.2MB。
+        // v60：8000–8999（HTTP 备用端口）也借网关隧道走——实测网关对 8080/8081 也回 200。
+        // 这条把 `157.148.63.107:8080` 那类明文 GET 从计费转成走网关。
         if !isConnect, decision.mode == .passthrough, gatewayForAll, let gateway,
-           destination.port == 80 || destination.port == 443 {
+           destination.port == 80 || destination.port == 443 || (8000...8999).contains(destination.port) {
             silentTunnel = true
             silentRequestHead = HTTPRewriter.passThrough(original: head)
             silentHeadBytes = head.byteCount

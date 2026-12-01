@@ -886,6 +886,8 @@ final class USUDPFlow {
 enum USHostSniffer {
 
     static func host(from bytes: [UInt8], port: UInt16) -> String? {
+        // v60：8000–8999 的备用 HTTP 端口也按明文 HTTP 取 Host，取不到就走 IP 形态。
+        if (8000...8999).contains(Int(port)) { return httpHost(bytes) ?? tlsSNI(bytes) }
         if port == 443 { return tlsSNI(bytes) ?? httpHost(bytes) }
         if port == 80 { return httpHost(bytes) ?? tlsSNI(bytes) }
         return nil
@@ -1213,7 +1215,10 @@ final class USForwarder {
 
     private func beginUpstream(_ session: USTCPSession) {
         guard !session.closed, session.connection == nil else { return }
-        let webPort = session.targetPort == 443 || session.targetPort == 80
+        // v60：8000–8999 的明文 HTTP 也先试网关（实测 CONNECT 该端口回 200），拿不到域名就按 IP 走网关，
+        // 网关全失败照旧回退直连，不会把连接卡死。
+        let targetPort = session.targetPort
+        let webPort = targetPort == 443 || targetPort == 80 || (8000...8999).contains(Int(targetPort))
         if gateway != nil, webPort {
             // 先不建连：等客户端第一个载荷，从里面取域名。
             // 拿不到域名也不放弃——网关实测接受纯 IP 的 CONNECT，见 trySniff。

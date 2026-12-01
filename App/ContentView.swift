@@ -554,6 +554,8 @@ struct ContentView: View {
 
     private func saveShoutingVariant(_ variant: Int) {
         guard shoutingVariant != variant else { return }
+        let oldSuffix = shoutingVariant == 0 ? shoutingSuffixA : shoutingSuffixB
+        let newSuffix = variant == 0 ? shoutingSuffixA : shoutingSuffixB
         shoutingVariant = variant
         var next = profile
         next.shoutingVariant = variant
@@ -561,6 +563,11 @@ struct ContentView: View {
         profile = next
         shoutingRows = GatewayRow.rows(from: ConfigStore.loadGateway(next) ?? next.defaultPolicy)
         controller.reloadGatewayPolicy()
+        // v60：切 A/B 后把已存手厅配置的 first 后缀同步成当前变体，
+        // 否则「当前使用的配置」里仍显示上一个变体的后缀（握手本来就用 activeSuffix，这里只是让配置与实际一致）。
+        if oldSuffix != newSuffix, let error = controller.syncShoutingSuffix(from: oldSuffix, to: newSuffix) {
+            gatewaySaveNote = "后缀同步失败：\(error)"
+        }
         if controller.isActive && profile.kind == .shouting {
             gatewaySaveNote = "已切到 \(variant == 0 ? "A" : "B")，正在重启手厅隧道（间隔 2 秒）…"
             Task {

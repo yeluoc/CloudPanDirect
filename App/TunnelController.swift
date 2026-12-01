@@ -832,6 +832,8 @@ struct TunnelDiagnostics: Decodable {
     let usHostMiss: Int?
     /// 嗅探不到域名、按目标 IP 走网关的条数（v44）。
     let usIpTunnel: Int?
+    /// v67：隧道内被主动丢掉的 QUIC（UDP 443）包数。
+    let usQuicDropped: Int?
     let trafficGateway: Int?
     let trafficDirect: Int?
     let trafficProxyGw: Int?
@@ -932,6 +934,7 @@ struct TunnelDiagnostics: Decodable {
             usDirect: nil,
             usHostMiss: nil,
             usIpTunnel: nil,
+            usQuicDropped: nil,
             trafficGateway: nil,
             trafficDirect: nil,
             trafficProxyGw: nil,

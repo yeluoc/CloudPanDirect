@@ -1221,6 +1221,21 @@ struct DirectAllowlistView: View {
                 } footer: {
                     Text("保存后 2 秒内生效，扩展侧自动刷新，不用重连隧道。左滑可删除。")
                 }
+
+                Section {
+                    Button("从日志自动补充（网关 403 的域名）") {
+                        let added = DirectAllowlist.autoHarvest(from: ProxyLog.recentLines(limit: 4000))
+                        rows = DirectAllowlist.rawDomains()
+                        hint = added.isEmpty
+                            ? "日志里没有新的 403 域名（已有的都在名单里）"
+                            : "已补充 \(added.count) 条：" + added.joined(separator: "、")
+                    }
+                    Toggle("连接时自动补充", isOn: Binding(
+                        get: { DirectAllowlist.autoHarvestEnabled },
+                        set: { DirectAllowlist.autoHarvestEnabled = $0 }))
+                } footer: {
+                    Text("只认日志里 GATEWAY403 标记的目标：网关对某些域名一律回 403（如 *.bcebos.com），加进来只是省掉白等，流量仍会计费。手动添加随时可用。")
+                }
             }
             .navigationTitle("域名直连名单")
             .navigationBarTitleDisplayMode(.inline)

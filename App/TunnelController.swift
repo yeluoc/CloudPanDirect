@@ -218,6 +218,7 @@ final class TunnelController: ObservableObject {
         gatewayRateNow = gatewayRateEMA
         directRateNow = directRateEMA
         checkBillingGuard(direct: payload.direct)
+        maybeAutoHarvestAllowlist()
         trafficSeries.append(TrafficSample(at: now, gatewayRate: gatewayRateEMA, directRate: directRateEMA))
         if trafficSeries.count > Self.trafficCapacity {
             trafficSeries.removeFirst(trafficSeries.count - Self.trafficCapacity)
@@ -279,6 +280,21 @@ final class TunnelController: ObservableObject {
         }
     }
     @Published private(set) var billingAlert: String?
+    /// v81：日志里已知的「网关必 403」域名会自动补进直连名单，界面显示当前条数。
+    @Published private(set) var allowlistCount = DirectAllowlist.domains().count
+    private var lastAutoHarvest = Date.distantPast
+
+    /// v81：把 GATEWAY403 的目标域名自动补进直连名单，60 秒最多一次。
+    private func maybeAutoHarvestAllowlist() {
+        guard DirectAllowlist.autoHarvestEnabled else { return }
+        let now = Date()
+        guard now.timeIntervalSince(lastAutoHarvest) >= 60 else { return }
+        lastAutoHarvest = now
+        let added = DirectAllowlist.autoHarvest(from: ProxyLog.recentLines(limit: 2000))
+        guard !added.isEmpty else { return }
+        allowlistCount = DirectAllowlist.domains().count
+        ProxyLog.info("直连名单自动补充：+\(added.count) → \(added.joined(separator: "、"))")
+    }
     /// v78：横幅可以手动清掉，别一直挂在界面上。
     func clearBillingAlert() { billingAlert = nil }
     private var billingBaseline = 0

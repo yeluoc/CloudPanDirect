@@ -285,6 +285,8 @@ final class ProxySession {
     private var exitReason = ""
     /// 上一次网关失败的具体原因（拒绝码 / 无响应 / 超时）。
     private var lastGatewayNote = ""
+    /// v81：同一次运行里同一目标只记一次 GATEWAY403。
+    private var gateway403Noted = Set<String>()
     /// 网关应答单独缓冲：`pending` 里存着客户端自己的请求头，
     /// 两个缓冲混在一起会把「客户端头」当成「网关应答」来解析（状态永远解析不出来）。
     private var gatewayInbox = Data()
@@ -520,6 +522,14 @@ final class ProxySession {
     // MARK: - 免流网关
 
     /// 把客户端请求头从 `pending` 摘掉，只留下头之后可能已经到达的字节（如管线化的 TLS 首包）。
+    /// v81：403 标记去重。
+    private func noteGateway403(_ host: String) -> Bool {
+        guard !gateway403Noted.contains(host) else { return false }
+        if gateway403Noted.count > 512 { gateway403Noted.removeAll() }
+        gateway403Noted.insert(host)
+        return true
+    }
+
     private func trimHeadFromPending(_ head: HTTPRequestHead) {
         guard !headTrimmedFromPending, pending.count >= head.byteCount else { return }
         pending = Data(pending.dropFirst(head.byteCount))
@@ -648,6 +658,10 @@ final class ProxySession {
                     // 记进跳过表：10 分钟内同 host:port 直接直连。
                     if code == "403" {
                         GatewaySkipCache.shared.skip(host: self.realHost, port: self.realPort, seconds: 120)
+                        // v81：固定格式记一笔，App 侧扫日志把「网关必 403」的域名自动补进直连名单。
+                        if self.noteGateway403(self.realHost) {
+                            ProxyLog.info("GATEWAY403 host=\(self.realHost) port=\(self.realPort)")
+                        }
                     } else if code == "503", !GatewayPortPolicy.isWeb(self.realPort) {
                         // v64：503 = squid 连不上目标（P2P 端口 200/503 交替）。同样记跳过，
                         // 免得视频分片每条都要把网关串一遍。

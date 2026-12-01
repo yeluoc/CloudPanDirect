@@ -1057,6 +1057,16 @@ final class USForwarder {
     private var hotBlocked: [String: Date] = [:]
     /// v79：直连名单命中的日志节流（同一域名 60 秒只记一行，别把 3000 行日志挤爆）。
     private var allowlistLoggedAt: [String: Date] = [:]
+    /// v81：GATEWAY403 去重。
+    private var gateway403Noted = Set<String>()
+
+    /// v81：同一目标只记一次 403 标记。
+    private func noteGateway403(_ host: String) -> Bool {
+        guard !gateway403Noted.contains(host) else { return false }
+        if gateway403Noted.count > 512 { gateway403Noted.removeAll() }
+        gateway403Noted.insert(host)
+        return true
+    }
     private(set) var gwTcp = 0
     private(set) var gwTcpFail = 0
     private(set) var directTcp = 0
@@ -1248,14 +1258,16 @@ final class USForwarder {
             if now < until { return false }
             hotBlocked[key] = nil
         }
-        if let item = hotTargets[key], now < item.until, item.hits >= 10 { return true }
+        if let item = hotTargets[key], now < item.until, item.hits >= 20 { return true }
         var hits = 1
         var since = now
         if let item = hotTargets[key], now.timeIntervalSince(item.since) < 60, now < item.until {
             hits = item.hits + 1
             since = item.since
         }
-        if hits >= 10 {
+        // v81：门槛 10 → 20（60 秒内）。日志里 157.148.62.201 这类目标既有免流也有直连，
+        // 10 条就判「高频轮询」会把本该走网关的流量推去计费；20 条才更接近真轮询。
+        if hits >= 20 {
             if hotTargets.count > 256 { hotTargets.removeAll() }
             hotTargets[key] = (hits: hits, since: since, until: now.addingTimeInterval(300))
             ProxyLog.info("USHOT \(key) 60 秒内第 \(hits) 条，改直连 5 分钟（轮询/心跳类，网关延迟会叠成超时）")
@@ -1375,6 +1387,10 @@ final class USForwarder {
                             if !rest.isEmpty { self.sendToClient(session, payload: [UInt8](rest)) }
                             self.pumpUpstream(session)
                             return
+                        }
+                        // v81：网关 403（目标不在免流白名单内）也记一笔固定格式，供 App 侧自动补名单。
+                        if first.contains(" 403"), self.noteGateway403(host) {
+                            ProxyLog.info("GATEWAY403 host=\(host) port=\(session.targetPort)")
                         }
                         // v64：503 是 squid 连不上目标（P2P 端口常见，实测同一目标 200/503 交替），
                         // 记进跳过表，10 分钟内同目标 IP:端口 直接直连，别每条都串一遍。

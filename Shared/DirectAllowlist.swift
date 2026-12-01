@@ -95,6 +95,63 @@ public enum DirectAllowlist {
         return result
     }
 
+    /// v81：自动补充开关（只影响 App 侧采集，已存名单不受影响）。
+    private static let autoKey = "direct.autoHarvest"
+
+    public static var autoHarvestEnabled: Bool {
+        get { (UserDefaults.standard.object(forKey: autoKey) as? Bool) ?? true }
+        set { UserDefaults.standard.set(newValue, forKey: autoKey) }
+    }
+
+    /// 从日志里挑出「网关返回 403」的目标域名。
+    /// 归并规则：同一注册域出现 ≥2 个不同子域时收成注册域（`*.bcebos.com` 这种全家 403 的情况）；
+    /// 只出现过一次 403 时按精确域名记，避免误伤同域下本来能免流的子域。
+    public static func harvest(from lines: [String]) -> [String] {
+        var hosts = Set<String>()
+        for line in lines {
+            guard let range = line.range(of: "GATEWAY403 host=") else { continue }
+            let tail = line[range.upperBound...]
+            let raw = tail.split(whereSeparator: { $0 == " " || $0 == "\t" }).first.map(String.init) ?? ""
+            if let value = normalize(raw) { hosts.insert(value) }
+        }
+        guard !hosts.isEmpty else { return [] }
+
+        var grouped: [String: Set<String>] = [:]
+        for host in hosts { grouped[registrableDomain(host), default: []].insert(host) }
+        var candidates: [String] = []
+        for (domain, subs) in grouped {
+            if subs.count >= 2 { candidates.append(domain) } else { candidates.append(contentsOf: subs) }
+        }
+
+        let existing = domains()
+        let fresh = candidates.filter { candidate in
+            !existing.contains { $0 == candidate || candidate.hasSuffix("." + $0) }
+        }
+        return Array(Set(fresh)).sorted()
+    }
+
+    /// 采集并落盘，返回真正新增的条目。
+    @discardableResult
+    public static func autoHarvest(from lines: [String]) -> [String] {
+        let fresh = harvest(from: lines)
+        guard !fresh.isEmpty else { return [] }
+        save(domains() + fresh)
+        return fresh
+    }
+
+    /// 注册域（eTLD+1）的简化算法：常见多段后缀取三段，其余取两段。
+    static func registrableDomain(_ host: String) -> String {
+        let labels = host.split(separator: ".")
+        guard labels.count >= 2 else { return host }
+        let multiLevel = ["com.cn", "net.cn", "org.cn", "gov.cn", "edu.cn",
+                          "co.uk", "com.hk", "com.tw", "co.jp", "com.au"]
+        let lastTwo = labels.suffix(2).joined(separator: ".")
+        if multiLevel.contains(lastTwo), labels.count >= 3 {
+            return labels.suffix(3).joined(separator: ".")
+        }
+        return lastTwo
+    }
+
     /// 目标域名是否命中名单（后缀匹配：`bcebos.com` 命中 `x.bcebos.com` 与 `bcebos.com`）。
     public static func matches(_ host: String) -> Bool {
         matches(host, in: domains())

@@ -272,6 +272,8 @@ final class TunnelController: ObservableObject {
         }
     }
     @Published private(set) var billingAlert: String?
+    /// v78：横幅可以手动清掉，别一直挂在界面上。
+    func clearBillingAlert() { billingAlert = nil }
     private var billingBaseline = 0
     private var billingCoolDownUntil: Date?
 
@@ -371,7 +373,7 @@ final class TunnelController: ObservableObject {
     }
 
     /// 自动重启隧道：先把当前连接停掉，等一秒半再起，让扩展用干净状态重建。
-    /// v77：抽成通用实现，计费守护与配置热更新各传各的原因，日志不再张冠李戴。
+    /// v77：抽成通用实现，按传入原因写日志，不再固定写「计费守护」。
     private func restartTunnel(reason: String) {
         guard isActive else { return }
         ProxyLog.info("自动重启隧道（\(reason)）")
@@ -379,46 +381,13 @@ final class TunnelController: ObservableObject {
         Task { @MainActor in
             try? await Task.sleep(nanoseconds: 1_800_000_000)
             await start()
-        }
-    }
-
-    // MARK: - 配置热更新（v76）
-
-    /// 从 URL 拉一份 JSON 覆盖当前配置。
-    /// iOS 不允许热更可执行代码（签名校验），但配置 / 规则 / 网关列表可以热更，重启隧道即生效。
-    func applyHotConfig(from text: String) async -> String? {
-        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard let url = URL(string: trimmed), let scheme = url.scheme?.lowercased(),
-              scheme == "http" || scheme == "https" else {
-            return "地址要 http:// 或 https:// 开头"
-        }
-        do {
-            var request = URLRequest(url: url)
-            request.timeoutInterval = 15
-            request.cachePolicy = .reloadIgnoringLocalCacheData
-            let (data, response) = try await URLSession.shared.data(for: request)
-            if let http = response as? HTTPURLResponse, http.statusCode >= 400 {
-                return "服务器返回 \(http.statusCode)"
+            // v78：旧连接偶尔还没完全停，第一次 start 会抛 configurationInvalid；隔 2 秒再试一次。
+            if errorMessage != nil {
+                ProxyLog.error("自动重启首次失败，2 秒后重试：\(errorMessage ?? "")")
+                errorMessage = nil
+                try? await Task.sleep(nanoseconds: 2_000_000_000)
+                await start()
             }
-            guard let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-                return "下载到的不是 JSON 对象"
-            }
-            guard let formatted = try? JSONSerialization.data(withJSONObject: object,
-                                                              options: [.prettyPrinted, .sortedKeys]) else {
-                return "JSON 格式化失败"
-            }
-            let text = String(decoding: formatted, as: UTF8.self)
-            let profile = ProfileStore.load()
-            switch saveConfigText(text, for: profile) {
-            case .success:
-                ProxyLog.info("配置热更新完成：\(url.absoluteString)")
-                if isActive { restartTunnel(reason: "配置热更新") }
-                return nil
-            case .failure(let error):
-                return error.errorDescription ?? "保存失败"
-            }
-        } catch {
-            return "下载失败：\(error.localizedDescription)"
         }
     }
 

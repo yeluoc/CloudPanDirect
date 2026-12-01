@@ -24,10 +24,6 @@ struct ContentView: View {
     @State private var profile: ProxyProfile = ProfileStore.load()
     @State private var showingPreset = false
     @State private var showingLiveLog = false
-    /// v76：配置热更新的地址输入。
-    @State private var showingHotConfig = false
-    /// v77：地址存下来，下次打开自动带上次的，不用重粘。
-    @AppStorage("hotConfig.url") private var hotConfigURL = ""
     /// v77：计费异常日志查看器。
     @State private var showingBillingLogs = false
     /// v67：隧道内丢 QUIC（UDP 443）开关。存 App Group，扩展侧 2 秒刷新一次，拨完不用重开隧道。
@@ -141,9 +137,6 @@ struct ContentView: View {
                     Button("当前使用的配置") {
                         showingPreset = true
                     }
-                    Button("配置热更新（从 URL）") {
-                        showingHotConfig = true
-                    }
                     // v67：QUIC 在隧道里只能直连转发（免不了流、还常卡）。丢掉 UDP 443，App 退回 TCP 走网关。
                     Toggle(isOn: $dropQUIC) {
                         VStack(alignment: .leading, spacing: 2) {
@@ -176,6 +169,8 @@ struct ContentView: View {
                                 .font(.caption2)
                                 .textSelection(.enabled)
                                 .foregroundStyle(.secondary)
+                            Button("清除") { controller.clearBillingAlert() }
+                                .font(.caption2)
                         }
                         .padding(.vertical, 2)
                     }
@@ -417,24 +412,6 @@ struct ContentView: View {
             }
             .sheet(item: $exportFile) { file in
                 ShareSheet(items: [file.url])
-            }
-            .alert("配置热更新", isPresented: $showingHotConfig) {
-                TextField("https://…/svpn.json", text: $hotConfigURL)
-                    .textInputAutocapitalization(.never)
-                    .autocorrectionDisabled()
-                Button("更新") {
-                    let address = hotConfigURL
-                    Task {
-                        if let failure = await controller.applyHotConfig(from: address) {
-                            alertMessage = failure
-                        } else {
-                            alertMessage = "配置已更新。隧道已按新配置重启，规则与出口即时生效。"
-                        }
-                    }
-                }
-                Button("取消", role: .cancel) {}
-            } message: {
-                Text("拉一份与 svpn.json 同结构的 JSON 覆盖当前配置。iOS 不允许热更可执行代码（签名校验），但配置、规则、网关列表可以这样热更。")
             }
             .alert("提示", isPresented: alertBinding) {
                 Button("好", role: .cancel) {}

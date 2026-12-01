@@ -136,21 +136,21 @@ public struct GatewayPolicy: Codable, Equatable {
         ]
     )
 
-    /// 手厅直连：网关 IP 与云盘那套一模一样（Mihomo X v1.9.82 原样），
+    /// 反诈直连：网关 IP 与云盘那套一模一样（Mihomo X v1.9.82 原样），
     /// 差别只在 `@` 后面的白名单后缀，所以按后缀现造，App 里可以把后缀改成自己的。
-    public static func shoutingDirect(suffix: String, name: String) -> GatewayPolicy {
+    public static func fraudDirect(suffix: String, name: String) -> GatewayPolicy {
         GatewayPolicy(name: name,
-                      note: "手厅直连 · 后缀 \(suffix)",
+                      note: "反诈直连 · 后缀 \(suffix)",
                       pathHost: suffix,
                       delHost: true,
-                      servers: shoutingGateways)
+                      servers: fraudGateways)
     }
 
-    public static let shoutingDirectA = shoutingDirect(suffix: ProxyProfile.defaultSuffixA, name: "手厅直连A")
-    public static let shoutingDirectB = shoutingDirect(suffix: ProxyProfile.defaultSuffixB, name: "手厅直连B")
+    public static let fraudDirectA = fraudDirect(suffix: ProxyProfile.defaultSuffixA, name: "反诈直连A")
+    public static let fraudDirectB = fraudDirect(suffix: ProxyProfile.defaultSuffixB, name: "反诈直连B")
 
-    /// 手厅直连（A/B 共用）的五个联通网关，与云盘直连同 IP、同 443 端口。
-    public static let shoutingGateways: [GatewayEndpoint] = [
+    /// 反诈直连（A/B 共用）的五个联通网关，与云盘直连同 IP、同 443 端口。
+    public static let fraudGateways: [GatewayEndpoint] = [
         GatewayEndpoint(name: "保定联通A", host: "110.242.70.68"),
         GatewayEndpoint(name: "保定联通B", host: "110.242.70.69"),
         GatewayEndpoint(name: "南京联通A", host: "153.3.237.117"),
@@ -158,20 +158,20 @@ public struct GatewayPolicy: Codable, Equatable {
         GatewayEndpoint(name: "北京联通D", host: "39.156.69.198")
     ]
 
-    public static func shoutingDirect(variant: Int) -> GatewayPolicy {
-        variant == 1 ? .shoutingDirectB : .shoutingDirectA
+    public static func fraudDirect(variant: Int) -> GatewayPolicy {
+        variant == 1 ? .fraudDirectB : .fraudDirectA
     }
 }
 
-/// 两套免流方案：联通云盘 / 手厅直连。各自一份网关配置，互不覆盖。
+/// 两套免流方案：联通云盘 / 反诈直连。各自一份网关配置，互不覆盖。
 public enum ProxyProfileKind: String, Codable, CaseIterable {
     case pan = "pan"
-    case shouting = "shouting"
+    case fraud = "fraud"
 
     public var title: String {
         switch self {
         case .pan: return "联通云盘"
-        case .shouting: return "手厅直连"
+        case .fraud: return "反诈直连"
         }
     }
 
@@ -179,7 +179,7 @@ public enum ProxyProfileKind: String, Codable, CaseIterable {
     public var gatewayFileName: String {
         switch self {
         case .pan: return TunnelConstants.gatewayFileName   // cloudpan-direct.json
-        case .shouting: return "shouting-direct.json"
+        case .fraud: return "fraud-direct.json"
         }
     }
 
@@ -187,62 +187,78 @@ public enum ProxyProfileKind: String, Codable, CaseIterable {
     public var configFileName: String {
         switch self {
         case .pan: return TunnelConstants.configFileName     // svpn.json
-        case .shouting: return "shouting-svpn.json"
+        case .fraud: return "fraud-svpn.json"
         }
     }
 }
 
 public struct ProxyProfile: Codable, Equatable {
 
-    /// 手厅两套白名单后缀的默认值（取自 Mihomo X `手厅直连A/B.yaml`），App 里可改。
-    public static let defaultSuffixA = "pull.free.video.10010.com"
-    public static let defaultSuffixB = "shoutingtoutiao3.10010.com"
+    /// 反诈两套白名单后缀的默认值（取自 Mihomo X `反诈直连A/B.yaml`），App 里可改。
+    public static let defaultSuffixA = "dm.wo.com.cn"
+    public static let defaultSuffixB = "dm.wo.com.cn:18080"
 
     public var kind: ProxyProfileKind
-    /// 手厅直连当前用哪一套后缀（0=A、1=B）；云盘忽略。
-    public var shoutingVariant: Int
-    /// 手厅 A/B 两套后缀，可编辑；改完会同步写进手厅配置的 https 模板。
-    public var shoutingSuffixA: String
-    public var shoutingSuffixB: String
+    /// 反诈直连当前用哪一套后缀（0=A、1=B）；云盘忽略。
+    public var fraudVariant: Int
+    /// 反诈 A/B 两套后缀，可编辑；改完会同步写进反诈配置的 https 模板。
+    public var fraudSuffixA: String
+    public var fraudSuffixB: String
 
     public init(kind: ProxyProfileKind = .pan,
-                shoutingVariant: Int = 0,
-                shoutingSuffixA: String = ProxyProfile.defaultSuffixA,
-                shoutingSuffixB: String = ProxyProfile.defaultSuffixB) {
+                fraudVariant: Int = 0,
+                fraudSuffixA: String = ProxyProfile.defaultSuffixA,
+                fraudSuffixB: String = ProxyProfile.defaultSuffixB) {
         self.kind = kind
-        self.shoutingVariant = shoutingVariant
-        self.shoutingSuffixA = shoutingSuffixA
-        self.shoutingSuffixB = shoutingSuffixB
+        self.fraudVariant = fraudVariant
+        self.fraudSuffixA = fraudSuffixA
+        self.fraudSuffixB = fraudSuffixB
     }
 
     enum CodingKeys: String, CodingKey {
-        case kind, shoutingVariant, shoutingSuffixA, shoutingSuffixB
+        case kind, fraudVariant, fraudSuffixA, fraudSuffixB
     }
 
     /// 老版本只存了 kind/variant，缺字段时给默认值，不整份解码失败。
     public init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
-        kind = (try? container.decode(ProxyProfileKind.self, forKey: .kind)) ?? .pan
-        shoutingVariant = (try? container.decode(Int.self, forKey: .shoutingVariant)) ?? 0
-        let a = (try? container.decode(String.self, forKey: .shoutingSuffixA)) ?? ""
-        let b = (try? container.decode(String.self, forKey: .shoutingSuffixB)) ?? ""
-        shoutingSuffixA = a.isEmpty ? ProxyProfile.defaultSuffixA : a
-        shoutingSuffixB = b.isEmpty ? ProxyProfile.defaultSuffixB : b
+        // v61：手厅方案已下线。老存档的 kind 是 "shouting"，按枚举名解码会失败退回 pan，
+        // 这里先按字符串读再映射，顺手把老后缀换成反诈默认值，不把老用户降级。
+        let rawKind = (try? container.decode(String.self, forKey: .kind)) ?? "pan"
+        if let parsed = ProxyProfileKind(rawValue: rawKind) {
+            kind = parsed
+        } else {
+            kind = rawKind == "shouting" ? .fraud : .pan
+        }
+        fraudVariant = (try? container.decode(Int.self, forKey: .fraudVariant)) ?? 0
+        let a = (try? container.decode(String.self, forKey: .fraudSuffixA)) ?? ""
+        let b = (try? container.decode(String.self, forKey: .fraudSuffixB)) ?? ""
+        fraudSuffixA = ProxyProfile.sanitizedSuffix(a, fallback: ProxyProfile.defaultSuffixA)
+        fraudSuffixB = ProxyProfile.sanitizedSuffix(b, fallback: ProxyProfile.defaultSuffixB)
+    }
+
+    /// v61：手厅的旧后缀一律视为无效（要求是把手厅配置彻底删掉）。
+    static func sanitizedSuffix(_ value: String, fallback: String) -> String {
+        let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty { return fallback }
+        let legacy = ["pull.free.video.10010.com", "shoutingtoutiao3.10010.com"]
+        if legacy.contains(where: { trimmed.lowercased().contains($0) }) { return fallback }
+        return trimmed
     }
 
     public var title: String { kind.title }
 
-    /// 当前选中的手厅后缀。
-    public var shoutingSuffix: String {
-        shoutingVariant == 1 ? shoutingSuffixB : shoutingSuffixA
+    /// 当前选中的反诈后缀。
+    public var fraudSuffix: String {
+        fraudVariant == 1 ? fraudSuffixB : fraudSuffixA
     }
 
     public var defaultPolicy: GatewayPolicy {
         switch kind {
         case .pan: return .cloudPanDirect
-        case .shouting:
-            return .shoutingDirect(suffix: shoutingSuffix,
-                                   name: "手厅直连\(shoutingVariant == 1 ? "B" : "A")")
+        case .fraud:
+            return .fraudDirect(suffix: fraudSuffix,
+                                   name: "反诈直连\(fraudVariant == 1 ? "B" : "A")")
         }
     }
 }
@@ -252,12 +268,22 @@ public enum ProfileStore {
     private static let fileName = "active-profile.json"
 
     public static func load() -> ProxyProfile {
+        purgeLegacyFiles()
         guard let url = ConfigStore.containerURL()?.appendingPathComponent(fileName),
               let data = try? Data(contentsOf: url),
               let profile = try? JSONDecoder().decode(ProxyProfile.self, from: data) else {
             return ProxyProfile()
         }
         return profile
+    }
+
+    /// v61：手厅方案下线，删掉它遗留的两份文件（网关列表 + svpn 配置）。
+    /// 每次 load 都试一次，文件不存在时失败无害。
+    static func purgeLegacyFiles() {
+        guard let dir = ConfigStore.containerURL() else { return }
+        for name in ["shouting-svpn.json", "shouting-direct.json"] {
+            try? FileManager.default.removeItem(at: dir.appendingPathComponent(name))
+        }
     }
 
     @discardableResult
@@ -275,7 +301,7 @@ public enum ProfileYAML {
     public static func text(for profile: ProxyProfile) -> String {
         switch profile.kind {
         case .pan: return cloudPan
-        case .shouting: return profile.shoutingVariant == 1 ? shoutingB : shoutingA
+        case .fraud: return profile.fraudVariant == 1 ? fraudB : fraudA
         }
     }
 
@@ -318,80 +344,80 @@ proxies:
     udp: false
 """
 
-    public static let shoutingA = """
+    public static let fraudA = """
 proxies:
   - name: 保定联通A
     server: 110.242.70.68
     type: http
     port: 443
-    path: "@pull.free.video.10010.com"
+    path: "@dm.wo.com.cn"
     del_host: true
     udp: false
   - name: 保定联通B
     server: 110.242.70.69
     type: http
     port: 443
-    path: "@pull.free.video.10010.com"
+    path: "@dm.wo.com.cn"
     del_host: true
     udp: false
   - name: 南京联通A
     server: 153.3.237.117
     type: http
     port: 443
-    path: "@pull.free.video.10010.com"
+    path: "@dm.wo.com.cn"
     del_host: true
     udp: false
   - name: 苏州联通A
     server: 157.0.146.158
     type: http
     port: 443
-    path: "@pull.free.video.10010.com"
+    path: "@dm.wo.com.cn"
     del_host: true
     udp: false
   - name: 北京联通D
     server: 39.156.69.198
     type: http
     port: 443
-    path: "@pull.free.video.10010.com"
+    path: "@dm.wo.com.cn"
     del_host: true
     udp: false
 """
 
-    public static let shoutingB = """
+    public static let fraudB = """
 proxies:
   - name: 保定联通A
     server: 110.242.70.68
     type: http
     port: 443
-    path: "@shoutingtoutiao3.10010.com"
+    path: "@dm.wo.com.cn:18080"
     del_host: true
     udp: false
   - name: 保定联通B
     server: 110.242.70.69
     type: http
     port: 443
-    path: "@shoutingtoutiao3.10010.com"
+    path: "@dm.wo.com.cn:18080"
     del_host: true
     udp: false
   - name: 南京联通A
     server: 153.3.237.117
     type: http
     port: 443
-    path: "@shoutingtoutiao3.10010.com"
+    path: "@dm.wo.com.cn:18080"
     del_host: true
     udp: false
   - name: 苏州联通A
     server: 157.0.146.158
     type: http
     port: 443
-    path: "@shoutingtoutiao3.10010.com"
+    path: "@dm.wo.com.cn:18080"
     del_host: true
     udp: false
   - name: 北京联通D
     server: 39.156.69.198
     type: http
     port: 443
-    path: "@shoutingtoutiao3.10010.com"
+    path: "@dm.wo.com.cn:18080"
     del_host: true
     udp: false
 """
@@ -589,11 +615,11 @@ public extension ProxyConfig {
         )
     )
 
-    /// 手厅直连的默认配置：结构照 `svpn.json`，把 https 模板里的白名单后缀换成手厅的。
-    static func shouting(suffix: String) -> ProxyConfig {
+    /// 反诈直连的默认配置：结构照 `svpn.json`，把 https 模板里的白名单后缀换成反诈的。
+    static func fraud(suffix: String) -> ProxyConfig {
         var config = ProxyConfig.fallback
-        config.name = "联通手厅直连"
-        config.note = "手厅直连 · 后缀 \(suffix)"
+        config.name = "联通反诈直连"
+        config.note = "反诈直连 · 后缀 \(suffix)"
         config.core.https.ip = ""
         config.core.https.first = "[M] [H]@\(suffix) [V]\r\n"
         return config

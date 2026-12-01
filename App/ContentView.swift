@@ -25,14 +25,14 @@ struct ContentView: View {
     @State private var showingPreset = false
     /// 可编辑的网关列表。
     @State private var panRows: [GatewayRow] = GatewayRow.rows(from: ConfigStore.loadGateway(ProxyProfile(kind: .pan)) ?? GatewayPolicy.cloudPanDirect)
-    @State private var shoutingRows: [GatewayRow] = GatewayRow.rows(from: ConfigStore.loadGateway(ProxyProfile(kind: .shouting)) ?? GatewayPolicy.shoutingDirectA)
+    @State private var fraudRows: [GatewayRow] = GatewayRow.rows(from: ConfigStore.loadGateway(ProxyProfile(kind: .fraud)) ?? GatewayPolicy.fraudDirectA)
     @State private var showingPanGateway = false
-    @State private var showingShoutingGateway = false
-    @State private var shoutingVariant: Int = ProfileStore.load().shoutingVariant
-    @State private var shoutingSuffixA: String = ProfileStore.load().shoutingSuffixA
-    @State private var shoutingSuffixB: String = ProfileStore.load().shoutingSuffixB
-    @State private var draftSuffixA: String = ProfileStore.load().shoutingSuffixA
-    @State private var draftSuffixB: String = ProfileStore.load().shoutingSuffixB
+    @State private var showingFraudGateway = false
+    @State private var fraudVariant: Int = ProfileStore.load().fraudVariant
+    @State private var fraudSuffixA: String = ProfileStore.load().fraudSuffixA
+    @State private var fraudSuffixB: String = ProfileStore.load().fraudSuffixB
+    @State private var draftSuffixA: String = ProfileStore.load().fraudSuffixA
+    @State private var draftSuffixB: String = ProfileStore.load().fraudSuffixB
     @State private var editingKind: ProxyProfileKind = .pan
     @State private var gatewaySaveNote: String?
     /// v57：启动隧道后自检不通过时的提示。
@@ -89,7 +89,7 @@ struct ContentView: View {
                 }
                 Section("状态") {
                     tunnelRow(.pan)
-                    tunnelRow(.shouting)
+                    tunnelRow(.fraud)
                 }
 
                 DisclosureGroup(isExpanded: $showingRules) {
@@ -117,13 +117,13 @@ struct ContentView: View {
                         }
                     }
                     Button {
-                        editingKind = .shouting
+                        editingKind = .fraud
                         showingEditor = true
                     } label: {
                         HStack {
-                            Text("编辑手厅配置（shouting-svpn.json）")
+                            Text("编辑反诈配置（fraud-svpn.json）")
                             Spacer()
-                            if controller.isActive && profile.kind == .shouting {
+                            if controller.isActive && profile.kind == .fraud {
                                 Image(systemName: "checkmark.circle.fill")
                                     .foregroundStyle(.green)
                             }
@@ -193,7 +193,7 @@ struct ContentView: View {
                 }
 
                 gatewaySection(.pan, isExpanded: $showingPanGateway, rows: $panRows)
-                gatewaySection(.shouting, isExpanded: $showingShoutingGateway, rows: $shoutingRows)
+                gatewaySection(.fraud, isExpanded: $showingFraudGateway, rows: $fraudRows)
 
                 DisclosureGroup(isExpanded: $showingScope) {
                     Toggle("全部站点走免流网关", isOn: Binding(
@@ -400,7 +400,7 @@ struct ContentView: View {
     // MARK: - 双方案：隧道开关 / 网关编辑
 
     private func profileOf(_ kind: ProxyProfileKind) -> ProxyProfile {
-        ProxyProfile(kind: kind, shoutingVariant: shoutingVariant)
+        ProxyProfile(kind: kind, fraudVariant: fraudVariant)
     }
 
     /// 一条隧道开关：打开哪条，扩展就用哪套配置与出口。
@@ -424,7 +424,7 @@ struct ContentView: View {
                               ? Color.green
                               : Color.secondary.opacity(0.35))
                         .frame(width: 9, height: 9)
-                    Text(kind == .pan ? "云盘直连" : "手厅直连")
+                    Text(kind == .pan ? "云盘直连" : "反诈直连")
                         .font(.headline)
                     if controller.isBusy && profile.kind == kind {
                         ProgressView()
@@ -433,7 +433,7 @@ struct ContentView: View {
                 }
                 Text(kind == .pan
                      ? "配置 svpn.json · 后缀 hydownload.pan.wo.cn · 云盘官方 + 五个联通网关"
-                     : "配置 shouting-svpn.json · 后缀 \(shoutingVariant == 0 ? shoutingSuffixA : shoutingSuffixB) · 五个联通网关")
+                     : "配置 fraud-svpn.json · 后缀 \(fraudVariant == 0 ? fraudSuffixA : fraudSuffixB) · 五个联通网关")
                     .font(.caption2)
                     .foregroundStyle(.secondary)
             }
@@ -449,7 +449,7 @@ struct ContentView: View {
         }
         var next = profile
         next.kind = kind
-        next.shoutingVariant = shoutingVariant
+        next.fraudVariant = fraudVariant
         ProfileStore.save(next)
         profile = next
         controller.reloadConfig()
@@ -468,7 +468,7 @@ struct ContentView: View {
 
     /// v59：开隧道前先跑一遍这套方案的「刷新全部延迟」，把最低延迟的网关设为优先。
     private func pickFastestGateway(_ kind: ProxyProfileKind) async {
-        let rows = kind == .pan ? panRows : shoutingRows
+        let rows = kind == .pan ? panRows : fraudRows
         let endpoints = rows.compactMap { $0.endpoint }
         guard !endpoints.isEmpty else { return }
         gatewaySaveNote = "开隧道前先测这套出口的延迟（\(endpoints.count) 个）…"
@@ -497,7 +497,7 @@ struct ContentView: View {
         if kind == .pan {
             panRows = sortedRowsByLatency(panRows)
         } else {
-            shoutingRows = sortedRowsByLatency(shoutingRows)
+            fraudRows = sortedRowsByLatency(fraudRows)
         }
     }
 
@@ -518,7 +518,7 @@ struct ContentView: View {
         selfCheckAlert = SelfCheckAdvice.text(for: text)
     }
 
-    /// 提交 A/B 后缀：写进 profile + 把已存的手厅配置里旧后缀替换掉。
+    /// 提交 A/B 后缀：写进 profile + 把已存的反诈配置里旧后缀替换掉。
     private func commitSuffixes() {
         let a = draftSuffixA.trimmingCharacters(in: .whitespacesAndNewlines)
         let b = draftSuffixB.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -526,57 +526,57 @@ struct ContentView: View {
             gatewaySaveNote = "后缀不能为空"
             return
         }
-        let oldA = shoutingSuffixA
-        let oldB = shoutingSuffixB
+        let oldA = fraudSuffixA
+        let oldB = fraudSuffixB
         guard a != oldA || b != oldB else {
             gatewaySaveNote = "后缀没变，不用保存"
             return
         }
-        shoutingSuffixA = a
-        shoutingSuffixB = b
+        fraudSuffixA = a
+        fraudSuffixB = b
         draftSuffixA = a
         draftSuffixB = b
         var next = profile
         next.kind = profile.kind
-        next.shoutingVariant = shoutingVariant
-        next.shoutingSuffixA = a
-        next.shoutingSuffixB = b
+        next.fraudVariant = fraudVariant
+        next.fraudSuffixA = a
+        next.fraudSuffixB = b
         ProfileStore.save(next)
         profile = next
 
         var notes: [String] = []
-        if a != oldA, let error = controller.syncShoutingSuffix(from: oldA, to: a) { notes.append(error) }
-        if b != oldB, let error = controller.syncShoutingSuffix(from: oldB, to: b) { notes.append(error) }
+        if a != oldA, let error = controller.syncFraudSuffix(from: oldA, to: a) { notes.append(error) }
+        if b != oldB, let error = controller.syncFraudSuffix(from: oldB, to: b) { notes.append(error) }
         gatewaySaveNote = notes.isEmpty
-            ? "手厅后缀已更新，手厅配置里跟着改了（回上面「当前使用的配置」可见）；重连手厅隧道后生效"
+            ? "反诈后缀已更新，反诈配置里跟着改了（回上面「当前使用的配置」可见）；重连反诈隧道后生效"
             : notes.joined(separator: "；")
     }
 
-    private func saveShoutingVariant(_ variant: Int) {
-        guard shoutingVariant != variant else { return }
-        let oldSuffix = shoutingVariant == 0 ? shoutingSuffixA : shoutingSuffixB
-        let newSuffix = variant == 0 ? shoutingSuffixA : shoutingSuffixB
-        shoutingVariant = variant
+    private func saveFraudVariant(_ variant: Int) {
+        guard fraudVariant != variant else { return }
+        let oldSuffix = fraudVariant == 0 ? fraudSuffixA : fraudSuffixB
+        let newSuffix = variant == 0 ? fraudSuffixA : fraudSuffixB
+        fraudVariant = variant
         var next = profile
-        next.shoutingVariant = variant
+        next.fraudVariant = variant
         ProfileStore.save(next)
         profile = next
-        shoutingRows = GatewayRow.rows(from: ConfigStore.loadGateway(next) ?? next.defaultPolicy)
+        fraudRows = GatewayRow.rows(from: ConfigStore.loadGateway(next) ?? next.defaultPolicy)
         controller.reloadGatewayPolicy()
-        // v60：切 A/B 后把已存手厅配置的 first 后缀同步成当前变体，
+        // v60：切 A/B 后把已存反诈配置的 first 后缀同步成当前变体，
         // 否则「当前使用的配置」里仍显示上一个变体的后缀（握手本来就用 activeSuffix，这里只是让配置与实际一致）。
-        if oldSuffix != newSuffix, let error = controller.syncShoutingSuffix(from: oldSuffix, to: newSuffix) {
+        if oldSuffix != newSuffix, let error = controller.syncFraudSuffix(from: oldSuffix, to: newSuffix) {
             gatewaySaveNote = "后缀同步失败：\(error)"
         }
-        if controller.isActive && profile.kind == .shouting {
-            gatewaySaveNote = "已切到 \(variant == 0 ? "A" : "B")，正在重启手厅隧道（间隔 2 秒）…"
+        if controller.isActive && profile.kind == .fraud {
+            gatewaySaveNote = "已切到 \(variant == 0 ? "A" : "B")，正在重启反诈隧道（间隔 2 秒）…"
             Task {
                 controller.stop()
                 try? await Task.sleep(nanoseconds: 2_000_000_000)
                 await controller.start()
             }
         } else {
-            gatewaySaveNote = "手厅后缀已切到 \(variant == 0 ? "A" : "B")，重新打开手厅隧道后生效"
+            gatewaySaveNote = "反诈后缀已切到 \(variant == 0 ? "A" : "B")，重新打开反诈隧道后生效"
         }
     }
 
@@ -584,7 +584,7 @@ struct ContentView: View {
         if kind == .pan {
             panRows.removeAll { $0.id == row.id }
         } else {
-            shoutingRows.removeAll { $0.id == row.id }
+            fraudRows.removeAll { $0.id == row.id }
         }
     }
 
@@ -596,7 +596,7 @@ struct ContentView: View {
         if let error = controller.setPreferredGateway(endpoint, for: profileOf(kind)) {
             gatewaySaveNote = error
         } else {
-            gatewaySaveNote = "已把「\(endpoint.name)」设为\(kind == .pan ? "云盘" : "手厅")的优先网关，重连隧道后生效"
+            gatewaySaveNote = "已把「\(endpoint.name)」设为\(kind == .pan ? "云盘" : "反诈")的优先网关，重连隧道后生效"
         }
     }
 
@@ -633,7 +633,7 @@ struct ContentView: View {
         if let error = controller.saveGatewayServers(servers, for: profileOf(kind)) {
             gatewaySaveNote = error
         } else {
-            gatewaySaveNote = "已保存 \(servers.count) 个\(kind == .pan ? "云盘" : "手厅")网关，重连隧道后生效"
+            gatewaySaveNote = "已保存 \(servers.count) 个\(kind == .pan ? "云盘" : "反诈")网关，重连隧道后生效"
         }
     }
 
@@ -647,7 +647,7 @@ struct ContentView: View {
                     isExpanded.wrappedValue.toggle()
                 } label: {
                     HStack(spacing: 6) {
-                        Text("免流出口（\(kind == .pan ? "云盘直连" : "手厅直连")）")
+                        Text("免流出口（\(kind == .pan ? "云盘直连" : "反诈直连")）")
                             .foregroundStyle(.primary)
                         Spacer()
                     }
@@ -719,9 +719,9 @@ struct ContentView: View {
                 }
             }
             .onDelete { offsets in rows.wrappedValue.remove(atOffsets: offsets) }
-            if kind == .shouting {
-                Picker("用哪套后缀", selection: Binding(get: { shoutingVariant },
-                                                  set: { saveShoutingVariant($0) })) {
+            if kind == .fraud {
+                Picker("用哪套后缀", selection: Binding(get: { fraudVariant },
+                                                  set: { saveFraudVariant($0) })) {
                     Text("A").tag(0)
                     Text("B").tag(1)
                 }
@@ -746,9 +746,9 @@ struct ContentView: View {
                         .autocorrectionDisabled()
                         .textInputAutocapitalization(.never)
                 }
-                Button("保存手厅后缀") { commitSuffixes() }
+                Button("保存反诈后缀") { commitSuffixes() }
                     .font(.caption)
-                Text("后缀就是 CONNECT 里 `@` 后面那段白名单域名。改完点保存，会一起写进手厅配置的 https 模板，「当前使用的配置」里能看到。")
+                Text("后缀就是 CONNECT 里 `@` 后面那段白名单域名。A 默认 dm.wo.com.cn，B 默认 dm.wo.com.cn:18080（B 是带端口的变体）。改完点保存，会一起写进反诈配置的 https 模板，「当前使用的配置」里能看到。")
                     .font(.caption2)
                     .foregroundStyle(.secondary)
             }
@@ -771,7 +771,7 @@ struct ContentView: View {
                     .font(.caption2)
                     .foregroundStyle(.secondary)
             }
-            Text("\(kind == .pan ? "云盘" : "手厅")这套出口按顺序尝试，连不上自动换下一个，走完一圈才回退直连。改完点「保存网关列表」，重连隧道后生效。")
+            Text("\(kind == .pan ? "云盘" : "反诈")这套出口按顺序尝试，连不上自动换下一个，走完一圈才回退直连。改完点「保存网关列表」，重连隧道后生效。")
                 .font(.caption2)
                 .foregroundStyle(.secondary)
             }
@@ -957,7 +957,7 @@ struct PresetConfigView: View {
 
     private var summary: String {
         let gatewayCount = ConfigStore.loadGateway(profile)?.servers.count ?? 0
-        let suffix = profile.kind == .pan ? "hydownload.pan.wo.cn" : profile.shoutingSuffix
+        let suffix = profile.kind == .pan ? "hydownload.pan.wo.cn" : profile.fraudSuffix
         return [
             "方案：\(profile.title)",
             "配置文件：\(profile.kind.configFileName)",

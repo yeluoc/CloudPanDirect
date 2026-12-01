@@ -321,23 +321,23 @@ final class TunnelController: ObservableObject {
         return error
     }
 
-    /// 改了手厅白名单后缀后，把已存的手厅配置里的旧后缀一起换掉（配置里跟着体现）。
-    func syncShoutingSuffix(from old: String, to new: String) -> String? {
+    /// 改了反诈白名单后缀后，把已存的反诈配置里的旧后缀一起换掉（配置里跟着体现）。
+    func syncFraudSuffix(from old: String, to new: String) -> String? {
         guard !old.isEmpty, !new.isEmpty, old != new else { return nil }
         let current = ProfileStore.load()
-        let profile = ProxyProfile(kind: .shouting,
-                                   shoutingVariant: current.shoutingVariant,
-                                   shoutingSuffixA: current.shoutingSuffixA,
-                                   shoutingSuffixB: current.shoutingSuffixB)
+        let profile = ProxyProfile(kind: .fraud,
+                                   fraudVariant: current.fraudVariant,
+                                   fraudSuffixA: current.fraudSuffixA,
+                                   fraudSuffixB: current.fraudSuffixB)
         let text = ConfigStore.rawJSON(for: profile)
         guard text.contains(old) else { return nil }
         let updated = text.replacingOccurrences(of: old, with: new)
         switch ConfigStore.saveRawJSON(updated, for: profile) {
         case .success:
-            if current.kind == .shouting { config = ConfigStore.load() }
+            if current.kind == .fraud { config = ConfigStore.load() }
             return nil
         case .failure(let error):
-            return error.errorDescription ?? "手厅配置写入失败"
+            return error.errorDescription ?? "反诈配置写入失败"
         }
     }
 

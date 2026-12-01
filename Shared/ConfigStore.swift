@@ -56,7 +56,7 @@ public enum ConfigStore {
         configURL(ProfileStore.load())
     }
 
-    /// 每个方案一份配置：云盘 `svpn.json`，手厅 `shouting-svpn.json`。
+    /// 每个方案一份配置：云盘 `svpn.json`，反诈 `fraud-svpn.json`。
     public static func configURL(_ profile: ProxyProfile) -> URL? {
         containerURL()?.appendingPathComponent(profile.kind.configFileName)
     }
@@ -80,8 +80,8 @@ public enum ConfigStore {
         if let url = configURL(profile), let config = load(from: url), config.validationIssues().isEmpty {
             return config
         }
-        // 手厅没存过自己的配置时，用按它后缀现造的那份，别拿云盘的 svpn.json 顶。
-        if profile.kind == .shouting {
+        // 反诈没存过自己的配置时，用按它后缀现造的那份，别拿云盘的 svpn.json 顶。
+        if profile.kind == .fraud {
             return defaultConfig(for: profile)
         }
         if let url = bundle.url(forResource: "svpn", withExtension: "json"),
@@ -145,11 +145,11 @@ public enum ConfigStore {
         }
     }
 
-    /// 当前方案在没有自定义文件时的默认配置（手厅按它的后缀现造）。
+    /// 当前方案在没有自定义文件时的默认配置（反诈按它的后缀现造）。
     public static func defaultConfig(for profile: ProxyProfile) -> ProxyConfig {
         switch profile.kind {
         case .pan: return .fallback
-        case .shouting: return .shouting(suffix: profile.shoutingSuffix)
+        case .fraud: return .fraud(suffix: profile.fraudSuffix)
         }
     }
 
@@ -158,7 +158,7 @@ public enum ConfigStore {
         if let url = configURL(profile), let text = try? String(contentsOf: url, encoding: .utf8) {
             return text
         }
-        if profile.kind == .shouting {
+        if profile.kind == .fraud {
             let encoder = JSONEncoder()
             encoder.outputFormatting = [.prettyPrinted, .withoutEscapingSlashes]
             if let data = try? encoder.encode(defaultConfig(for: profile)),

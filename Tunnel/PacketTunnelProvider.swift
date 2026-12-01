@@ -640,7 +640,6 @@ final class CompletionOnce {
 // 扩展自己的出网不经过本隧道（已由「扩展出网」自检证实），所以不会再打成环。
 
 enum USProto {
-    static let icmp: UInt8 = 1
     static let tcp: UInt8 = 6
     static let udp: UInt8 = 17
 }
@@ -829,10 +828,6 @@ final class USTCPSession {
     var pendingToUpstream: [Data] = []
     var unacked: [(seq: UInt32, bytes: [UInt8], at: Date, tries: Int)] = []
 
-    /// v37：等首个载荷嗅探域名；拿到后写进 gatewayHost，网关那条隧道已建成时 ready=true。
-    var waitingForHost = false
-    var hostDeadline = Date()
-    var sniffTries = 0
     var gatewayHost: String?
     /// 实际用上的网关名，导出 SESSION 行时用来标出口。
     var gatewayName = ""
@@ -850,6 +845,11 @@ final class USTCPSession {
     var hedgeAt = Date.distantFuture
     var hedge: NWConnection?
     var hedgeConnected = false
+    /// v68：当前是不是走直连、已经转过直连重试几次（最多 1 次，避免来回折腾）。
+    var usingDirect = false
+    var directAttempts = 0
+    /// v68：这条会话是因为「高频重连目标」被改直连的（导出里单独标一行，计费归因才看得懂）。
+    var hotDirect = false
 
     init(key: String, clientIP: [UInt8], clientPort: UInt16, targetIP: [UInt8], targetPort: UInt16, clientSequence: UInt32) {
         self.key = key
@@ -885,91 +885,7 @@ final class USUDPFlow {
 }
 
 
-// MARK: 域名嗅探 / DNS 反查（v37）
-
-/// 网关只认「域名:80 或 443」的 CONNECT：给纯 IP 一律超时、给别的端口一律 403，
-/// 而 CONNECT 里出现非空的 `Host:` / `User-Agent:` 又是 403。
-/// 所以用户态栈想把一条 TCP 送进网关，必须先从载荷里把域名捞出来。
-enum USHostSniffer {
-
-    static func host(from bytes: [UInt8], port: UInt16) -> String? {
-        // v60：8000–8999 的备用 HTTP 端口也按明文 HTTP 取 Host，取不到就走 IP 形态。
-        // v63：不再按端口挑嗅探方式。CDN 的非常规端口（58001/4430/32443/16718/17923）
-        // 实测同样是明文 Host 或 TLS SNI，两种都试一遍成本几乎为零，但能多救一大片计费。
-        if port == 443 { return tlsSNI(bytes) ?? httpHost(bytes) }
-        return httpHost(bytes) ?? tlsSNI(bytes)
-    }
-
-    /// 明文 HTTP：取请求头里的 `Host:`（隧道里的数据不受网关限制，这里只是拿来当 CONNECT 目标）。
-    static func httpHost(_ bytes: [UInt8]) -> String? {
-        let limit = min(bytes.count, 4096)
-        guard limit > 6 else { return nil }
-        var line: [UInt8] = []
-        var lines: [[UInt8]] = []
-        var i = 0
-        while i < limit {
-            let b = bytes[i]
-            if b == 0x0A {
-                lines.append(line)
-                line = []
-                if lines.count >= 80 { break }
-            } else if b != 0x0D {
-                line.append(b)
-            }
-            i += 1
-        }
-        if !line.isEmpty { lines.append(line) }
-        for raw in lines {
-            let text = String(decoding: raw, as: UTF8.self).trimmingCharacters(in: .whitespaces)
-            guard text.lowercased().hasPrefix("host:") else { continue }
-            var value = text.dropFirst(5).trimmingCharacters(in: .whitespaces)
-            if let colon = value.lastIndex(of: ":") {
-                let tail = value[value.index(after: colon)...]
-                if !tail.isEmpty, tail.allSatisfy({ $0.isNumber }) {
-                    value = String(value[..<colon])
-                }
-            }
-            if value.isEmpty { return nil }
-            if value.allSatisfy({ $0.isNumber || $0 == "." }) { return nil }   // 纯 IP 对网关没用
-            return value
-        }
-        return nil
-    }
-
-    /// TLS ClientHello 的 server_name 扩展。
-    static func tlsSNI(_ bytes: [UInt8]) -> String? {
-        guard bytes.count > 44, bytes[0] == 0x16, bytes[5] == 0x01 else { return nil }
-        let recordLen = Int(bytes[3]) << 8 | Int(bytes[4])
-        guard bytes.count >= 5 + recordLen else { return nil }
-        var i = 5 + 4 + 2 + 32
-        guard i < bytes.count else { return nil }
-        let sidLen = Int(bytes[i]); i += 1 + sidLen
-        guard i + 2 <= bytes.count else { return nil }
-        let cipherLen = Int(bytes[i]) << 8 | Int(bytes[i + 1]); i += 2 + cipherLen
-        guard i < bytes.count else { return nil }
-        let compLen = Int(bytes[i]); i += 1 + compLen
-        guard i + 2 <= bytes.count else { return nil }
-        let extTotal = Int(bytes[i]) << 8 | Int(bytes[i + 1]); i += 2
-        let extEnd = min(bytes.count, i + extTotal)
-        while i + 4 <= extEnd {
-            let type = Int(bytes[i]) << 8 | Int(bytes[i + 1])
-            let len = Int(bytes[i + 2]) << 8 | Int(bytes[i + 3])
-            i += 4
-            guard i + len <= bytes.count else { return nil }
-            if type == 0, len >= 5 {
-                var j = i + 2
-                guard j + 3 <= bytes.count else { return nil }
-                let nlen = Int(bytes[j + 1]) << 8 | Int(bytes[j + 2])
-                j += 3
-                guard nlen > 0, j + nlen <= bytes.count else { return nil }
-                let name = String(decoding: bytes[j..<(j + nlen)], as: UTF8.self)
-                return name.isEmpty ? nil : name
-            }
-            i += len
-        }
-        return nil
-    }
-}
+// MARK: DNS 反查（v37）
 
 /// 隧道里能看到的 DNS 应答 → `IP → 域名` 反查表。
 /// 有些连接的第一包拿不到 SNI（连接复用、明文、私有协议），这张表兜底。
@@ -1099,12 +1015,13 @@ final class USForwarder {
     private static let udpIdle: TimeInterval = 60
     private static let retransmitAfter: TimeInterval = 0.35
     private static let maxRetries = 6
-    private static let hostWait: TimeInterval = 4
-    /// v67：上游（网关 CONNECT 或直连）从发起到 ready 的上限。到点还没通就给客户端 RST 让它立刻重试，
-    /// 不再让会话挂到 180 秒空闲超时（客户端那会儿早就放弃了，只会显示「一直加载中」）。
-    private static let upstreamTimeout: TimeInterval = 5
-    /// v67：网关慢到这个点还没 200，就同时起一条直连对冲，谁先通谁上场。
-    private static let hedgeDelay: TimeInterval = 1.2
+    /// v68：上游（网关 CONNECT 或直连）从发起到 ready 的上限。**不再一到点就 RST**：
+    /// v67 是 5 秒直接回 RST，QQ 的登录/消息长连接被这样打断，App 侧就判定「无网络」。
+    /// 现在改成「网关这条不通就先转直连再等一个窗口，两条都不通才放弃」。
+    private static let upstreamTimeout: TimeInterval = 10
+    /// v68：网关慢到这个点还没 200，就同时起一条直连对冲，谁先通谁上场。
+    /// 2.5 秒是故意的：太早对冲会让同一目标多出一倍连接（v67 的 1.2 秒在 QQ 那种高频重连下会翻倍）。
+    private static let hedgeDelay: TimeInterval = 2.5
 
     private(set) var tcpOpened = 0
     private(set) var udpForwarded = 0
@@ -1114,6 +1031,13 @@ final class USForwarder {
     /// QUIC 丢弃开关的本地缓存，2 秒刷新一次，避免每个包都读 UserDefaults。
     private var dropQUIC = false
     private var dropQUICReadAt = Date.distantFuture
+    /// v68：同一目标 10 秒内重复的「接管」行不再写盘 —— 腾讯遥测 `…:8081` 一分钟能刷 71 行，
+    /// 把真正有用的网关/SESSION 行挤出了「最近 300 条」窗口。
+    private var takeoverLoggedAt: [String: Date] = [:]
+    /// v68：高频重连目标临时直连。诊断（20261201-150655）里 QQ 空间对 `157.148.61.240:80`
+    /// 两分钟开了 200 条连接、每条都要多付一次 200–500ms 的网关握手 —— 这类轮询/心跳目标
+    /// 免流收益只有几 KB，但延迟会叠成「QQ 无网络」。同一目标 60 秒内第 10 条起改直连，5 分钟后复位。
+    private var hotTargets: [String: (hits: Int, since: Date, until: Date)] = [:]
     private(set) var gwTcp = 0
     private(set) var gwTcpFail = 0
     private(set) var directTcp = 0
@@ -1194,7 +1118,12 @@ final class USForwarder {
                                        clientSequence: tcp.seq)
             tcpSessions[key] = session
             tcpOpened += 1
-            ProxyLog.info("US TCP \(key) 接管：SYN 已回应，开始连目标")
+            let targetKey = "\(usDescription(ip.dst)):\(tcp.dstPort)"
+            if Date().timeIntervalSince(takeoverLoggedAt[targetKey] ?? .distantPast) >= 10 {
+                if takeoverLoggedAt.count > 512 { takeoverLoggedAt.removeAll() }
+                takeoverLoggedAt[targetKey] = Date()
+                ProxyLog.info("US TCP \(key) 接管：SYN 已回应，开始连目标")
+            }
             emitTCP(session: session, flags: USFlag.syn | USFlag.ack,
                     seq: session.ourISN, ack: session.clientNext, payload: [])
             beginUpstream(session)
@@ -1229,7 +1158,6 @@ final class USForwarder {
                     connection.send(content: Data(tcp.payload), completion: .contentProcessed { _ in })
                 } else {
                     session.pendingToUpstream.append(Data(tcp.payload))
-                    if session.waitingForHost { self.trySniff(session) }
                 }
             } else if Int32(bitPattern: tcp.seq &- session.clientNext) < 0 {
                 // 重复段：只补一个 ACK，不重复转发
@@ -1253,16 +1181,22 @@ final class USForwarder {
         }
     }
 
-    // MARK: 向上游建连（v37：有域名就走网关裸 CONNECT，否则直连）
+    // MARK: 向上游建连（v37：有域名走域名、没有就按 IP，都是裸 CONNECT 进网关）
 
     private func beginUpstream(_ session: USTCPSession) {
         guard !session.closed, session.connection == nil else { return }
         // v60：8000–8999 的明文 HTTP 也先试网关（实测 CONNECT 该端口回 200），拿不到域名就按 IP 走网关，
         // 网关全失败照旧回退直连，不会把连接卡死。
         // v63（方案一）：端口条件放开到「除强制直连端口外全部」，非常规端口（CDN 的 58001/4430 等）
-        // 也先嗅域名再决定。风险控制：非常规端口嗅不到域名就直连（见 trySniff / tick），
-        // 且失败过的目标 IP:端口进 GatewaySkipCache，5 分钟内同目标直接直连。
+        // 也先试网关。风险控制：失败过的目标 IP:端口进 GatewaySkipCache，到期前同目标直接直连。
         let targetPort = session.targetPort
+        // v68：高频重连目标直接直连（见 hotTargets 注释），避免把轮询拖成超时。
+        if isHotTarget("\(usDescription(session.targetIP)):\(targetPort)") {
+            session.hotDirect = true
+            directTcp += 1
+            connectDirect(session)
+            return
+        }
         let gatewayPort = GatewayPortPolicy.allowsGateway(Int(targetPort))
             && !GatewaySkipCache.shared.isSkipped(host: usDescription(session.targetIP), port: Int(targetPort))
         if gateway != nil, gatewayPort {
@@ -1280,36 +1214,24 @@ final class USForwarder {
         connectDirect(session)
     }
 
-    /// 等首包的时限：常规网页端口 4 秒；非常规端口 3 秒（网关对这些端口本来就要 3 秒试探）。
-    private func hostWait(for port: Int) -> TimeInterval {
-        GatewayPortPolicy.isWeb(port) ? Self.hostWait : 3
-    }
-
-    private func trySniff(_ session: USTCPSession) {
-        guard session.waitingForHost, !session.closed else { return }
-        session.sniffTries += 1
-        let buffered = Array(session.pendingToUpstream.joined().prefix(8192))
-        if let host = USHostSniffer.host(from: buffered, port: session.targetPort) {
-            session.waitingForHost = false
-            connectViaGateway(session, host: host)
-            return
+    /// 同一目标 60 秒内第 10 条连接起判定为「高频轮询」，5 分钟内改直连。
+    private func isHotTarget(_ key: String) -> Bool {
+        let now = Date()
+        if let item = hotTargets[key], now < item.until, item.hits >= 10 { return true }
+        var hits = 1
+        var since = now
+        if let item = hotTargets[key], now.timeIntervalSince(item.since) < 60, now < item.until {
+            hits = item.hits + 1
+            since = item.since
         }
-        if buffered.count >= 8192 || session.sniffTries >= 24 {
-            session.waitingForHost = false
-            if let host = USDNSMap.host(for: usDescription(session.targetIP)) {
-                connectViaGateway(session, host: host)
-                return
-            }
-            // v44：没域名也不再直接放弃。实测网关接受纯 IP 的 CONNECT
-            // （`CONNECT 180.97.253.39:80@hydownload.pan.wo.cn` → 200），
-            // 腾讯视频 CDN 那 29.8MB 裸 IP 下载就是被旧规则「没域名就直连」漏掉的。
-            // v63 曾让非常规端口在这种情况直接直连。v64 撤回：QQ 空间视频的传输通道
-            // （`123.125.0.210:14000`、`36.135.25.88:49155`、`119.188.3.198:55001`）
-            // 实测网关 CONNECT 直接 200，走网关才免流；拿不到域名不代表不能走，按 IP 试一次。
-            // 非常规端口只试 1 个网关（见 gatewayRetryOrDirect），失败就直连并记 5 分钟跳过。
-            ipTunnel += 1
-            connectViaGateway(session, host: usDescription(session.targetIP))
+        if hits >= 10 {
+            if hotTargets.count > 256 { hotTargets.removeAll() }
+            hotTargets[key] = (hits: hits, since: since, until: now.addingTimeInterval(300))
+            ProxyLog.info("USHOT \(key) 60 秒内第 \(hits) 条，改直连 5 分钟（轮询/心跳类，网关延迟会叠成超时）")
+        } else {
+            hotTargets[key] = (hits: hits, since: since, until: .distantFuture)
         }
+        return false
     }
 
     private func shouldDropQUIC() -> Bool {
@@ -1354,7 +1276,7 @@ final class USForwarder {
         // 出口名要写进 SESSION（`网关_云盘官方`），v44 只声明没赋值，日志里一直显示成 `网关_`。
         session.gatewayName = endpoint.name
         session.triedGateway = true
-        // v67：网关握手硬超时 + 对冲时间点（tick 里用）。握手正常 60–300ms，1.2 秒还没 200 就同时起直连。
+        // v67：网关握手硬超时 + 对冲时间点（tick 里用）。握手正常 60–300ms，2.5 秒还没 200 就同时起直连。
         session.upstreamDeadline = Date().addingTimeInterval(Self.upstreamTimeout)
         session.hedgeAt = Date().addingTimeInterval(Self.hedgeDelay)
         let parameters = NWParameters.tcp
@@ -1469,18 +1391,30 @@ final class USForwarder {
         connectDirect(session)
     }
 
+    /// v68：直连一律钉成 IPv4。`NWConnection` 拿到双栈域名时会先试 AAAA，而这套隧道只接管 IPv4，
+    /// IPv6 出口在联通网络下常常直接卡住——日志里 `api.ipify.org:443 连接超时（4 秒）`、
+    /// 以及 `2402:4e00:1a04:100:0:9519:73aa:1b53:443` 连续 4 次 4 秒超时，都是这一步白等出来的。
+    private func directParameters() -> NWParameters {
+        let parameters = NWParameters.tcp
+        parameters.allowLocalEndpointReuse = true
+        let ip = NWProtocolIP.Options()
+        ip.version = .ipv4
+        parameters.defaultProtocolStack.internetProtocol = ip
+        return parameters
+    }
+
     private func connectDirect(_ session: USTCPSession) {
         guard !session.closed, session.connection == nil else { return }
         // 走到这里就是直连（含网关失败回退），必须把域名字段清掉，否则流量会被误记成免流。
         session.gatewayHost = nil
+        session.usingDirect = true
         session.upstreamDeadline = Date().addingTimeInterval(Self.upstreamTimeout)
         session.hedgeAt = .distantFuture
         guard let port = NWEndpoint.Port(rawValue: session.targetPort) else {
             resetSession(session)
             return
         }
-        let parameters = NWParameters.tcp
-        parameters.allowLocalEndpointReuse = true
+        let parameters = directParameters()
         let connection = NWConnection(host: NWEndpoint.Host(usDescription(session.targetIP)),
                                       port: port,
                                       using: parameters)
@@ -1513,8 +1447,7 @@ final class USForwarder {
     private func startHedgeDirect(_ session: USTCPSession) {
         guard !session.closed, !session.ready,
               let port = NWEndpoint.Port(rawValue: session.targetPort) else { return }
-        let parameters = NWParameters.tcp
-        parameters.allowLocalEndpointReuse = true
+        let parameters = directParameters()
         let connection = NWConnection(host: NWEndpoint.Host(usDescription(session.targetIP)),
                                       port: port, using: parameters)
         session.hedge = connection
@@ -1652,6 +1585,8 @@ final class USForwarder {
         let exit: String
         if session.gatewayHost != nil, session.ready {
             exit = "网关_\(session.gatewayName)"
+        } else if session.hotDirect {
+            exit = "直连:高频重连"
         } else if session.hedgeConnected {
             exit = "直连:网关太慢"
         } else if session.triedGateway {
@@ -1761,30 +1696,29 @@ final class USForwarder {
                 resetSession(session)
                 continue
             }
-            if session.waitingForHost, now > session.hostDeadline {
-                session.waitingForHost = false
-                if let host = USDNSMap.host(for: usDescription(session.targetIP)) {
-                    connectViaGateway(session, host: host)
-                } else if gateway != nil {
-                    // 同上：没域名就按目标 IP 走网关，不直连。v64 起非常规端口也这么走。
-                    ipTunnel += 1
-                    connectViaGateway(session, host: usDescription(session.targetIP))
-                } else {
-                    hostMiss += 1
-                    directTcp += 1
-                    connectDirect(session)
-                }
-                continue
-            }
             // v67：上游的两种保险。先对冲（网关慢就同时起直连），再硬超时（到点给客户端 RST 快速失败）。
             if !session.ready, session.connection != nil, now > session.hedgeAt, session.hedge == nil {
                 session.hedgeAt = .distantFuture
                 startHedgeDirect(session)
             }
             if !session.ready, now > session.upstreamDeadline {
-                ProxyLog.error("USUP 上游超时 \(usDescription(session.targetIP)):\(session.targetPort)"
-                    + "（\(session.triedGateway ? "已试网关" : "直连")），回 RST 让客户端重试")
-                resetSession(session)
+                // v68：先别 RST。网关没通、还没试过直连的，转直连再给一个窗口；两条都不通才放弃。
+                // v67 一到 5 秒就 RST，QQ 的长连接被打断后 App 就显示「无网络」。
+                if session.triedGateway, !session.usingDirect, session.directAttempts < 1 {
+                    session.directAttempts += 1
+                    session.triedGateway = false
+                    session.hedge?.cancel()
+                    session.hedge = nil
+                    session.connection?.cancel()
+                    session.connection = nil
+                    session.upstreamDeadline = now.addingTimeInterval(Self.upstreamTimeout)
+                    ProxyLog.info("USUP 网关没通，转直连重试 \(usDescription(session.targetIP)):\(session.targetPort)")
+                    connectDirect(session)
+                } else {
+                    ProxyLog.error("USUP 放弃 \(usDescription(session.targetIP)):\(session.targetPort)"
+                        + "（\(session.directAttempts > 0 ? "网关与直连都没通" : "没通")），回 RST")
+                    resetSession(session)
+                }
                 continue
             }
             guard !session.unacked.isEmpty else { continue }

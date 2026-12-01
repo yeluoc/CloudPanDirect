@@ -286,27 +286,6 @@ final class TunnelController: ObservableObject {
         }
     }
 
-    /// 开关免流网关（云盘直连）。关掉就走 `svpn.json` 的改头直连写法。
-    func applyGateway(_ enabled: Bool) async {
-        GatewayPreference.enabled = enabled
-        gatewayEnabled = enabled
-        guard let manager, let proto = manager.protocolConfiguration as? NETunnelProviderProtocol else {
-            errorMessage = "配置尚未安装，先连接一次即可保存"
-            return
-        }
-        proto.providerConfiguration = providerConfiguration(scope: scope)
-        manager.protocolConfiguration = proto
-        do {
-            try await manager.saveToPreferences()
-            try await manager.loadFromPreferences()
-            errorMessage = enabled
-                ? "已启用云盘直连网关，重新连接后生效"
-                : "已关闭网关，改用 svpn.json 的改头直连，重新连接后生效"
-        } catch {
-            errorMessage = describe(error)
-        }
-    }
-
     /// 把编辑后的网关列表写回 App Group（`cloudpan-direct.json`），隧道下次启动时读取。
     /// 返回 nil 表示保存成功，否则是给人看的错误文案。
     func saveGatewayServers(_ servers: [GatewayEndpoint], for profile: ProxyProfile = ProfileStore.load()) -> String? {
@@ -881,15 +860,7 @@ struct TunnelDiagnostics: Decodable {
         return name.isEmpty ? "尚未建立隧道" : name
     }
 
-    var trafficGatewayText: String { TrafficFormat.bytes(trafficGateway ?? 0) }
     var trafficDirectText: String { TrafficFormat.bytes(trafficDirect ?? 0) }
-    var trafficTotalText: String { TrafficFormat.bytes((trafficGateway ?? 0) + (trafficDirect ?? 0)) }
-    var trafficRatioText: String {
-        let gw = trafficGateway ?? 0
-        let total = gw + (trafficDirect ?? 0)
-        guard total > 0 else { return "—" }
-        return String(format: "%.0f%%", Double(gw) * 100 / Double(total))
-    }
     var trafficBreakdownText: String {
         let since = trafficSince.map { "（自 \($0) 起）" } ?? ""
         return "代理路径 \(TrafficFormat.bytes(trafficProxyGw ?? 0)) · 用户态栈 \(TrafficFormat.bytes(trafficStackGw ?? 0))\(since)"

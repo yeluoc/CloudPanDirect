@@ -28,13 +28,6 @@ final class GatewaySelector {
 
     var isEmpty: Bool { servers.isEmpty }
 
-    var currentName: String? {
-        lock.lock()
-        defer { lock.unlock() }
-        guard servers.indices.contains(preferred) else { return servers.first?.name }
-        return servers[preferred].name
-    }
-
     /// 从上次成功的网关开始，按顺序给出候选列表。
     func ordered() -> [GatewayEndpoint] {
         lock.lock()
@@ -91,11 +84,6 @@ public final class LocalProxyServer {
     /// 先绑 `127.0.0.1`：这个地址在任何时刻都存在，隧道设置下发之前就能用。
     public func start(completion: @escaping (Bool) -> Void) {
         startListener(host: TunnelConstants.listenHost, completion: completion)
-    }
-
-    /// 隧道地址（198.18.0.1）要等 `setTunnelNetworkSettings` 生效后才存在，因此单独提供。
-    public func bindTunnelAddress(completion: @escaping (Bool) -> Void) {
-        startListener(host: TunnelConstants.tunnelAddress, completion: completion)
     }
 
     public func stop() {
@@ -334,7 +322,11 @@ final class ProxySession {
     /// QQ 的 configsvr/wspeed 这类连接被拖到 30–40 秒，表现就是「QQ 没网」。
     /// v63：按端口分档。常规网页端口 4 秒，非常规端口（CDN 的 58001/4430/32443 之类）3 秒，
     /// 因为实测网关对「目标端口没开」的 CONNECT 要 6 秒才判超时，等满 4 秒纯亏。
-    private var connectTimeout: TimeInterval { GatewayPortPolicy.probeTimeout(port: realPort) }
+    /// v68：IPv6 字面量目标在这套「只接管 IPv4」的隧道里基本连不通，超时从 4 秒收到 2 秒，
+    /// 省掉日志里 `2402:4e00:…:443` 那种一次 4 秒、连试 4 次的白等。
+    private var connectTimeout: TimeInterval {
+        GatewayHostPolicy.isIPv6Literal(realHost) ? 2 : GatewayPortPolicy.probeTimeout(port: realPort)
+    }
 
     init(client: NWConnection,
          config: ProxyConfig,
@@ -409,6 +401,16 @@ final class ProxySession {
 
     // MARK: - 分流
 
+    private func passthroughDecision(host: String, port: Int, isConnect: Bool) -> RoutingDecision {
+        RoutingDecision(upstreamHost: host,
+                        upstreamPort: port,
+                        template: config.core.https.first,
+                        deletedHeaderNames: [],
+                        scheme: isConnect ? .https : .http,
+                        mode: .passthrough,
+                        gateway: nil)
+    }
+
     private func route(_ head: HTTPRequestHead) {
         let isConnect = head.method.uppercased() == "CONNECT"
 
@@ -435,24 +437,10 @@ final class ProxySession {
         // 连规则命中的也直接改成直连，省掉「5 个网关 × 4 秒」的白等。
         // 日志里 34 条 `未完成` 全是这种，占满了 QQ 空间视频/图片的 IPv6 CDN 请求。
         // v64：IP 查询服务一律直连（走网关会「未完成」，显示当前 IP 就永远查不出来）。
-        if decision.mode == .gateway, DirectHostPolicy.isDirectOnly(destination.host) {
-            decision = RoutingDecision(upstreamHost: destination.host,
-                                       upstreamPort: destination.port,
-                                       template: config.core.https.first,
-                                       deletedHeaderNames: [],
-                                       scheme: isConnect ? .https : .http,
-                                       mode: .passthrough,
-                                       gateway: nil)
-            ruleMatchedGateway = false
-        }
-        if decision.mode == .gateway, !GatewayHostPolicy.canUseGateway(destination.host) {
-            decision = RoutingDecision(upstreamHost: destination.host,
-                                       upstreamPort: destination.port,
-                                       template: config.core.https.first,
-                                       deletedHeaderNames: [],
-                                       scheme: isConnect ? .https : .http,
-                                       mode: .passthrough,
-                                       gateway: nil)
+        // v68：两处「命中规则也要改成直连」的条件合并成一个 helper（原来同样的 8 行抄了两遍）。
+        if decision.mode == .gateway,
+           DirectHostPolicy.isDirectOnly(destination.host) || !GatewayHostPolicy.canUseGateway(destination.host) {
+            decision = passthroughDecision(host: destination.host, port: destination.port, isConnect: isConnect)
             ruleMatchedGateway = false
         }
         // 全局代理模式：没命中规则的 CONNECT 也交给网关。
@@ -766,6 +754,17 @@ final class ProxySession {
         connectDirect(decision: decision, head: head, isConnect: head.method.uppercased() == "CONNECT")
     }
 
+    /// v68：直连钉 IPv4。域名双栈时 `NWConnection` 先试 AAAA，而隧道只接管 IPv4，
+    /// IPv6 出口常直接卡住（日志：`上游 api.ipify.org:443 连接超时（4 秒）`）。
+    private func directParameters() -> NWParameters {
+        let parameters = NWParameters.tcp
+        parameters.allowLocalEndpointReuse = true
+        let ip = NWProtocolIP.Options()
+        ip.version = .ipv4
+        parameters.defaultProtocolStack.internetProtocol = ip
+        return parameters
+    }
+
     private func connectDirect(decision: RoutingDecision, head: HTTPRequestHead, isConnect: Bool) {
         guard let port = NWEndpoint.Port(rawValue: UInt16(truncatingIfNeeded: decision.upstreamPort)) else {
             close()
@@ -773,9 +772,9 @@ final class ProxySession {
         }
 
         targetDescription = decision.authority
-        let parameters = NWParameters.tcp
-        parameters.allowLocalEndpointReuse = true
-        let connection = NWConnection(host: NWEndpoint.Host(decision.upstreamHost), port: port, using: parameters)
+        let connection = NWConnection(host: NWEndpoint.Host(decision.upstreamHost),
+                                      port: port,
+                                      using: directParameters())
         upstream = connection
         armTimeout(onTimeout: { [weak self] in
             guard let self, !self.isClosed else { return }

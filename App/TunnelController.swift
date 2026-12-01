@@ -264,7 +264,12 @@ final class TunnelController: ObservableObject {
         }
     }
     @Published var billingThresholdMB: Int = BillingGuardPreference.thresholdMB {
-        didSet { BillingGuardPreference.thresholdMB = max(10, billingThresholdMB) }
+        didSet {
+            // v77：Step 步进之外（比如以后接输入框）也把值钳在 20–2000，并回写自身，界面与实际一致。
+            let clamped = min(2000, max(20, billingThresholdMB))
+            if clamped != billingThresholdMB { billingThresholdMB = clamped }  // didSet 内再赋值不会递归
+            BillingGuardPreference.thresholdMB = clamped
+        }
     }
     @Published private(set) var billingAlert: String?
     private var billingBaseline = 0
@@ -298,7 +303,7 @@ final class TunnelController: ObservableObject {
             ProxyLog.info("计费异常日志已保存：\(saved.lastPathComponent)")
         }
         notify(title: "计费流量超 \(billingThresholdMB) MB", body: headline + "\n" + (offenders.first ?? ""))
-        restartAfterBillingAlert()
+        restartTunnel(reason: "计费守护")
     }
 
     /// 按「计费字节」给最近会话排个序，直接回答「是谁在花计费流量」。
@@ -366,9 +371,10 @@ final class TunnelController: ObservableObject {
     }
 
     /// 自动重启隧道：先把当前连接停掉，等一秒半再起，让扩展用干净状态重建。
-    private func restartAfterBillingAlert() {
+    /// v77：抽成通用实现，计费守护与配置热更新各传各的原因，日志不再张冠李戴。
+    private func restartTunnel(reason: String) {
         guard isActive else { return }
-        ProxyLog.info("计费守护：自动重启隧道")
+        ProxyLog.info("自动重启隧道（\(reason)）")
         stop()
         Task { @MainActor in
             try? await Task.sleep(nanoseconds: 1_800_000_000)
@@ -406,7 +412,7 @@ final class TunnelController: ObservableObject {
             switch saveConfigText(text, for: profile) {
             case .success:
                 ProxyLog.info("配置热更新完成：\(url.absoluteString)")
-                if isActive { restartAfterBillingAlert() }
+                if isActive { restartTunnel(reason: "配置热更新") }
                 return nil
             case .failure(let error):
                 return error.errorDescription ?? "保存失败"

@@ -26,7 +26,10 @@ struct ContentView: View {
     @State private var showingLiveLog = false
     /// v76：配置热更新的地址输入。
     @State private var showingHotConfig = false
-    @State private var hotConfigURL = ""
+    /// v77：地址存下来，下次打开自动带上次的，不用重粘。
+    @AppStorage("hotConfig.url") private var hotConfigURL = ""
+    /// v77：计费异常日志查看器。
+    @State private var showingBillingLogs = false
     /// v67：隧道内丢 QUIC（UDP 443）开关。存 App Group，扩展侧 2 秒刷新一次，拨完不用重开隧道。
     @AppStorage("us.dropQUIC", store: UserDefaults(suiteName: AppGroup.identifier)) private var dropQUIC = false
     /// 可编辑的网关列表。
@@ -192,6 +195,13 @@ struct ContentView: View {
                             in: 20...2000,
                             step: 20)
                         .font(.callout)
+                    // v77：维护性入口——历史上触发过哪些、原因是什么，都在这里翻。
+                    Button {
+                        showingBillingLogs = true
+                    } label: {
+                        Label("查看计费异常日志", systemImage: "doc.text.magnifyingglass")
+                            .font(.callout)
+                    }
                     if let d = controller.diagnostics {
                         HStack(alignment: .top) {
                             VStack(alignment: .leading, spacing: 2) {
@@ -430,6 +440,9 @@ struct ContentView: View {
                 Button("好", role: .cancel) {}
             } message: {
                 Text(alertMessage ?? "")
+            }
+            .sheet(isPresented: $showingBillingLogs) {
+                BillingAlertLogView()
             }
             .alert("自检结果", isPresented: selfCheckAlertBinding) {
                 Button("知道了", role: .cancel) {}
@@ -1111,5 +1124,61 @@ struct LiveLogView: View {
     }
 }
 
-/// v70：画中画的锚点视图。必须真的常驻在视图层级里（2×2 就够），
-/// 显示层 `AVSampleBufferDisplayLayer` 就挂在这个视图上，系统据此把浮窗“升空”。
+/// v77：计费异常日志查看器。日志落在 App Group 的 `billing-alerts/`，不随启动清日志消失。
+struct BillingAlertLogView: View {
+    struct LogFile: Identifiable {
+        let id: String
+        let text: String
+    }
+
+    @Environment(\.dismiss) private var dismiss
+    @State private var files: [LogFile] = []
+
+    var body: some View {
+        NavigationStack {
+            List {
+                if files.isEmpty {
+                    Text("还没有计费异常日志")
+                        .foregroundStyle(.secondary)
+                }
+                ForEach(files) { file in
+                    NavigationLink(file.id) {
+                        ScrollView {
+                            Text(file.text)
+                                .font(.caption.monospaced())
+                                .textSelection(.enabled)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .padding()
+                        }
+                        .navigationTitle(file.id)
+                        .navigationBarTitleDisplayMode(.inline)
+                    }
+                }
+            }
+            .navigationTitle("计费异常日志")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("完成") { dismiss() }
+                }
+            }
+            .refreshable { load() }
+            .onAppear { load() }
+        }
+    }
+
+    private func load() {
+        guard let base = ConfigStore.containerURL() else { return }
+        let dir = base.appendingPathComponent("billing-alerts", isDirectory: true)
+        let urls = (try? FileManager.default.contentsOfDirectory(
+            at: dir,
+            includingPropertiesForKeys: [.contentModificationDateKey])) ?? []
+        files = urls
+            .filter { $0.pathExtension == "txt" }
+            .sorted { $0.lastPathComponent > $1.lastPathComponent }
+            .compactMap { url in
+                guard let text = try? String(contentsOf: url, encoding: .utf8) else { return nil }
+                return LogFile(id: url.lastPathComponent, text: text)
+            }
+    }
+}

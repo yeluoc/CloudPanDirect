@@ -176,6 +176,24 @@ struct ContentView: View {
                         }))
                         .labelsHidden()
                     }
+                    // v72：这块 96×54 的小卡就是浮窗的画面本身。必须真实可见且不被裁剪，
+                    // 系统才取得到完整画面；v71 把它塞进 2×2 的视图里，浮窗就只剩黑底。
+                    HStack(spacing: 10) {
+                        PiPAnchorView()
+                            .frame(width: 96, height: 54)
+                            .clipShape(RoundedRectangle(cornerRadius: 8))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 8)
+                                    .strokeBorder(Color.secondary.opacity(0.25), lineWidth: 0.5)
+                            )
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("浮窗画面预览").font(.caption)
+                            Text("开关打开后，这 96×54 的小块会原样浮到所有 App 之上；放小是为了不挡界面。")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                    }
                     if let d = controller.diagnostics {
                         HStack(alignment: .top) {
                             VStack(alignment: .leading, spacing: 2) {
@@ -388,12 +406,6 @@ struct ContentView: View {
                         }
                     }
                 )
-            }
-            // v70：画中画的锚点挂在 List 的 overlay 上，滚动/折叠都不会被回收。
-            .overlay(alignment: .topLeading) {
-                PiPAnchorView()
-                    .frame(width: 2, height: 2)
-                    .allowsHitTesting(false)
             }
             .sheet(item: $exportFile) { file in
                 ShareSheet(items: [file.url])
@@ -1085,18 +1097,27 @@ struct LiveLogView: View {
 
 /// v70：画中画的锚点视图。必须真的常驻在视图层级里（2×2 就够），
 /// 显示层 `AVSampleBufferDisplayLayer` 就挂在这个视图上，系统据此把浮窗“升空”。
+/// 承载画中画显示层的视图：尺寸跟着布局走，且**绝不裁剪**自己的子层。
+final class PiPLayerHostView: UIView {
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        NetSpeedPiP.shared.syncLayer(to: bounds)
+    }
+}
+
 struct PiPAnchorView: UIViewRepresentable {
 
-    func makeUIView(context: Context) -> UIView {
-        let view = UIView(frame: CGRect(x: 0, y: 0, width: 2, height: 2))
-        view.backgroundColor = .clear
+    func makeUIView(context: Context) -> PiPLayerHostView {
+        let view = PiPLayerHostView(frame: CGRect(x: 0, y: 0, width: 96, height: 54))
+        view.backgroundColor = .black
         view.isUserInteractionEnabled = false
-        view.clipsToBounds = true
+        view.clipsToBounds = false
         NetSpeedPiP.shared.attach(view)
         return view
     }
 
-    func updateUIView(_ uiView: UIView, context: Context) {
+    func updateUIView(_ uiView: PiPLayerHostView, context: Context) {
         NetSpeedPiP.shared.attach(uiView)
     }
 }

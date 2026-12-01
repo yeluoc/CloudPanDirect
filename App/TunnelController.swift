@@ -1094,16 +1094,26 @@ final class NetSpeedPiP: NSObject {
     private(set) var isActive = false
     private var wantRunning = false
     private var lastPossible = false
+    private var loggedFirstFrame = false
 
     var isSupported: Bool { AVPictureInPictureController.isPictureInPictureSupported() }
 
-    /// 锚点：一个常驻在层级里的视图（2×2 就够），显示层挂在它身上。
+    /// 锚点：一个常驻在层级里的视图，显示层挂在它身上。
+    /// v72：显示层尺寸必须**等于锚点尺寸且不被裁剪** —— v71 把 320×180 的层塞进 2×2 + clipsToBounds
+    /// 的视图里，系统只取到 2×2 的可见区域，画中画里自然只有一块黑底（用户看到的「黑色播放器」）。
     func attach(_ view: UIView) {
         anchor = view
-        guard layer.superlayer == nil else { return }
-        layer.frame = CGRect(x: 0, y: 0, width: 320, height: 180)
-        layer.videoGravity = .resizeAspect
-        view.layer.addSublayer(layer)
+        if layer.superlayer == nil {
+            layer.videoGravity = .resizeAspect
+            view.layer.addSublayer(layer)
+        }
+        layer.frame = view.bounds
+    }
+
+    /// 锚点布局变化时同步显示层尺寸（UIView 子类在 layoutSubviews 里调）。
+    func syncLayer(to bounds: CGRect) {
+        guard bounds.width > 1, bounds.height > 1 else { return }
+        layer.frame = bounds
     }
 
     @discardableResult
@@ -1213,7 +1223,10 @@ final class NetSpeedPiP: NSObject {
             (lines.direct as NSString).draw(in: CGRect(x: 0, y: 96, width: CGFloat(width), height: 30),
                                             withAttributes: directAttributes)
         }
-        guard let cgImage = image.cgImage else { return }
+        guard let cgImage = image.cgImage else {
+            ProxyLog.error("画中画：UIImage 取不到 cgImage，本帧跳过")
+            return
+        }
         var buffer: CVPixelBuffer?
         let attributes: [CFString: Any] = [
             kCVPixelBufferCGImageCompatibilityKey: true,
@@ -1273,6 +1286,10 @@ final class NetSpeedPiP: NSObject {
                                  Unmanaged.passUnretained(kCFBooleanTrue).toOpaque())
         }
         layer.enqueue(sampleBuffer)
+        if !loggedFirstFrame {
+            loggedFirstFrame = true
+            ProxyLog.info("画中画：首帧已入队 \(Int(layer.frame.width))×\(Int(layer.frame.height)) 层，status=\(layer.status.rawValue)")
+        }
     }
 }
 

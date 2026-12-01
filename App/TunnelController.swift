@@ -168,9 +168,16 @@ final class TunnelController: ObservableObject {
         trafficTimer = nil
     }
 
+    /// v71：速率显示与曲线都走 4 点指数平滑。原来直接拿「两次采样的差 / 时间差」，
+    /// 采样间隔一抖曲线就出现尖峰（用户说的「跳点」），平滑后读数稳定、峰值也不再虚高。
+    private var gatewayRateEMA = 0.0
+    private var directRateEMA = 0.0
+
     private func resetTrafficSeries() {
         trafficSeries.removeAll()
         trafficBaseline = nil
+        gatewayRateEMA = 0
+        directRateEMA = 0
         gatewayRateNow = 0
         directRateNow = 0
     }
@@ -201,14 +208,17 @@ final class TunnelController: ObservableObject {
         liveGatewayBytes = payload.gateway
         liveDirectBytes = payload.direct
         trafficBaseline = (now, payload.gateway, payload.direct)
-        gatewayRateNow = gatewayRate
-        directRateNow = directRate
+        let alpha = 0.35
+        gatewayRateEMA = gatewayRateEMA * (1 - alpha) + gatewayRate * alpha
+        directRateEMA = directRateEMA * (1 - alpha) + directRate * alpha
+        gatewayRateNow = gatewayRateEMA
+        directRateNow = directRateEMA
         // v69：每秒把同一份数字推进画中画浮窗（没开浮窗时这里直接返回，零开销）。
-        NetSpeedPiP.shared.update(gatewayRate: TrafficFormat.rate(gatewayRate),
-                                  directRate: TrafficFormat.rate(directRate),
+        NetSpeedPiP.shared.update(gatewayRate: TrafficFormat.rate(gatewayRateEMA),
+                                  directRate: TrafficFormat.rate(directRateEMA),
                                   gatewayTotal: TrafficFormat.bytes(payload.gateway),
                                   directTotal: TrafficFormat.bytes(payload.direct))
-        trafficSeries.append(TrafficSample(at: now, gatewayRate: gatewayRate, directRate: directRate))
+        trafficSeries.append(TrafficSample(at: now, gatewayRate: gatewayRateEMA, directRate: directRateEMA))
         if trafficSeries.count > Self.trafficCapacity {
             trafficSeries.removeFirst(trafficSeries.count - Self.trafficCapacity)
         }
@@ -1091,8 +1101,8 @@ final class NetSpeedPiP: NSObject {
     func attach(_ view: UIView) {
         anchor = view
         guard layer.superlayer == nil else { return }
-        layer.frame = CGRect(x: 0, y: 0, width: 2, height: 2)
-        layer.videoGravity = .resize
+        layer.frame = CGRect(x: 0, y: 0, width: 320, height: 180)
+        layer.videoGravity = .resizeAspect
         view.layer.addSublayer(layer)
     }
 
@@ -1175,7 +1185,35 @@ final class NetSpeedPiP: NSObject {
 
     private func renderFrame() {
         let width = 320
-        let height = 96
+        let height = 180
+        // v71：黑块的原因是把 UIKit 文字画在「已翻转」的位图上下文里，文字落到了可视区外，
+        // 只剩我们自己填的黑底。现在先用 UIGraphicsImageRenderer 在标准 UIKit 坐标里把整帧画成 UIImage，
+        // 再翻一次坐标系把 CGImage 贴进 CVPixelBuffer —— 只翻一次，位置就对了。
+        let format = UIGraphicsImageRendererFormat.default()
+        format.scale = 1
+        format.opaque = true
+        let renderer = UIGraphicsImageRenderer(size: CGSize(width: width, height: height), format: format)
+        let image = renderer.image { rendererContext in
+            UIColor.black.setFill()
+            rendererContext.fill(CGRect(x: 0, y: 0, width: width, height: height))
+            let paragraph = NSMutableParagraphStyle()
+            paragraph.alignment = .center
+            let gatewayAttributes: [NSAttributedString.Key: Any] = [
+                .font: UIFont.monospacedDigitSystemFont(ofSize: 24, weight: .semibold),
+                .foregroundColor: UIColor(red: 0.35, green: 0.92, blue: 0.55, alpha: 1),
+                .paragraphStyle: paragraph
+            ]
+            let directAttributes: [NSAttributedString.Key: Any] = [
+                .font: UIFont.monospacedDigitSystemFont(ofSize: 20, weight: .medium),
+                .foregroundColor: UIColor(red: 1.0, green: 0.66, blue: 0.30, alpha: 1),
+                .paragraphStyle: paragraph
+            ]
+            (lines.gateway as NSString).draw(in: CGRect(x: 0, y: 42, width: CGFloat(width), height: 32),
+                                             withAttributes: gatewayAttributes)
+            (lines.direct as NSString).draw(in: CGRect(x: 0, y: 96, width: CGFloat(width), height: 30),
+                                            withAttributes: directAttributes)
+        }
+        guard let cgImage = image.cgImage else { return }
         var buffer: CVPixelBuffer?
         let attributes: [CFString: Any] = [
             kCVPixelBufferCGImageCompatibilityKey: true,
@@ -1199,27 +1237,9 @@ final class NetSpeedPiP: NSObject {
                                       bitmapInfo: info) else { return }
         context.setFillColor(UIColor.black.cgColor)
         context.fill(CGRect(x: 0, y: 0, width: CGFloat(width), height: CGFloat(height)))
-        // UIKit 的画字坐标是左上原点，先翻转一次，否则文字会倒过来。
         context.translateBy(x: 0, y: CGFloat(height))
         context.scaleBy(x: 1, y: -1)
-        UIGraphicsPushContext(context)
-        let paragraph = NSMutableParagraphStyle()
-        paragraph.alignment = .center
-        let gatewayAttributes: [NSAttributedString.Key: Any] = [
-            .font: UIFont.monospacedDigitSystemFont(ofSize: 19, weight: .semibold),
-            .foregroundColor: UIColor(red: 0.35, green: 0.92, blue: 0.55, alpha: 1),
-            .paragraphStyle: paragraph
-        ]
-        let directAttributes: [NSAttributedString.Key: Any] = [
-            .font: UIFont.monospacedDigitSystemFont(ofSize: 16, weight: .medium),
-            .foregroundColor: UIColor(red: 1.0, green: 0.66, blue: 0.30, alpha: 1),
-            .paragraphStyle: paragraph
-        ]
-        (lines.gateway as NSString).draw(in: CGRect(x: 0, y: 12, width: CGFloat(width), height: 28),
-                                         withAttributes: gatewayAttributes)
-        (lines.direct as NSString).draw(in: CGRect(x: 0, y: 48, width: CGFloat(width), height: 26),
-                                        withAttributes: directAttributes)
-        UIGraphicsPopContext()
+        context.draw(cgImage, in: CGRect(x: 0, y: 0, width: CGFloat(width), height: CGFloat(height)))
         enqueue(pixelBuffer)
     }
 

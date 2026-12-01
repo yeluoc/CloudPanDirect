@@ -26,10 +26,6 @@
 	<true/>
 	<key>NSLocalNetworkUsageDescription</key>
 	<string>用于在本机回环地址上运行本地代理，接管并按规则改写 HTTP/HTTPS 请求。</string>
-	<key>UIBackgroundModes</key>
-	<array>
-		<string>audio</string>
-	</array>
 	<key>UILaunchScreen</key>
 	<dict/>
 	<key>UISupportedInterfaceOrientations</key>

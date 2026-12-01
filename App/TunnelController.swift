@@ -1,8 +1,6 @@
-import AVFoundation
-import AVKit
 import CFNetwork
-import CoreText
 import Foundation
+import UserNotifications
 import Network
 import NetworkExtension
 import UIKit
@@ -214,29 +212,12 @@ final class TunnelController: ObservableObject {
         directRateEMA = directRateEMA * (1 - alpha) + directRate * alpha
         gatewayRateNow = gatewayRateEMA
         directRateNow = directRateEMA
-        // v69：每秒把同一份数字推进画中画浮窗（没开浮窗时这里直接返回，零开销）。
-        NetSpeedPiP.shared.update(gatewayRate: TrafficFormat.rate(gatewayRateEMA),
-                                  directRate: TrafficFormat.rate(directRateEMA),
-                                  gatewayTotal: TrafficFormat.bytes(payload.gateway),
-                                  directTotal: TrafficFormat.bytes(payload.direct))
+        checkBillingGuard(direct: payload.direct)
         trafficSeries.append(TrafficSample(at: now, gatewayRate: gatewayRateEMA, directRate: directRateEMA))
         if trafficSeries.count > Self.trafficCapacity {
             trafficSeries.removeFirst(trafficSeries.count - Self.trafficCapacity)
         }
     }
-
-    /// v69：开 App 外的网速浮窗。锚点视图还没进层级时先记下意图，回到界面再点一次即可。
-    func startPiP() {
-        guard NetSpeedPiP.shared.isSupported else {
-            errorMessage = "这台设备不支持画中画悬浮窗"
-            return
-        }
-        if !NetSpeedPiP.shared.start() {
-            errorMessage = "悬浮窗还没准备好（锚点没进视图层级），稍等一秒再点一次"
-        }
-    }
-
-    func stopPiP() { NetSpeedPiP.shared.stop() }
 
     private func loadOrCreateManager() async throws -> NETunnelProviderManager {
         let managers = try await NETunnelProviderManager.loadAllFromPreferences()
@@ -271,6 +252,168 @@ final class TunnelController: ObservableObject {
             // v4 的旧键保留，老版本扩展读到它也不会误解成「接管路由」。
             TunnelConstants.fullTunnelKey: scope == .all
         ]
+    }
+
+    // MARK: - 计费守护（v76）
+
+    /// 计费流量超过阈值：报警（本地通知 + 界面横幅）、把原因与最近日志落成异常日志文件、自动重启隧道。
+    @Published var billingGuardEnabled: Bool = BillingGuardPreference.enabled {
+        didSet {
+            BillingGuardPreference.enabled = billingGuardEnabled
+            billingBaseline = liveDirectBytes
+        }
+    }
+    @Published var billingThresholdMB: Int = BillingGuardPreference.thresholdMB {
+        didSet { BillingGuardPreference.thresholdMB = max(10, billingThresholdMB) }
+    }
+    @Published private(set) var billingAlert: String?
+    private var billingBaseline = 0
+    private var billingCoolDownUntil: Date?
+
+    /// 每次采样比对一次：跨过阈值才动一次，30 分钟内不重复触发，避免连环重启。
+    private func checkBillingGuard(direct: Int) {
+        guard billingGuardEnabled else { return }
+        if direct < billingBaseline { billingBaseline = direct }        // 计数被清零或隧道重建
+        let limit = max(10, billingThresholdMB) * 1024 * 1024
+        let delta = direct - billingBaseline
+        guard delta >= limit else { return }
+        if let until = billingCoolDownUntil, Date() < until {
+            billingBaseline = direct
+            return
+        }
+        billingBaseline = direct
+        billingCoolDownUntil = Date().addingTimeInterval(30 * 60)
+        Task { await raiseBillingAlert(deltaBytes: delta, totalBytes: direct) }
+    }
+
+    private func raiseBillingAlert(deltaBytes: Int, totalBytes: Int) async {
+        await refreshDiagnostics()
+        let headline = "计费流量异常：新增 \(TrafficFormat.bytes(deltaBytes))，累计 \(TrafficFormat.bytes(totalBytes))，阈值 \(billingThresholdMB) MB"
+        let offenders = Self.billingOffenders(limit: 5)
+        let reason = offenders.isEmpty ? "（最近 4000 行日志里没有解析到计费 SESSION）" : offenders.joined(separator: "\n")
+        billingAlert = headline + "\n" + reason
+        ProxyLog.error(headline)
+        ProxyLog.error("计费去向：\n\(reason)")
+        if let saved = saveBillingAlert(headline: headline, reason: reason) {
+            ProxyLog.info("计费异常日志已保存：\(saved.lastPathComponent)")
+        }
+        notify(title: "计费流量超 \(billingThresholdMB) MB", body: headline + "\n" + (offenders.first ?? ""))
+        restartAfterBillingAlert()
+    }
+
+    /// 按「计费字节」给最近会话排个序，直接回答「是谁在花计费流量」。
+    private static func billingOffenders(limit: Int) -> [String] {
+        var stats: [String: (direct: Int, count: Int, exit: String)] = [:]
+        for line in ProxyLog.recentLines(limit: 4000) {
+            guard let parsed = parseSession(line), !parsed.gateway else { continue }
+            var item = stats[parsed.host] ?? (0, 0, parsed.exit)
+            item.direct += parsed.bytes
+            item.count += 1
+            item.exit = parsed.exit
+            stats[parsed.host] = item
+        }
+        return stats.sorted { $0.value.direct > $1.value.direct }
+            .prefix(limit)
+            .map { "\($0.key)：计费 \(TrafficFormat.bytes($0.value.direct))（\($0.value.count) 条，最近出口 \($0.value.exit)）" }
+    }
+
+    /// 异常日志单独存 `billing-alerts/`，不会被隧道启动时的自动清日志删掉。
+    private func saveBillingAlert(headline: String, reason: String) -> URL? {
+        guard let base = ConfigStore.containerURL() else { return nil }
+        let dir = base.appendingPathComponent("billing-alerts", isDirectory: true)
+        do {
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        } catch {
+            return nil
+        }
+        let name = "计费异常-\(Self.fileStampFormatter.string(from: Date())).txt"
+        let url = dir.appendingPathComponent(name)
+        let detail = ProxyLog.recentLines(limit: 400).joined(separator: "\n")
+        let text = headline + "\n\n计费去向：\n" + reason + "\n\n最近日志：\n" + detail + "\n"
+        do {
+            try Data(text.utf8).write(to: url, options: .atomic)
+            return url
+        } catch {
+            return nil
+        }
+    }
+
+    private func notify(title: String, body: String) {
+        let center = UNUserNotificationCenter.current()
+        center.getNotificationSettings { settings in
+            let deliver = {
+                let content = UNMutableNotificationContent()
+                content.title = title
+                content.body = body
+                content.sound = .default
+                let request = UNNotificationRequest(
+                    identifier: "billing-alert-\(Int(Date().timeIntervalSince1970))",
+                    content: content,
+                    trigger: nil)
+                center.add(request, withCompletionHandler: nil)
+            }
+            switch settings.authorizationStatus {
+            case .authorized, .provisional, .ephemeral:
+                deliver()
+            case .notDetermined:
+                center.requestAuthorization(options: [.alert, .sound]) { granted, _ in
+                    if granted { deliver() }
+                }
+            default:
+                break
+            }
+        }
+    }
+
+    /// 自动重启隧道：先把当前连接停掉，等一秒半再起，让扩展用干净状态重建。
+    private func restartAfterBillingAlert() {
+        guard isActive else { return }
+        ProxyLog.info("计费守护：自动重启隧道")
+        stop()
+        Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 1_800_000_000)
+            await start()
+        }
+    }
+
+    // MARK: - 配置热更新（v76）
+
+    /// 从 URL 拉一份 JSON 覆盖当前配置。
+    /// iOS 不允许热更可执行代码（签名校验），但配置 / 规则 / 网关列表可以热更，重启隧道即生效。
+    func applyHotConfig(from text: String) async -> String? {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let url = URL(string: trimmed), let scheme = url.scheme?.lowercased(),
+              scheme == "http" || scheme == "https" else {
+            return "地址要 http:// 或 https:// 开头"
+        }
+        do {
+            var request = URLRequest(url: url)
+            request.timeoutInterval = 15
+            request.cachePolicy = .reloadIgnoringLocalCacheData
+            let (data, response) = try await URLSession.shared.data(for: request)
+            if let http = response as? HTTPURLResponse, http.statusCode >= 400 {
+                return "服务器返回 \(http.statusCode)"
+            }
+            guard let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+                return "下载到的不是 JSON 对象"
+            }
+            guard let formatted = try? JSONSerialization.data(withJSONObject: object,
+                                                              options: [.prettyPrinted, .sortedKeys]) else {
+                return "JSON 格式化失败"
+            }
+            let text = String(decoding: formatted, as: UTF8.self)
+            let profile = ProfileStore.load()
+            switch saveConfigText(text, for: profile) {
+            case .success:
+                ProxyLog.info("配置热更新完成：\(url.absoluteString)")
+                if isActive { restartAfterBillingAlert() }
+                return nil
+            case .failure(let error):
+                return error.errorDescription ?? "保存失败"
+            }
+        } catch {
+            return "下载失败：\(error.localizedDescription)"
+        }
     }
 
     // MARK: - 代理范围
@@ -1074,284 +1217,21 @@ struct HostStat {
     }
 }
 
+/// v76：计费守护的偏好。默认开启、阈值 100MB。
+enum BillingGuardPreference {
+    private static let enabledKey = "billing.guard"
+    private static let thresholdKey = "billing.thresholdMB"
 
-// MARK: - 网速悬浮窗（画中画，v70）
+    static var enabled: Bool {
+        get { (UserDefaults.standard.object(forKey: enabledKey) as? Bool) ?? true }
+        set { UserDefaults.standard.set(newValue, forKey: enabledKey) }
+    }
 
-/// App 外的网速浮窗。v69 走「视频通话画中画」，在没有真实通话的 App 里系统直接不理
-/// `startPictureInPicture()`（用户反馈「没反应」，日志里连一行都没有）；v70 换成
-/// 「sample buffer 画中画」这条常规通道：我们自己往 `AVSampleBufferDisplayLayer` 喂帧，
-/// 每秒一帧就够，系统把它当成一个正在播放的流，浮窗就能升空。
-/// 每个阶段都写日志（支持/锚点/首帧/possible/启动/失败），下次一看诊断就知道卡在哪。
-@MainActor
-final class NetSpeedPiP: NSObject {
-
-    static let shared = NetSpeedPiP()
-
-    private let layer = AVSampleBufferDisplayLayer()
-    private var controller: AVPictureInPictureController?
-    private var timer: Timer?
-    private weak var anchor: UIView?
-    private var lines: (gateway: String, direct: String) = ("免流 —", "计费 —")
-    private(set) var isActive = false
-    private var wantRunning = false
-    private var lastPossible = false
-    private var loggedFirstFrame = false
-    /// v73：显示层的时间基。`AVSampleBufferDisplayLayer` 没有 timebase 时会一直停在 idle，
-    /// enqueue 的帧不渲染（用户看到的黑底 + 系统"视频占位"图标就是 idle）。
-    private var timebase: CMTimebase?
-
-    var isSupported: Bool { AVPictureInPictureController.isPictureInPictureSupported() }
-
-    /// 锚点：一个常驻在层级里的视图，显示层挂在它身上。
-    /// v72：显示层尺寸必须**等于锚点尺寸且不被裁剪** —— v71 把 320×180 的层塞进 2×2 + clipsToBounds
-    /// 的视图里，系统只取到 2×2 的可见区域，画中画里自然只有一块黑底（用户看到的「黑色播放器」）。
-    func attach(_ view: UIView) {
-        anchor = view
-        if layer.superlayer == nil {
-            layer.videoGravity = .resizeAspect
-            view.layer.addSublayer(layer)
-            prepareTimebase()
+    static var thresholdMB: Int {
+        get {
+            let value = UserDefaults.standard.integer(forKey: thresholdKey)
+            return value > 0 ? value : 100
         }
-        layer.frame = view.bounds
-    }
-
-    /// 给显示层挂一个跟着系统时钟走的时间基，并把 rate 设为 1（正常播放速度）。
-    private func prepareTimebase() {
-        guard timebase == nil else { return }
-        let clock = CMClockGetHostTimeClock()
-        var made: CMTimebase?
-        guard CMTimebaseCreateWithSourceClock(allocator: kCFAllocatorDefault,
-                                              sourceClock: clock,
-                                              timebaseOut: &made) == noErr,
-              let tb = made else {
-            ProxyLog.error("画中画：时间基创建失败，帧不会渲染")
-            return
-        }
-        CMTimebaseSetTime(tb, time: CMClockGetTime(clock))
-        CMTimebaseSetRate(tb, rate: 1)
-        timebase = tb
-        layer.controlTimebase = tb
-        ProxyLog.info("画中画：时间基已就绪")
-    }
-
-    /// 锚点布局变化时同步显示层尺寸（UIView 子类在 layoutSubviews 里调）。
-    func syncLayer(to bounds: CGRect) {
-        guard bounds.width > 1, bounds.height > 1 else { return }
-        layer.frame = bounds
-    }
-
-    @discardableResult
-    func start() -> Bool {
-        guard isSupported else {
-            ProxyLog.error("画中画：本机不支持（isPictureInPictureSupported=false）")
-            return false
-        }
-        guard let anchor, anchor.window != nil else {
-            ProxyLog.error("画中画：锚点视图还没进窗口层级")
-            return false
-        }
-        wantRunning = true
-        activateAudio()
-        if controller == nil { buildController() }
-        renderFrame()
-        poll()
-        timer?.invalidate()
-        let timer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
-            Task { @MainActor in self?.poll() }
-        }
-        self.timer = timer
-        ProxyLog.info("画中画：已请求（possible=\(controller?.isPictureInPicturePossible ?? false)）")
-        return true
-    }
-
-    func stop() {
-        wantRunning = false
-        controller?.stopPictureInPicture()
-        controller = nil
-        timer?.invalidate()
-        timer = nil
-        isActive = false
-        lastPossible = false
-        layer.flush()
-        try? AVAudioSession.sharedInstance().setActive(false, options: [.notifyOthersOnDeactivation])
-        ProxyLog.info("画中画：已关闭")
-    }
-
-    /// 每秒由采样循环推进：免流速率 / 计费速率 / 免流总量 / 计费总量。
-    func update(gatewayRate: String, directRate: String, gatewayTotal: String, directTotal: String) {
-        lines = ("免流 \(gatewayTotal)  \(gatewayRate)", "计费 \(directTotal)  \(directRate)")
-    }
-
-    // MARK: 内部
-
-    private func activateAudio() {
-        do {
-            let session = AVAudioSession.sharedInstance()
-            try session.setCategory(.playback, mode: .moviePlayback, options: [.mixWithOthers])
-            try session.setActive(true)
-        } catch {
-            ProxyLog.error("画中画：音频会话没起来 \(error.localizedDescription)")
-        }
-    }
-
-    private func buildController() {
-        let source = AVPictureInPictureController.ContentSource(sampleBufferDisplayLayer: layer,
-                                                                playbackDelegate: self)
-        let made = AVPictureInPictureController(contentSource: source)
-        made.delegate = self
-        made.canStartPictureInPictureAutomaticallyFromInline = true
-        controller = made
-    }
-
-    private func poll() {
-        guard wantRunning else { return }
-        renderFrame()
-        guard let controller else { return }
-        let possible = controller.isPictureInPicturePossible
-        if possible != lastPossible {
-            lastPossible = possible
-            ProxyLog.info("画中画：isPictureInPicturePossible=\(possible)")
-        }
-        if possible, !controller.isPictureInPictureActive, !isActive {
-            controller.startPictureInPicture()
-        }
-    }
-
-    private func renderFrame() {
-        // v75：帧尺寸再压到 300×60（5:1）。画中画窗口大小由系统按视频比例给，
-        // 比例越扁、高度越小（宽度有系统下限，改不动）；240×72 出来的条还是偏高。
-        let width = 300
-        let height = 60
-        var buffer: CVPixelBuffer?
-        let attributes: [CFString: Any] = [
-            kCVPixelBufferCGImageCompatibilityKey: true,
-            kCVPixelBufferCGBitmapContextCompatibilityKey: true,
-            kCVPixelBufferIOSurfacePropertiesKey: [:] as CFDictionary
-        ]
-        guard CVPixelBufferCreate(kCFAllocatorDefault, width, height,
-                                  kCVPixelFormatType_32BGRA,
-                                  attributes as CFDictionary, &buffer) == kCVReturnSuccess,
-              let pixelBuffer = buffer else { return }
-        CVPixelBufferLockBaseAddress(pixelBuffer, [])
-        defer { CVPixelBufferUnlockBaseAddress(pixelBuffer, []) }
-        guard let base = CVPixelBufferGetBaseAddress(pixelBuffer) else { return }
-        let space = CGColorSpaceCreateDeviceRGB()
-        let info = CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue
-        guard let context = CGContext(data: base,
-                                      width: width,
-                                      height: height,
-                                      bitsPerComponent: 8,
-                                      bytesPerRow: CVPixelBufferGetBytesPerRow(pixelBuffer),
-                                      space: space,
-                                      bitmapInfo: info) else { return }
-        context.setFillColor(UIColor.black.cgColor)
-        context.fill(CGRect(x: 0, y: 0, width: CGFloat(width), height: CGFloat(height)))
-        drawText(lines.gateway,
-                 in: context,
-                 width: CGFloat(width),
-                 fontSize: 17,
-                 baseline: 38,
-                 color: UIColor(red: 0.35, green: 0.92, blue: 0.55, alpha: 1))
-        drawText(lines.direct,
-                 in: context,
-                 width: CGFloat(width),
-                 fontSize: 14,
-                 baseline: 11,
-                 color: UIColor(red: 1.0, green: 0.66, blue: 0.30, alpha: 1))
-        enqueue(pixelBuffer)
-    }
-
-    /// 用 Core Text 画一行居中文字：坐标与 CGContext 一致（左下原点），不需要任何翻转。
-    private func drawText(_ text: String, in context: CGContext, width: CGFloat,
-                          fontSize: CGFloat, baseline: CGFloat, color: UIColor) {
-        let font = CTFontCreateWithName("Menlo-Bold" as CFString, fontSize, nil)
-        let attributes: [CFString: Any] = [
-            kCTFontAttributeName: font,
-            kCTForegroundColorAttributeName: color.cgColor
-        ]
-        guard let attributed = CFAttributedStringCreate(kCFAllocatorDefault,
-                                                       text as CFString,
-                                                       attributes as CFDictionary) else { return }
-        let line = CTLineCreateWithAttributedString(attributed)
-        let bounds = CTLineGetBoundsWithOptions(line, .useOpticalBounds)
-        context.textPosition = CGPoint(x: (width - bounds.width) / 2, y: baseline)
-        CTLineDraw(line, context)
-    }
-
-    private func enqueue(_ pixelBuffer: CVPixelBuffer) {
-        // v73：failed 或「解码器要求 flush」时先把层复位，否则后面所有帧都会被丢掉。
-        if layer.status == .failed || layer.requiresFlushToResumeDecoding {
-            layer.flush()
-        }
-        var format: CMVideoFormatDescription?
-        guard CMVideoFormatDescriptionCreateForImageBuffer(allocator: kCFAllocatorDefault,
-                                                          imageBuffer: pixelBuffer,
-                                                          formatDescriptionOut: &format) == noErr,
-              let formatDescription = format else { return }
-        // v73：PTS 必须来自时间基（或单调递增），否则层认为「没有可播的时间轴」，画面不动。
-        let now = timebase.map { CMTimebaseGetTime($0) } ?? CMClockGetTime(CMClockGetHostTimeClock())
-        var timing = CMSampleTimingInfo(duration: CMTime(value: 1, timescale: 1),
-                                        presentationTimeStamp: now,
-                                        decodeTimeStamp: .invalid)
-        var sample: CMSampleBuffer?
-        guard CMSampleBufferCreateReadyWithImageBuffer(allocator: kCFAllocatorDefault,
-                                                      imageBuffer: pixelBuffer,
-                                                      formatDescription: formatDescription,
-                                                      sampleTiming: &timing,
-                                                      sampleBufferOut: &sample) == noErr,
-              let sampleBuffer = sample else { return }
-        if let attachments = CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, createIfNecessary: true),
-           CFArrayGetCount(attachments) > 0 {
-            let raw = CFArrayGetValueAtIndex(attachments, 0)
-            let dictionary = unsafeBitCast(raw, to: CFMutableDictionary.self)
-            CFDictionarySetValue(dictionary,
-                                 Unmanaged.passUnretained(kCMSampleAttachmentKey_DisplayImmediately).toOpaque(),
-                                 Unmanaged.passUnretained(kCFBooleanTrue).toOpaque())
-        }
-        layer.enqueue(sampleBuffer)
-        if !loggedFirstFrame {
-            loggedFirstFrame = true
-            ProxyLog.info("画中画：首帧已入队 \(Int(layer.frame.width))×\(Int(layer.frame.height))，status=\(layer.status.rawValue)"
-                + "，ready=\(layer.isReadyForMoreMediaData)，timebase=\(timebase != nil)")
-        }
-    }
-}
-
-extension NetSpeedPiP: AVPictureInPictureControllerDelegate {
-
-    func pictureInPictureControllerDidStartPictureInPicture(_ controller: AVPictureInPictureController) {
-        isActive = true
-        ProxyLog.info("画中画：已启动")
-    }
-
-    func pictureInPictureControllerDidStopPictureInPicture(_ controller: AVPictureInPictureController) {
-        isActive = false
-        ProxyLog.info("画中画：已停止")
-    }
-
-    func pictureInPictureController(_ controller: AVPictureInPictureController,
-                                    failedToStartPictureInPictureWithError error: Error) {
-        isActive = false
-        ProxyLog.error("画中画：启动失败 \(error.localizedDescription)")
-    }
-}
-
-extension NetSpeedPiP: AVPictureInPictureSampleBufferPlaybackDelegate {
-
-    func pictureInPictureController(_ controller: AVPictureInPictureController, setPlaying playing: Bool) {}
-
-    func pictureInPictureControllerTimeRangeForPlayback(_ controller: AVPictureInPictureController) -> CMTimeRange {
-        CMTimeRange(start: .negativeInfinity, duration: .positiveInfinity)
-    }
-
-    func pictureInPictureControllerIsPlaybackPaused(_ controller: AVPictureInPictureController) -> Bool { false }
-
-    func pictureInPictureController(_ controller: AVPictureInPictureController,
-                                    didTransitionToRenderSize newRenderSize: CMVideoDimensions) {}
-
-    func pictureInPictureController(_ controller: AVPictureInPictureController,
-                                    skipByInterval skipInterval: CMTime,
-                                    completion completionHandler: @escaping () -> Void) {
-        completionHandler()
+        set { UserDefaults.standard.set(newValue, forKey: thresholdKey) }
     }
 }

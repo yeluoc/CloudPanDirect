@@ -24,10 +24,11 @@ struct ContentView: View {
     @State private var profile: ProxyProfile = ProfileStore.load()
     @State private var showingPreset = false
     @State private var showingLiveLog = false
+    /// v76：配置热更新的地址输入。
+    @State private var showingHotConfig = false
+    @State private var hotConfigURL = ""
     /// v67：隧道内丢 QUIC（UDP 443）开关。存 App Group，扩展侧 2 秒刷新一次，拨完不用重开隧道。
     @AppStorage("us.dropQUIC", store: UserDefaults(suiteName: AppGroup.identifier)) private var dropQUIC = false
-    /// v69：App 外的网速浮窗开关（画中画）。默认关，开了才起，避免天天挂个浮窗。
-    @AppStorage("pip.enabled") private var showPiP = false
     /// 可编辑的网关列表。
     @State private var panRows: [GatewayRow] = GatewayRow.rows(from: ConfigStore.loadGateway(ProxyProfile(kind: .pan)) ?? GatewayPolicy.cloudPanDirect)
     @State private var fraudRows: [GatewayRow] = GatewayRow.rows(from: ConfigStore.loadGateway(ProxyProfile(kind: .fraud)) ?? GatewayPolicy.fraudDirectA)
@@ -137,6 +138,9 @@ struct ContentView: View {
                     Button("当前使用的配置") {
                         showingPreset = true
                     }
+                    Button("配置热更新（从 URL）") {
+                        showingHotConfig = true
+                    }
                     // v67：QUIC 在隧道里只能直连转发（免不了流、还常卡）。丢掉 UDP 443，App 退回 TCP 走网关。
                     Toggle(isOn: $dropQUIC) {
                         VStack(alignment: .leading, spacing: 2) {
@@ -161,39 +165,33 @@ struct ContentView: View {
                              : "最近 \(controller.trafficSeries.count) 秒")
                             .font(.caption2).foregroundStyle(.secondary)
                     }
-                    // v69：网速悬浮窗——开关在这一段，锚点视图必须留在层级里，画中画才有地方“升空”。
+                    // v76：计费守护——超阈值就报警、存异常日志、自动重启隧道，并把「谁在花计费流量」列出来。
+                    if let alertText = controller.billingAlert {
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text("计费异常").font(.footnote.weight(.semibold)).foregroundStyle(.red)
+                            Text(alertText)
+                                .font(.caption2)
+                                .textSelection(.enabled)
+                                .foregroundStyle(.secondary)
+                        }
+                        .padding(.vertical, 2)
+                    }
                     HStack {
                         VStack(alignment: .leading, spacing: 2) {
-                            Text("网速悬浮窗（App 外显示）").font(.callout)
-                            Text("画中画浮在所有 App 之上，可拖动；断开隧道会自动收起。")
+                            Text("计费守护（超阈值报警并重启）").font(.callout)
+                            Text("计费流量每跨过一次阈值：本地通知 + 存异常日志 + 自动重启隧道；30 分钟内只触发一次。")
                                 .font(.caption2)
                                 .foregroundStyle(.secondary)
                         }
                         Spacer()
-                        Toggle("", isOn: Binding(get: { showPiP }, set: { value in
-                            showPiP = value
-                            if value { controller.startPiP() } else { controller.stopPiP() }
-                        }))
-                        .labelsHidden()
+                        Toggle("", isOn: $controller.billingGuardEnabled)
+                            .labelsHidden()
                     }
-                    // v72：这块 96×54 的小卡就是浮窗的画面本身。必须真实可见且不被裁剪，
-                    // 系统才取得到完整画面；v71 把它塞进 2×2 的视图里，浮窗就只剩黑底。
-                    HStack(spacing: 10) {
-                        PiPAnchorView()
-                            .frame(width: 120, height: 24)
-                            .clipShape(RoundedRectangle(cornerRadius: 8))
-                            .overlay(
-                                RoundedRectangle(cornerRadius: 8)
-                                    .strokeBorder(Color.secondary.opacity(0.25), lineWidth: 0.5)
-                            )
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("浮窗画面预览").font(.caption)
-                            Text("开关打开后，这块 5:1 的小条会原样浮到所有 App 之上；系统固定按视频比例给窗口，App 改不了尺寸，你可以在浮窗上双击或拖边角调整。")
-                                .font(.caption2)
-                                .foregroundStyle(.secondary)
-                        }
-                        Spacer()
-                    }
+                    Stepper("阈值 \(controller.billingThresholdMB) MB",
+                            value: $controller.billingThresholdMB,
+                            in: 20...2000,
+                            step: 20)
+                        .font(.callout)
                     if let d = controller.diagnostics {
                         HStack(alignment: .top) {
                             VStack(alignment: .leading, spacing: 2) {
@@ -409,6 +407,24 @@ struct ContentView: View {
             }
             .sheet(item: $exportFile) { file in
                 ShareSheet(items: [file.url])
+            }
+            .alert("配置热更新", isPresented: $showingHotConfig) {
+                TextField("https://…/svpn.json", text: $hotConfigURL)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                Button("更新") {
+                    let address = hotConfigURL
+                    Task {
+                        if let failure = await controller.applyHotConfig(from: address) {
+                            alertMessage = failure
+                        } else {
+                            alertMessage = "配置已更新。隧道已按新配置重启，规则与出口即时生效。"
+                        }
+                    }
+                }
+                Button("取消", role: .cancel) {}
+            } message: {
+                Text("拉一份与 svpn.json 同结构的 JSON 覆盖当前配置。iOS 不允许热更可执行代码（签名校验），但配置、规则、网关列表可以这样热更。")
             }
             .alert("提示", isPresented: alertBinding) {
                 Button("好", role: .cancel) {}
@@ -1097,27 +1113,3 @@ struct LiveLogView: View {
 
 /// v70：画中画的锚点视图。必须真的常驻在视图层级里（2×2 就够），
 /// 显示层 `AVSampleBufferDisplayLayer` 就挂在这个视图上，系统据此把浮窗“升空”。
-/// 承载画中画显示层的视图：尺寸跟着布局走，且**绝不裁剪**自己的子层。
-final class PiPLayerHostView: UIView {
-
-    override func layoutSubviews() {
-        super.layoutSubviews()
-        NetSpeedPiP.shared.syncLayer(to: bounds)
-    }
-}
-
-struct PiPAnchorView: UIViewRepresentable {
-
-    func makeUIView(context: Context) -> PiPLayerHostView {
-        let view = PiPLayerHostView(frame: CGRect(x: 0, y: 0, width: 120, height: 24))
-        view.backgroundColor = .black
-        view.isUserInteractionEnabled = false
-        view.clipsToBounds = false
-        NetSpeedPiP.shared.attach(view)
-        return view
-    }
-
-    func updateUIView(_ uiView: PiPLayerHostView, context: Context) {
-        NetSpeedPiP.shared.attach(uiView)
-    }
-}

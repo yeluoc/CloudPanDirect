@@ -95,9 +95,11 @@ check("scope 未知值回 nil", "\(ProxyScope.decode("weird") == nil)", "true")
 
 // 9. 免流网关（云盘直连，取自 Mihomo X v1.9.82）
 let gw = GatewayPolicy.cloudPanDirect
-check("网关数量", "\(gw.servers.count)", "5")
-check("网关首选", gw.servers[0].host, "110.242.70.68")
-check("网关最后一个", gw.servers[4].host, "39.156.69.198")
+// v87：期望值对齐 v42 之后的策略——云盘官方 220.181.7.1 提到首位，出口共 6 个。
+// 这三条在接入 CI 前一直按 v41 的 5 个出口写，属测试过时，不是实现回归。
+check("网关数量", "\(gw.servers.count)", "6")
+check("网关首选", gw.servers[0].host, "220.181.7.1")
+check("网关最后一个", gw.servers[5].host, "39.156.69.198")
 check("网关伪装主机", gw.pathHost, "hydownload.pan.wo.cn")
 
 let gwDecision = RuleEngine.decide(host: "hydownload.pan.wo.cn", port: 443, isConnect: true, config: config, gateway: gw)

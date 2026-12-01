@@ -794,3 +794,104 @@ public enum TrafficFormat {
     }
 }
 
+
+/// v63：哪些 TCP 端口可以让免流网关碰。
+///
+/// 2026-12-01 对着五个联通网关（110.242.70.68/69、153.3.237.117、157.0.146.158、39.156.69.198）
+/// 和云盘官方出口 220.181.7.1 做了端口与域名实测，结论：
+/// - 目标端口真的在监听 HTTP 时（`wup.imtt.qq.com:8080`、`157.148.63.107:8080`、
+///   `dm.wo.com.cn:18080`）网关回 200，说明网关并不是「只接 80/443」；
+/// - 目标端口没开时网关既不回 403 也不回 503，而是**挂住 6 秒以上才超时**，
+///   所以非常规端口必须先试、失败就尽快回退，否则每条连接都白等；
+/// - squid 的 safe_ports 白名单会对 21/22/25/53/123/465/993/995/554 直接回
+///   `403 ERR_ACCESS_DENIED`（实测全 403），这些端口给网关只会把本来能通的服务打死。
+public enum GatewayPortPolicy {
+
+    /// 必须直连、绝不给网关的端口。
+    public static let forcedDirect: Set<Int> = [
+        21, 22, 23, 25,           // 文件/邮件/SSH/ftp
+        53, 123,                  // DNS / NTP
+        110, 143, 465, 587,       // 收信与提交邮件
+        993, 995, 554,            // IMAPS / POP3S / RTSP
+        5223, 5228,               // APNs：走网关会掉推送，Apple 也校验来源
+        5533, 5005, 5010, 14000   // QQ 的 P2P/中转端口：走网关 6 秒超时且不免流
+    ]
+
+    /// 常规网页端口：直接走网关，不必额外试探。
+    public static func isWeb(_ port: Int) -> Bool {
+        port == 80 || port == 443 || (8000...8999).contains(port)
+    }
+
+    /// 这个端口能不能交给网关。
+    public static func allowsGateway(_ port: Int) -> Bool {
+        guard port > 0, port <= 65535 else { return false }
+        return !forcedDirect.contains(port)
+    }
+
+    /// 网关建连/握手超时（秒）。常规端口给 4 秒；非常规端口 3 秒——实测网关对没开的目标端口
+    /// 要 6 秒才判超时，等满 4 秒已经白亏，3 秒足够判定（正常握手只要 40–130ms）。
+    public static func probeTimeout(port: Int) -> TimeInterval {
+        isWeb(port) ? 4 : 3
+    }
+}
+
+/// v63：某个 `host:port` 走网关白等超时一次之后，短期内直接直连，不再每条新连接都赔一次超时。
+/// 键按 host+port 分开，所以「同一个域名换了个端口」不会互相拖累。
+public final class GatewaySkipCache {
+
+    public static let shared = GatewaySkipCache()
+
+    private let lock = NSLock()
+    private var until: [String: Date] = [:]
+
+    private func key(_ host: String, _ port: Int) -> String {
+        "\(host.lowercased()):\(port)"
+    }
+
+    /// 记一次失败：接下来 `seconds` 秒内同 host:port 直接走直连。
+    public func skip(host: String, port: Int, seconds: TimeInterval) {
+        guard !host.isEmpty, port > 0, port <= 65535 else { return }
+        lock.lock(); defer { lock.unlock() }
+        if until.count > 512 { until.removeAll(keepingCapacity: true) }   // 兜底，别无限涨
+        until[key(host, port)] = Date().addingTimeInterval(seconds)
+    }
+
+    public func isSkipped(host: String, port: Int) -> Bool {
+        guard !host.isEmpty, port > 0 else { return false }
+        lock.lock(); defer { lock.unlock() }
+        guard let expiry = until[key(host, port)] else { return false }
+        if Date() < expiry { return true }
+        until.removeValue(forKey: key(host, port))
+        return false
+    }
+
+    public func clear() {
+        lock.lock(); defer { lock.unlock() }
+        until.removeAll(keepingCapacity: true)
+    }
+}
+
+/// v63：目标主机的形态判断。
+///
+/// 网关只认「域名 + 端口」的 CONNECT，纯 IP 只有 IPv4 实测能过；IPv6 字面量（含冒号）塞进
+/// `CONNECT 2408:871a:1901:15:2e:::443:443@后缀` 这种形态会被 squid 一律 403。
+/// 日志里 34 条 `未完成` 全是这种 IPv6 目标，每条都要 5 个网关 × 4 秒串完才放弃，
+/// App 侧早就超时了——QQ 空间的视频/图片 CDN 走 IPv6 时就是这么卡死的。
+public enum GatewayHostPolicy {
+
+    /// 是不是 IPv6 字面量（`::1`、`2408:...`、`[2408::1]` 都算）。
+    public static func isIPv6Literal(_ host: String) -> Bool {
+        var value = host.trimmingCharacters(in: .whitespaces)
+        if value.hasPrefix("["), value.hasSuffix("]") {
+            value = String(value.dropFirst().dropLast())
+        }
+        guard !value.isEmpty, !value.contains("@") else { return false }
+        // 域名不会有两个以上冒号，也不会全是十六进制分组。
+        return value.filter { $0 == ":" }.count >= 2
+    }
+
+    /// 值不值得交给网关试。
+    public static func canUseGateway(_ host: String) -> Bool {
+        !host.isEmpty && !isIPv6Literal(host)
+    }
+}

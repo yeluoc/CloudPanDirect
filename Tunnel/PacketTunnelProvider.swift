@@ -887,10 +887,10 @@ enum USHostSniffer {
 
     static func host(from bytes: [UInt8], port: UInt16) -> String? {
         // v60：8000–8999 的备用 HTTP 端口也按明文 HTTP 取 Host，取不到就走 IP 形态。
-        if (8000...8999).contains(Int(port)) { return httpHost(bytes) ?? tlsSNI(bytes) }
+        // v63：不再按端口挑嗅探方式。CDN 的非常规端口（58001/4430/32443/16718/17923）
+        // 实测同样是明文 Host 或 TLS SNI，两种都试一遍成本几乎为零，但能多救一大片计费。
         if port == 443 { return tlsSNI(bytes) ?? httpHost(bytes) }
-        if port == 80 { return httpHost(bytes) ?? tlsSNI(bytes) }
-        return nil
+        return httpHost(bytes) ?? tlsSNI(bytes)
     }
 
     /// 明文 HTTP：取请求头里的 `Host:`（隧道里的数据不受网关限制，这里只是拿来当 CONNECT 目标）。
@@ -1217,17 +1217,26 @@ final class USForwarder {
         guard !session.closed, session.connection == nil else { return }
         // v60：8000–8999 的明文 HTTP 也先试网关（实测 CONNECT 该端口回 200），拿不到域名就按 IP 走网关，
         // 网关全失败照旧回退直连，不会把连接卡死。
+        // v63（方案一）：端口条件放开到「除强制直连端口外全部」，非常规端口（CDN 的 58001/4430 等）
+        // 也先嗅域名再决定。风险控制：非常规端口嗅不到域名就直连（见 trySniff / tick），
+        // 且失败过的目标 IP:端口进 GatewaySkipCache，5 分钟内同目标直接直连。
         let targetPort = session.targetPort
-        let webPort = targetPort == 443 || targetPort == 80 || (8000...8999).contains(Int(targetPort))
-        if gateway != nil, webPort {
+        let gatewayPort = GatewayPortPolicy.allowsGateway(Int(targetPort))
+            && !GatewaySkipCache.shared.isSkipped(host: usDescription(session.targetIP), port: Int(targetPort))
+        if gateway != nil, gatewayPort {
             // 先不建连：等客户端第一个载荷，从里面取域名。
             // 拿不到域名也不放弃——网关实测接受纯 IP 的 CONNECT，见 trySniff。
             session.waitingForHost = true
-            session.hostDeadline = Date().addingTimeInterval(Self.hostWait)
+            session.hostDeadline = Date().addingTimeInterval(hostWait(for: Int(targetPort)))
             return
         }
         directTcp += 1
         connectDirect(session)
+    }
+
+    /// 等首包的时限：常规网页端口 4 秒；非常规端口 3 秒（网关对这些端口本来就要 3 秒试探）。
+    private func hostWait(for port: Int) -> TimeInterval {
+        GatewayPortPolicy.isWeb(port) ? Self.hostWait : 3
     }
 
     private func trySniff(_ session: USTCPSession) {
@@ -1248,8 +1257,15 @@ final class USForwarder {
             // v44：没域名也不再直接放弃。实测网关接受纯 IP 的 CONNECT
             // （`CONNECT 180.97.253.39:80@hydownload.pan.wo.cn` → 200），
             // 腾讯视频 CDN 那 29.8MB 裸 IP 下载就是被旧规则「没域名就直连」漏掉的。
-            ipTunnel += 1
-            connectViaGateway(session, host: usDescription(session.targetIP))
+            // v63：只有常规网页端口才按 IP 走网关。非常规端口（CDN 的 58001/4430 之类）拿不到域名
+            // 就别试了——网关对这些端口要 3 秒才超时，而游戏/私有协议永远给不出域名，白等只会卡连接。
+            if GatewayPortPolicy.isWeb(Int(session.targetPort)) {
+                ipTunnel += 1
+                connectViaGateway(session, host: usDescription(session.targetIP))
+            } else {
+                directTcp += 1
+                connectDirect(session)
+            }
         }
     }
 
@@ -1371,6 +1387,13 @@ final class USForwarder {
             ProxyLog.info("USGATEWAY 换下一个（第 \(session.gatewayAttempts) 次）：\(host)")
             connectViaGateway(session, host: host)
             return
+        }
+        // v63：这个目标给网关就是不通（非常规端口的典型结局），记进全局跳过表，
+        // 5 分钟内这条目标 IP:端口 再来就直接直连，不再每条都赔 3 个网关 × 3 秒。
+        if !GatewayPortPolicy.isWeb(Int(session.targetPort)) {
+            GatewaySkipCache.shared.skip(host: usDescription(session.targetIP),
+                                         port: Int(session.targetPort),
+                                         seconds: 300)
         }
         directTcp += 1
         connectDirect(session)
@@ -1594,8 +1617,8 @@ final class USForwarder {
                 session.waitingForHost = false
                 if let host = USDNSMap.host(for: usDescription(session.targetIP)) {
                     connectViaGateway(session, host: host)
-                } else if gateway != nil {
-                    // 同上：没域名就按目标 IP 走网关，不直连。
+                } else if gateway != nil, GatewayPortPolicy.isWeb(Int(session.targetPort)) {
+                    // 同上：没域名就按目标 IP 走网关，不直连。v63 起只对常规网页端口这么做。
                     ipTunnel += 1
                     connectViaGateway(session, host: usDescription(session.targetIP))
                 } else {

@@ -332,7 +332,9 @@ final class ProxySession {
     /// 上游建连超时：免流 IP 在非联通网络里往往不可达，没有超时会一直挂着。
     /// v62：10 秒 → 4 秒。实测网关握手只要 40–106ms，4 秒足够；原来是 10 秒 × 连试五六个网关，
     /// QQ 的 configsvr/wspeed 这类连接被拖到 30–40 秒，表现就是「QQ 没网」。
-    private static let connectTimeout: TimeInterval = 4
+    /// v63：按端口分档。常规网页端口 4 秒，非常规端口（CDN 的 58001/4430/32443 之类）3 秒，
+    /// 因为实测网关对「目标端口没开」的 CONNECT 要 6 秒才判超时，等满 4 秒纯亏。
+    private var connectTimeout: TimeInterval { GatewayPortPolicy.probeTimeout(port: realPort) }
 
     init(client: NWConnection,
          config: ProxyConfig,
@@ -429,13 +431,32 @@ final class ProxySession {
                                         config: config,
                                         gateway: gateway)
         ruleMatchedGateway = decision.mode == .gateway
+        // v63：目标如果是 IPv6 字面量，网关百分之百过不去（`CONNECT 2408:...:443@后缀` 被 squid 403），
+        // 连规则命中的也直接改成直连，省掉「5 个网关 × 4 秒」的白等。
+        // 日志里 34 条 `未完成` 全是这种，占满了 QQ 空间视频/图片的 IPv6 CDN 请求。
+        if decision.mode == .gateway, !GatewayHostPolicy.canUseGateway(destination.host) {
+            decision = RoutingDecision(upstreamHost: destination.host,
+                                       upstreamPort: destination.port,
+                                       template: config.core.https.first,
+                                       deletedHeaderNames: [],
+                                       scheme: isConnect ? .https : .http,
+                                       mode: .passthrough,
+                                       gateway: nil)
+            ruleMatchedGateway = false
+        }
         // 全局代理模式：没命中规则的 CONNECT 也交给网关。
         // v44 去掉了「一次 503 就 2 分钟内全站直连」的全局熔断：实测同一条 CONNECT 隔几秒就 200，
         // 熔断只会把本来能免流的连接全推去计费。失败换网关重试，v62 起最多试 3 个再回退直连。
         // v62：CONNECT 也只让网页端口走网关。QQ 的 5533/5005/5010 这类 P2P/中转端口走网关没有
         // 免流意义（日志里全是 exit=未完成、耗时 10–23 秒），直接直连反而更快。
-        if decision.mode == .passthrough, isConnect, gatewayForAll, let gateway,
-           destination.port == 80 || destination.port == 443 || (8000...8999).contains(destination.port) {
+        // v63（方案一）：改成「除必须直连的端口外，所有端口先试网关」。原因：计费里 80% 的字节
+        // 来自 CDN 的非常规端口（58001、4430、32443/33443、16718、17923），实测网关对这些
+        // 目标端口真在监听时同样回 200，能免流。省下来的等待靠两件事兜住：
+        //   · 非常规端口超时从 4 秒收到 3 秒（GatewayPortPolicy.probeTimeout）；
+        //   · 失败过的 host:port 进 GatewaySkipCache，5 分钟内同目标直接直连，不再重复白等。
+        let gatewayPort = GatewayPortPolicy.allowsGateway(destination.port)
+            && !GatewaySkipCache.shared.isSkipped(host: destination.host, port: destination.port)
+        if decision.mode == .passthrough, isConnect, gatewayForAll, let gateway, gatewayPort {
             decision = RoutingDecision(upstreamHost: destination.host,
                                        upstreamPort: destination.port,
                                        template: config.core.https.first,
@@ -451,8 +472,8 @@ final class ProxySession {
         // 这条修的是「腾讯视频广告/埋点的明文 GET 全走计费」那 1.2MB。
         // v60：8000–8999（HTTP 备用端口）也借网关隧道走——实测网关对 8080/8081 也回 200。
         // 这条把 `157.148.63.107:8080` 那类明文 GET 从计费转成走网关。
-        if !isConnect, decision.mode == .passthrough, gatewayForAll, let gateway,
-           destination.port == 80 || destination.port == 443 || (8000...8999).contains(destination.port) {
+        // v63：端口条件和 CONNECT 一样放开到「除强制直连端口外全部」，判断复用 gatewayPort。
+        if !isConnect, decision.mode == .passthrough, gatewayForAll, let gateway, gatewayPort {
             silentTunnel = true
             silentRequestHead = HTTPRewriter.passThrough(original: head)
             silentHeadBytes = head.byteCount
@@ -518,6 +539,11 @@ final class ProxySession {
                 holdsGatewaySlot = false
             }
             // v44：不再把一次失败记成「网关不接外站」的全局标记，失败只影响这一条连接。
+            // v63：非常规端口整圈都失败，说明这个目标端口给网关就是不合适（实测网关对没开的
+            // 目标端口要 6 秒才超时），记进跳过表，5 分钟内同 host:port 直接直连，不再重复白等。
+            if !GatewayPortPolicy.isWeb(realPort) {
+                GatewaySkipCache.shared.skip(host: realHost, port: realPort, seconds: 300)
+            }
             onGatewayFailure()
             ProxyLog.error("\(gateway.name) 的 \(candidates.count) 个网关都连不上（\(reason)），回退直连 \(self.realHost):\(self.realPort)")
             connectPassthrough(head: head)
@@ -606,6 +632,12 @@ final class ProxySession {
                     let code = status.map(String.init) ?? "无法解析"
                     self.lastGatewayNote = "网关拒非白名单（\(code)）"
                     ProxyLog.error("网关 \(endpoint.name) 拒绝 CONNECT（状态 \(code)），换下一个")
+                    // v63：squid 拒的域名（实测 `*.bj.bcebos.com`、`*.baidubce.com`）换哪个网关、
+                    // 哪个出口都还是 403，每条连接都要把 5 个网关串一遍（日志里 bls-log 一条耗时 18 秒）。
+                    // 记进跳过表：10 分钟内同 host:port 直接直连。
+                    if code == "403" {
+                        GatewaySkipCache.shared.skip(host: self.realHost, port: self.realPort, seconds: 600)
+                    }
                     self.cancelUpstream()
                     self.startGatewayAttempt(head: head, attempt: attempt + 1)
                 }
@@ -724,7 +756,7 @@ final class ProxySession {
         upstream = connection
         armTimeout(onTimeout: { [weak self] in
             guard let self, !self.isClosed else { return }
-            ProxyLog.error("上游 \(self.targetDescription) 连接超时（\(Int(Self.connectTimeout)) 秒）")
+            ProxyLog.error("上游 \(self.targetDescription) 连接超时（\(Int(self.connectTimeout)) 秒）")
             self.close()
         })
 
@@ -821,7 +853,7 @@ final class ProxySession {
         timeoutWork?.cancel()
         let work = DispatchWorkItem(block: onTimeout)
         timeoutWork = work
-        queue.asyncAfter(deadline: .now() + Self.connectTimeout, execute: work)
+        queue.asyncAfter(deadline: .now() + connectTimeout, execute: work)
     }
 
     private func disarmTimeout() {

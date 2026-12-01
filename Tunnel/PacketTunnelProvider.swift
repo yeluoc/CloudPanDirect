@@ -203,6 +203,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             "usDirect": forwarder?.directTcp ?? 0,
             "usHostMiss": forwarder?.hostMiss ?? 0,
             "usIpTunnel": forwarder?.ipTunnel ?? 0,
+            "usQuicDropped": forwarder?.quicDropped ?? 0,
             "trafficGateway": traffic.gatewayBytes,
             "trafficDirect": traffic.directBytes,
             "trafficProxyGw": traffic.proxyGateway,
@@ -843,6 +844,12 @@ final class USTCPSession {
     var upBytes = 0
     var downBytes = 0
     var loggedSession = false
+    /// v67：上游建连的硬边界与对冲。栈里最怕的不是慢，是「建连永远不返回」——
+    /// 诊断里 QQ 空间视频那 13 条 443 会话 SYN 回应后再无数据、也不收尾，客户端一直转圈。
+    var upstreamDeadline = Date.distantFuture
+    var hedgeAt = Date.distantFuture
+    var hedge: NWConnection?
+    var hedgeConnected = false
 
     init(key: String, clientIP: [UInt8], clientPort: UInt16, targetIP: [UInt8], targetPort: UInt16, clientSequence: UInt32) {
         self.key = key
@@ -1093,10 +1100,20 @@ final class USForwarder {
     private static let retransmitAfter: TimeInterval = 0.35
     private static let maxRetries = 6
     private static let hostWait: TimeInterval = 4
+    /// v67：上游（网关 CONNECT 或直连）从发起到 ready 的上限。到点还没通就给客户端 RST 让它立刻重试，
+    /// 不再让会话挂到 180 秒空闲超时（客户端那会儿早就放弃了，只会显示「一直加载中」）。
+    private static let upstreamTimeout: TimeInterval = 5
+    /// v67：网关慢到这个点还没 200，就同时起一条直连对冲，谁先通谁上场。
+    private static let hedgeDelay: TimeInterval = 1.2
 
     private(set) var tcpOpened = 0
     private(set) var udpForwarded = 0
     private(set) var dropped = 0
+    /// v67：被主动丢掉的 QUIC（UDP 443）包数。
+    private(set) var quicDropped = 0
+    /// QUIC 丢弃开关的本地缓存，2 秒刷新一次，避免每个包都读 UserDefaults。
+    private var dropQUIC = false
+    private var dropQUICReadAt = Date.distantFuture
     private(set) var gwTcp = 0
     private(set) var gwTcpFail = 0
     private(set) var directTcp = 0
@@ -1249,10 +1266,14 @@ final class USForwarder {
         let gatewayPort = GatewayPortPolicy.allowsGateway(Int(targetPort))
             && !GatewaySkipCache.shared.isSkipped(host: usDescription(session.targetIP), port: Int(targetPort))
         if gateway != nil, gatewayPort {
-            // 先不建连：等客户端第一个载荷，从里面取域名。
-            // 拿不到域名也不放弃——网关实测接受纯 IP 的 CONNECT，见 trySniff。
-            session.waitingForHost = true
-            session.hostDeadline = Date().addingTimeInterval(hostWait(for: Int(targetPort)))
+            // v67：**不再等首包嗅 SNI**。那一步最多白等 4 秒，而客户端 TLS 握手只忍 2–3 秒，
+            // 结果就是「SYN 已回应」之后既没数据、也不收尾 —— 诊断（20261201-143334）里
+            // QQ 空间视频那 13 条发往 121.29.2.x:443 的会话就是这个死法。
+            // 网关实测接受裸 IP 的 CONNECT（`CONNECT 121.29.2.30:443@hydownload.pan.wo.cn` → 200），
+            // 所以直接按 DNS 反查到的域名、拿不到就拿目标 IP 建连；SNI 只留给重试时改名用。
+            let known = USDNSMap.host(for: usDescription(session.targetIP))
+            if known == nil { ipTunnel += 1 }
+            connectViaGateway(session, host: known ?? usDescription(session.targetIP))
             return
         }
         directTcp += 1
@@ -1291,6 +1312,15 @@ final class USForwarder {
         }
     }
 
+    private func shouldDropQUIC() -> Bool {
+        let now = Date()
+        if now >= dropQUICReadAt {
+            dropQUICReadAt = now.addingTimeInterval(2)
+            dropQUIC = UserDefaults(suiteName: AppGroup.identifier)?.bool(forKey: "us.dropQUIC") ?? false
+        }
+        return dropQUIC
+    }
+
     private func isGatewaySkipped(_ host: String) -> Bool {
         guard let until = gwSkipUntil[host] else { return false }
         if Date() < until { return true }
@@ -1324,6 +1354,9 @@ final class USForwarder {
         // 出口名要写进 SESSION（`网关_云盘官方`），v44 只声明没赋值，日志里一直显示成 `网关_`。
         session.gatewayName = endpoint.name
         session.triedGateway = true
+        // v67：网关握手硬超时 + 对冲时间点（tick 里用）。握手正常 60–300ms，1.2 秒还没 200 就同时起直连。
+        session.upstreamDeadline = Date().addingTimeInterval(Self.upstreamTimeout)
+        session.hedgeAt = Date().addingTimeInterval(Self.hedgeDelay)
         let parameters = NWParameters.tcp
         parameters.allowLocalEndpointReuse = true
         let connection = NWConnection(host: NWEndpoint.Host(endpoint.host), port: gwPort, using: parameters)
@@ -1366,6 +1399,10 @@ final class USForwarder {
                         let first = head.split(separator: "\r\n").first.map(String.init) ?? ""
                         if first.contains(" 200") {
                             session.ready = true
+                            session.upstreamDeadline = .distantFuture
+                            session.hedgeAt = .distantFuture
+                            session.hedge?.cancel()
+                            session.hedge = nil
                             self.noteGatewayResult(true, name: endpointName, target: "\(host):\(session.targetPort)", detail: first)
                             for chunk in session.pendingToUpstream {
                                 session.upBytes += chunk.count
@@ -1436,6 +1473,8 @@ final class USForwarder {
         guard !session.closed, session.connection == nil else { return }
         // 走到这里就是直连（含网关失败回退），必须把域名字段清掉，否则流量会被误记成免流。
         session.gatewayHost = nil
+        session.upstreamDeadline = Date().addingTimeInterval(Self.upstreamTimeout)
+        session.hedgeAt = .distantFuture
         guard let port = NWEndpoint.Port(rawValue: session.targetPort) else {
             resetSession(session)
             return
@@ -1452,6 +1491,7 @@ final class USForwarder {
                 switch state {
                 case .ready:
                     session.ready = true
+                    session.upstreamDeadline = .distantFuture
                     for chunk in session.pendingToUpstream {
                         connection.send(content: chunk, completion: .contentProcessed { _ in })
                     }
@@ -1459,6 +1499,57 @@ final class USForwarder {
                     self.pumpUpstream(session)
                 case .failed, .cancelled:
                     if !session.closed { self.resetSession(session) }
+                default:
+                    break
+                }
+            }
+        }
+        connection.start(queue: queue)
+    }
+
+    /// v67：网关握手慢的时候同时起一条直连。日志里发往 121.29.2.x:443 这类联通 CDN 的 CONNECT，
+    /// 网关要 5 秒才回 200，而客户端 2–3 秒就放弃并重连 —— 死循环就是「一直加载中」。
+    /// 谁先通谁上场：直连先通就接管会话、取消网关那条；网关先通就取消这条，免流不受影响。
+    private func startHedgeDirect(_ session: USTCPSession) {
+        guard !session.closed, !session.ready,
+              let port = NWEndpoint.Port(rawValue: session.targetPort) else { return }
+        let parameters = NWParameters.tcp
+        parameters.allowLocalEndpointReuse = true
+        let connection = NWConnection(host: NWEndpoint.Host(usDescription(session.targetIP)),
+                                      port: port, using: parameters)
+        session.hedge = connection
+        connection.stateUpdateHandler = { [weak self, weak session] state in
+            guard let self, let session else { return }
+            self.queue.async {
+                guard !session.closed else {
+                    connection.cancel()
+                    if session.hedge === connection { session.hedge = nil }
+                    return
+                }
+                switch state {
+                case .ready:
+                    guard !session.ready, session.hedge === connection else {
+                        connection.cancel()
+                        if session.hedge === connection { session.hedge = nil }
+                        return
+                    }
+                    session.hedge = nil
+                    session.connection?.cancel()
+                    session.connection = connection
+                    session.gatewayHost = nil
+                    session.hedgeConnected = true
+                    session.ready = true
+                    session.upstreamDeadline = .distantFuture
+                    ProxyLog.info("USUP 网关太慢，改直连 \(usDescription(session.targetIP)):\(session.targetPort)")
+                    for chunk in session.pendingToUpstream {
+                        session.upBytes += chunk.count
+                        TrafficMeter.shared.add(chunk.count, gateway: false, lane: .stack)
+                        connection.send(content: chunk, completion: .contentProcessed { _ in })
+                    }
+                    session.pendingToUpstream.removeAll()
+                    self.pumpUpstream(session)
+                case .failed, .cancelled:
+                    if session.hedge === connection { session.hedge = nil }
                 default:
                     break
                 }
@@ -1534,6 +1625,8 @@ final class USForwarder {
         guard !session.closed else { return }
         session.closed = true
         logSession(session)
+        session.hedge?.cancel()
+        session.hedge = nil
         emitTCP(session: session, flags: USFlag.rst | USFlag.ack, seq: session.ourNext, ack: session.clientNext, payload: [])
         session.connection?.cancel()
         tcpSessions.removeValue(forKey: session.key)
@@ -1542,6 +1635,8 @@ final class USForwarder {
     private func teardown(_ session: USTCPSession) {
         session.closed = true
         logSession(session)
+        session.hedge?.cancel()
+        session.hedge = nil
         session.connection?.cancel()
         tcpSessions.removeValue(forKey: session.key)
     }
@@ -1557,6 +1652,8 @@ final class USForwarder {
         let exit: String
         if session.gatewayHost != nil, session.ready {
             exit = "网关_\(session.gatewayName)"
+        } else if session.hedgeConnected {
+            exit = "直连:网关太慢"
         } else if session.triedGateway {
             exit = "直连:网关回退"
         } else {
@@ -1570,6 +1667,16 @@ final class USForwarder {
 
     private func handleUDP(_ ip: USIPv4) {
         guard let udp = USUDP.parse(ip.payload) else { dropped += 1; return }
+        // v67：「隧道内丢弃 QUIC（UDP 443）」开关。QUIC 在隧道里只能直连转发，免不了流、还常卡；
+        // 丢掉之后 App 会退回 TCP，走网关就免流。开关读 App Group，2 秒刷新一次，拨动后不用重开隧道。
+        if udp.dstPort == 443, shouldDropQUIC() {
+            dropped += 1
+            quicDropped += 1
+            if quicDropped % 50 == 1 {
+                ProxyLog.info("US QUIC 丢弃 \(usDescription(ip.dst)):443（累计 \(quicDropped) 个，逼 App 退回 TCP 走网关）")
+            }
+            return
+        }
         let key = "\(usDescription(ip.src)):\(udp.srcPort)>\(usDescription(ip.dst)):\(udp.dstPort)"
 
         if let flow = udpFlows[key] {
@@ -1667,6 +1774,17 @@ final class USForwarder {
                     directTcp += 1
                     connectDirect(session)
                 }
+                continue
+            }
+            // v67：上游的两种保险。先对冲（网关慢就同时起直连），再硬超时（到点给客户端 RST 快速失败）。
+            if !session.ready, session.connection != nil, now > session.hedgeAt, session.hedge == nil {
+                session.hedgeAt = .distantFuture
+                startHedgeDirect(session)
+            }
+            if !session.ready, now > session.upstreamDeadline {
+                ProxyLog.error("USUP 上游超时 \(usDescription(session.targetIP)):\(session.targetPort)"
+                    + "（\(session.triedGateway ? "已试网关" : "直连")），回 RST 让客户端重试")
+                resetSession(session)
                 continue
             }
             guard !session.unacked.isEmpty else { continue }

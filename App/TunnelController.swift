@@ -688,7 +688,8 @@ final class TunnelController: ObservableObject {
         if let d {
             out.append("拆分：代理路径走网关 \(TrafficFormat.bytes(d.trafficProxyGw ?? 0)) / 用户态栈走网关 \(TrafficFormat.bytes(d.trafficStackGw ?? 0))")
             out.append("网关建隧道：\(d.gatewayExits ?? "未测")    并发：\(d.gatewaySlot ?? "未测")")
-            out.append("用户态栈：TCP \(d.usTcp ?? 0) 条 / UDP \(d.usUdp ?? 0) 个 / 丢弃 \(d.usDropped ?? 0)    走网关成功 \(d.usGwTcp ?? 0) / 失败 \(d.usGwFail ?? 0) / 直连 \(d.usDirect ?? 0) / 按 IP 走网关 \(d.usIpTunnel ?? 0) / 缺域名 \(d.usHostMiss ?? 0)")
+            out.append("用户态栈：TCP \(d.usTcp ?? 0) 条 / UDP \(d.usUdp ?? 0) 个 / 丢弃 \(d.usDropped ?? 0)    走网关成功 \(d.usGwTcp ?? 0) / 失败 \(d.usGwFail ?? 0) / 直连 \(d.usDirect ?? 0) / 按 IP 走网关 \(d.usIpTunnel ?? 0) / 缺域名 \(d.usHostMiss ?? 0)"
+                + ((d.usQuicDropped ?? 0) > 0 ? " / QUIC 丢弃 \(d.usQuicDropped ?? 0)" : ""))
             out.append("隧道内 IP 包 \(d.packetCount) / 网页 SYN \(d.webSynLeaked ?? 0) / UDP 包 \(d.udpPackets ?? 0)")
             out.append("扩展出网自检：\(d.extProbe ?? "未测")")
         }

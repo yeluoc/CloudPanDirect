@@ -24,6 +24,8 @@ struct ContentView: View {
     @State private var profile: ProxyProfile = ProfileStore.load()
     @State private var showingPreset = false
     @State private var showingLiveLog = false
+    /// v67：隧道内丢 QUIC（UDP 443）开关。存 App Group，扩展侧 2 秒刷新一次，拨完不用重开隧道。
+    @AppStorage("us.dropQUIC", store: UserDefaults(suiteName: AppGroup.identifier)) private var dropQUIC = false
     /// 可编辑的网关列表。
     @State private var panRows: [GatewayRow] = GatewayRow.rows(from: ConfigStore.loadGateway(ProxyProfile(kind: .pan)) ?? GatewayPolicy.cloudPanDirect)
     @State private var fraudRows: [GatewayRow] = GatewayRow.rows(from: ConfigStore.loadGateway(ProxyProfile(kind: .fraud)) ?? GatewayPolicy.fraudDirectA)
@@ -133,6 +135,16 @@ struct ContentView: View {
                     Button("当前使用的配置") {
                         showingPreset = true
                     }
+                    // v67：QUIC 在隧道里只能直连转发（免不了流、还常卡）。丢掉 UDP 443，App 退回 TCP 走网关。
+                    Toggle(isOn: $dropQUIC) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("隧道内丢弃 QUIC（UDP 443）")
+                            Text("丢掉 QUIC 后 App 会退回 TCP、走网关，视频更容易播且照样免流；语音/视频通话这类实时业务可能受影响。")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    .font(.callout)
                 }
 
                 Section("本次流量") {

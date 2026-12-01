@@ -1038,6 +1038,9 @@ final class USForwarder {
     /// 两分钟开了 200 条连接、每条都要多付一次 200–500ms 的网关握手 —— 这类轮询/心跳目标
     /// 免流收益只有几 KB，但延迟会叠成「QQ 无网络」。同一目标 60 秒内第 10 条起改直连，5 分钟后复位。
     private var hotTargets: [String: (hits: Int, since: Date, until: Date)] = [:]
+    /// v69：判定错的「热目标」晾多久。诊断 20261201-174148 里 `free-c1-ykx…:443` 单条 1.2MB 的
+    /// 视频流被当成轮询改直连，3MB 计费——所以只要看到单条超过 8KB 就地取消并晾 10 分钟。
+    private var hotBlocked: [String: Date] = [:]
     private(set) var gwTcp = 0
     private(set) var gwTcpFail = 0
     private(set) var directTcp = 0
@@ -1217,6 +1220,10 @@ final class USForwarder {
     /// 同一目标 60 秒内第 10 条连接起判定为「高频轮询」，5 分钟内改直连。
     private func isHotTarget(_ key: String) -> Bool {
         let now = Date()
+        if let until = hotBlocked[key] {
+            if now < until { return false }
+            hotBlocked[key] = nil
+        }
         if let item = hotTargets[key], now < item.until, item.hits >= 10 { return true }
         var hits = 1
         var since = now
@@ -1577,6 +1584,14 @@ final class USForwarder {
     private func logSession(_ session: USTCPSession) {
         guard !session.loggedSession else { return }
         session.loggedSession = true
+        // v69：大流量目标不该被判成「高频轮询」。一旦发现这条热目标其实在搬大文件，
+        // 立刻解除并晾 10 分钟，让后面的连接回到网关（免流）。
+        if session.hotDirect, session.upBytes + session.downBytes > 8192 {
+            let key = "\(usDescription(session.targetIP)):\(session.targetPort)"
+            hotBlocked[key] = Date().addingTimeInterval(600)
+            hotTargets.removeValue(forKey: key)
+            ProxyLog.info("USHOT 取消 \(key)（单条 \(session.upBytes + session.downBytes) 字节，是大流量不是轮询，回网关）")
+        }
         guard session.upBytes + session.downBytes > 0 else { return }
         let ip = usDescription(session.targetIP)
         let host = session.gatewayHost ?? USDNSMap.host(for: ip) ?? ip

@@ -26,6 +26,8 @@ struct ContentView: View {
     @State private var showingLiveLog = false
     /// v67：隧道内丢 QUIC（UDP 443）开关。存 App Group，扩展侧 2 秒刷新一次，拨完不用重开隧道。
     @AppStorage("us.dropQUIC", store: UserDefaults(suiteName: AppGroup.identifier)) private var dropQUIC = false
+    /// v69：App 外的网速浮窗开关（画中画）。默认关，开了才起，避免天天挂个浮窗。
+    @AppStorage("pip.enabled") private var showPiP = false
     /// 可编辑的网关列表。
     @State private var panRows: [GatewayRow] = GatewayRow.rows(from: ConfigStore.loadGateway(ProxyProfile(kind: .pan)) ?? GatewayPolicy.cloudPanDirect)
     @State private var fraudRows: [GatewayRow] = GatewayRow.rows(from: ConfigStore.loadGateway(ProxyProfile(kind: .fraud)) ?? GatewayPolicy.fraudDirectA)
@@ -159,6 +161,22 @@ struct ContentView: View {
                              : "最近 \(controller.trafficSeries.count) 秒")
                             .font(.caption2).foregroundStyle(.secondary)
                     }
+                    // v69：网速悬浮窗——开关在这一段，锚点视图必须留在层级里，画中画才有地方“升空”。
+                    HStack {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("网速悬浮窗（App 外显示）").font(.callout)
+                            Text("画中画浮在所有 App 之上，可拖动；断开隧道会自动收起。")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        Toggle("", isOn: Binding(get: { showPiP }, set: { value in
+                            showPiP = value
+                            if value { controller.startPiP() } else { controller.stopPiP() }
+                        }))
+                        .labelsHidden()
+                    }
+                    PiPAnchorView().frame(width: 1, height: 1)
                     if let d = controller.diagnostics {
                         HStack(alignment: .top) {
                             VStack(alignment: .leading, spacing: 2) {
@@ -1057,5 +1075,21 @@ struct LiveLogView: View {
 
     private func load() {
         text = ProxyLog.recentLines(limit: 800).joined(separator: "\n")
+    }
+}
+
+/// v69：画中画的锚点视图。必须真的挂在视图层级里（1×1 就够），系统才知道浮窗从哪“升空”。
+struct PiPAnchorView: UIViewRepresentable {
+
+    func makeUIView(context: Context) -> UIView {
+        let view = UIView(frame: CGRect(x: 0, y: 0, width: 1, height: 1))
+        view.backgroundColor = .clear
+        view.isUserInteractionEnabled = false
+        NetSpeedPiP.shared.attach(view)
+        return view
+    }
+
+    func updateUIView(_ uiView: UIView, context: Context) {
+        NetSpeedPiP.shared.attach(uiView)
     }
 }

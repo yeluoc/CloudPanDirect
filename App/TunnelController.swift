@@ -1,3 +1,5 @@
+import AVFoundation
+import AVKit
 import CFNetwork
 import Foundation
 import Network
@@ -201,11 +203,29 @@ final class TunnelController: ObservableObject {
         trafficBaseline = (now, payload.gateway, payload.direct)
         gatewayRateNow = gatewayRate
         directRateNow = directRate
+        // v69：每秒把同一份数字推进画中画浮窗（没开浮窗时这里直接返回，零开销）。
+        NetSpeedPiP.shared.update(gatewayRate: TrafficFormat.rate(gatewayRate),
+                                  directRate: TrafficFormat.rate(directRate),
+                                  gatewayTotal: TrafficFormat.bytes(payload.gateway),
+                                  directTotal: TrafficFormat.bytes(payload.direct))
         trafficSeries.append(TrafficSample(at: now, gatewayRate: gatewayRate, directRate: directRate))
         if trafficSeries.count > Self.trafficCapacity {
             trafficSeries.removeFirst(trafficSeries.count - Self.trafficCapacity)
         }
     }
+
+    /// v69：开 App 外的网速浮窗。锚点视图还没进层级时先记下意图，回到界面再点一次即可。
+    func startPiP() {
+        guard NetSpeedPiP.shared.isSupported else {
+            errorMessage = "这台设备不支持画中画悬浮窗"
+            return
+        }
+        if !NetSpeedPiP.shared.start() {
+            errorMessage = "悬浮窗还没准备好（锚点没进视图层级），稍等一秒再点一次"
+        }
+    }
+
+    func stopPiP() { NetSpeedPiP.shared.stop() }
 
     private func loadOrCreateManager() async throws -> NETunnelProviderManager {
         let managers = try await NETunnelProviderManager.loadAllFromPreferences()
@@ -1043,3 +1063,117 @@ struct HostStat {
     }
 }
 
+
+// MARK: - 网速悬浮窗（画中画，v69）
+
+/// App 外的网速浮窗。走「视频通话画中画」这条官方通道：不用真放视频，
+/// 只要有一个在视图层级里的锚点视图 + 一份活跃的音频会话，系统就允许把这块内容
+/// 浮在所有 App 之上，可拖动、可缩放、能后台常驻。数字由采样循环每秒推进来。
+@MainActor
+final class NetSpeedPiP: NSObject {
+
+    static let shared = NetSpeedPiP()
+
+    private var controller: AVPictureInPictureController?
+    private weak var anchor: UIView?
+    private var content: NetSpeedPiPView?
+    private(set) var isRunning = false
+
+    var isSupported: Bool { AVPictureInPictureController.isPictureInPictureSupported() }
+
+    /// 锚点：随便一个挂在层级里的视图（1×1 就够），系统据此知道浮窗从哪里升空。
+    func attach(_ view: UIView) { anchor = view }
+
+    @discardableResult
+    func start() -> Bool {
+        guard isSupported, let anchor, anchor.window != nil else { return false }
+        let session = AVAudioSession.sharedInstance()
+        try? session.setCategory(.playback, mode: .moviePlayback, options: [.mixWithOthers])
+        try? session.setActive(true)
+        if controller == nil {
+            let viewController = NetSpeedPiPView()
+            content = viewController
+            let source = AVPictureInPictureController.ContentSource(
+                activeVideoCallSourceView: anchor,
+                contentViewController: viewController)
+            let made = AVPictureInPictureController(contentSource: source)
+            made.delegate = self
+            controller = made
+        }
+        controller?.startPictureInPicture()
+        isRunning = true
+        return true
+    }
+
+    func stop() {
+        controller?.stopPictureInPicture()
+        controller = nil
+        content = nil
+        isRunning = false
+        try? AVAudioSession.sharedInstance().setActive(false, options: [.notifyOthersOnDeactivation])
+    }
+
+    /// 每秒推进一次：免流速率 / 计费速率 / 免流总量 / 计费总量。
+    func update(gatewayRate: String, directRate: String, gatewayTotal: String, directTotal: String) {
+        guard isRunning else { return }
+        content?.update(gatewayRate: gatewayRate,
+                        directRate: directRate,
+                        gatewayTotal: gatewayTotal,
+                        directTotal: directTotal)
+    }
+}
+
+extension NetSpeedPiP: AVPictureInPictureControllerDelegate {
+
+    func pictureInPictureControllerDidStopPictureInPicture(_ controller: AVPictureInPictureController) {
+        isRunning = false
+    }
+
+    func pictureInPictureController(_ controller: AVPictureInPictureController,
+                                    failedToStartPictureInPictureWithError error: Error) {
+        isRunning = false
+        ProxyLog.error("网速悬浮窗启动失败：\(error.localizedDescription)")
+    }
+}
+
+/// 画中画里显示的那块内容：两行数字，一行免流、一行计费。
+final class NetSpeedPiPView: AVPictureInPictureVideoCallViewController {
+
+    private let gatewayLine = UILabel()
+    private let directLine = UILabel()
+
+    init() {
+        super.init(nibName: nil, bundle: nil)
+        preferredContentSize = CGSize(width: 300, height: 110)
+    }
+
+    required init?(coder: NSCoder) { nil }
+
+    override func viewDidLoad() {
+        super.viewDidLoad()
+        view.backgroundColor = .black
+        gatewayLine.textColor = UIColor(red: 0.35, green: 0.92, blue: 0.55, alpha: 1)
+        directLine.textColor = UIColor(red: 1.0, green: 0.66, blue: 0.30, alpha: 1)
+        for label in [gatewayLine, directLine] {
+            label.font = .monospacedDigitSystemFont(ofSize: 15, weight: .medium)
+            label.textAlignment = .center
+            label.adjustsFontSizeToFitWidth = true
+            label.minimumScaleFactor = 0.7
+            label.translatesAutoresizingMaskIntoConstraints = false
+            view.addSubview(label)
+        }
+        NSLayoutConstraint.activate([
+            gatewayLine.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 8),
+            gatewayLine.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -8),
+            gatewayLine.centerYAnchor.constraint(equalTo: view.centerYAnchor, constant: -12),
+            directLine.leadingAnchor.constraint(equalTo: gatewayLine.leadingAnchor),
+            directLine.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -8),
+            directLine.topAnchor.constraint(equalTo: gatewayLine.bottomAnchor, constant: 6)
+        ])
+    }
+
+    func update(gatewayRate: String, directRate: String, gatewayTotal: String, directTotal: String) {
+        gatewayLine.text = "免流 \(gatewayTotal)　\(gatewayRate)"
+        directLine.text = "计费 \(directTotal)　\(directRate)"
+    }
+}

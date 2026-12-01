@@ -1024,7 +1024,8 @@ final class USForwarder {
     // 重传 0.6→0.35 秒、计时器 0.25→0.08 秒——日志里用户态栈的大流量连接只有 7–50KB/s，
     // 而同一时刻代理路径能跑 1MB/s+，差别就在漏一段就干等 0.6 秒。
     private static let maxSegment = 1300
-    private static let tcpIdle: TimeInterval = 180
+    /// v87：180 → 65 秒。原来 3 分钟才断，日志里 stack 侧仍有 18 条 ≥30 秒的空闲会话占着槽位。
+    private static let tcpIdle: TimeInterval = 65
     private static let udpIdle: TimeInterval = 60
     private static let retransmitAfter: TimeInterval = 0.35
     private static let maxRetries = 6

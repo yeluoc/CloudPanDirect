@@ -22,7 +22,7 @@ on:
         type: choice
         options: [development, ad-hoc, app-store-connect, enterprise]
   push:
-    branches: [main, master, v62, v63, v64, v65, v66, v67, v68, v69, v70, v71, v72, v73, v74, v75, v76, v77, v78, v79, v80, v81, v82, v83, v84, v85, v86]
+    branches: [main, master, v62, v63, v64, v65, v66, v67, v68, v69, v70, v71, v72, v73, v74, v75, v76, v77, v78, v79, v80, v81, v82, v83, v84, v85, v86, v87]
 
 concurrency:
   group: build-ipa-${{ github.ref }}
@@ -59,6 +59,9 @@ jobs:
       #   manual   p12 + 宿主/扩展开两份描述文件 → 手动签名（推荐，最可控）
       #   apikey   p12 + App Store Connect API Key → 自动签名并自动生成/刷新描述文件
       #   none     无任何签名材料 → 只出未签名 IPA（自签后可装）
+      - name: Rule regression
+        run: ./tests/RuleRegression/run.sh
+
       - name: Detect signing assets
         id: signing
         env:

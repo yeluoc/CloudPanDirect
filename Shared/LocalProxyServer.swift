@@ -323,6 +323,13 @@ final class ProxySession {
     private var isClosed = false
     private var isUpstreamReady = false
     private var timeoutWork: DispatchWorkItem?
+    /// v87：数据阶段的空闲止损。连接阶段有 `connectTimeout`，数据阶段原来完全没有超时——
+    /// 日志里 ≥30 秒的 proxy 慢会话 348 条（console.bce.baidu.com 83 次/3384.9s、dumate-svc 56 次/3172.3s）
+    /// 就是这类连接长期占着网关槽位，把「超发」推高。
+    private var lastActivityAt = Date()
+    private var idleWork: DispatchWorkItem?
+    private static let idleLimit: TimeInterval = 60
+    private static let idleCheckInterval: TimeInterval = 10
     private var targetDescription = ""
     private var realHost = ""
     private var realPort = 443
@@ -381,6 +388,8 @@ final class ProxySession {
         }
         client.start(queue: queue)
         readRequestHead()
+        // v87：从这里开始看空闲，60 秒没有任何数据流动就断掉，让上层重试。
+        scheduleIdleCheck()
     }
 
     func close() {
@@ -393,6 +402,8 @@ final class ProxySession {
         }
         timeoutWork?.cancel()
         timeoutWork = nil
+        idleWork?.cancel()
+        idleWork = nil
         client.cancel()
         upstream?.cancel()
         upstream = nil
@@ -764,6 +775,26 @@ final class ProxySession {
 
     /// 会话结束时写一行 SESSION：域名、端口、出口、上下行字节、耗时。
     /// 这是「哪些站点没免流」的唯一一手依据——导出时按 host 汇总这几行。
+    /// v87：空闲止损看门狗。每 10 秒看一眼，60 秒没有任何数据就关掉这条连接并记因。
+    /// 只断「挂着不动」的连接：正在传数据的隧道（视频、下载）每次收包都会刷新计时，不会被误伤。
+    private func scheduleIdleCheck() {
+        idleWork?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            guard let self, !self.isClosed else { return }
+            let idle = Date().timeIntervalSince(self.lastActivityAt)
+            if idle >= Self.idleLimit {
+                self.sessionExit = "空闲超时"
+                let target = self.targetDescription.isEmpty ? "-" : self.targetDescription
+                ProxyLog.info("IDLE 关闭空闲连接 \(target)（\(Int(idle)) 秒无数据）")
+                self.close()
+                return
+            }
+            self.scheduleIdleCheck()
+        }
+        idleWork = work
+        queue.asyncAfter(deadline: .now() + Self.idleCheckInterval, execute: work)
+    }
+
     private func logSessionIfNeeded() {
         guard !loggedSession else { return }
         loggedSession = true
@@ -931,6 +962,7 @@ final class ProxySession {
         source.receive(minimumIncompleteLength: 1, maximumLength: 64 * 1024) { [weak self] data, _, isComplete, error in
             guard let self, !self.isClosed else { return }
             if let data, !data.isEmpty {
+                self.lastActivityAt = Date()   // v87：有数据就刷新空闲计时
                 // 双向都在这条 relay 上，按这条会话有没有占着网关分账。
                 if source === self.client {
                     self.upBytes += data.count

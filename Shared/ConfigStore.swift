@@ -49,7 +49,28 @@ public enum AppGroup {
 public enum ConfigStore {
 
     public static func containerURL() -> URL? {
-        FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: AppGroup.identifier)
+        if let group = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: AppGroup.identifier) {
+            return group
+        }
+        return fallbackContainerURL()
+    }
+
+    /// v80：伪签名安装（TrollStore / 自签）拿不到 App Group 容器时的回退目录。
+    /// 巨魔环境下 App 与扩展都带 platform-application 权限，`/var/mobile/Library/Preferences` 两边都能读写，
+    /// 配置、网关、日志因此仍能共享；普通签名环境没有这个权限，创建失败就返回 nil，行为与原来完全一致。
+    static func fallbackContainerURL() -> URL? {
+        let url = URL(fileURLWithPath: "/var/mobile/Library/Preferences")
+            .appendingPathComponent("CloudPanDirect", isDirectory: true)
+        var isDirectory: ObjCBool = false
+        if FileManager.default.fileExists(atPath: url.path, isDirectory: &isDirectory), isDirectory.boolValue {
+            return url
+        }
+        do {
+            try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+            return url
+        } catch {
+            return nil
+        }
     }
 
     public static func configURL() -> URL? {
@@ -243,8 +264,7 @@ public enum ProxyLog {
     }
 
     public static func fileURL() -> URL? {
-        FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: AppGroup.identifier)?
-            .appendingPathComponent(fileName)
+        ConfigStore.containerURL()?.appendingPathComponent(fileName)
     }
 
     /// 读最近若干条日志，供 App 诊断区展示。

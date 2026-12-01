@@ -106,6 +106,11 @@ final class TunnelController: ObservableObject {
         do {
             let manager = try await loadOrCreateManager()
             manager.isEnabled = true
+            // v80：每次连接前刷新下发内容，配置改过、方案切过都能即时带进扩展。
+            if let proto = manager.protocolConfiguration as? NETunnelProviderProtocol {
+                proto.providerConfiguration = providerConfiguration(scope: scope)
+                manager.protocolConfiguration = proto
+            }
             try await manager.saveToPreferences()
             try await manager.loadFromPreferences()
             self.manager = manager
@@ -245,6 +250,8 @@ final class TunnelController: ObservableObject {
     private func providerConfiguration(scope: ProxyScope) -> [String: Any] {
         [
             TunnelConstants.providerConfigKey: TunnelConstants.configFileName,
+            // v80：配置全文一起带进去。正常签名环境扩展仍读 App Group，读不到才用这份。
+            TunnelConstants.configTextKey: ConfigStore.rawJSON(),
             TunnelConstants.proxyScopeKey: scope.rawValue,
             TunnelConstants.proxyAddressModeKey: proxyAddressMode.rawValue,
             TunnelConstants.gatewayEnabledKey: gatewayEnabled,

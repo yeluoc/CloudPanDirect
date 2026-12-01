@@ -27,6 +27,9 @@ public enum TunnelConstants {
     public static let gatewayFileName = "cloudpan-direct.json"
     /// 代理地址走法："loopback"（127.0.0.1，默认）或 "tunnel"（198.18.0.1 + 把它的 /32 纳入隧道）。
     public static let proxyAddressModeKey = "proxyAddressMode"
+    /// v80：配置 JSON 全文。App 建隧道时一起塞进 providerConfiguration，
+    /// 巨魔（TrollStore）伪签名拿不到 App Group 时，扩展靠它把配置带进来。
+    public static let configTextKey = "configText"
 }
 
 /// 代理范围，决定系统代理作用到哪些请求上。

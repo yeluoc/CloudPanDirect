@@ -72,7 +72,8 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         }
         DispatchQueue.main.asyncAfter(deadline: .now() + Self.startupDeadline, execute: watchdog)
 
-        let config = ConfigStore.load()
+        // v80：App 内联下发的配置优先（巨魔 / 自签拿不到 App Group 时，这是唯一能读到配置的路径）。
+        let config = inlineConfig() ?? ConfigStore.load()
         let issues = config.validationIssues()
         guard issues.isEmpty else {
             ProxyLog.error("配置校验失败：\(issues.joined(separator: "; "))")
@@ -362,6 +363,19 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     }
 
     /// 是否启用免流网关，由 App 写进 providerConfiguration，默认开。
+    /// v80：providerConfiguration 里内联的配置 JSON。
+    private func inlineConfig() -> ProxyConfig? {
+        guard let dictionary = (protocolConfiguration as? NETunnelProviderProtocol)?.providerConfiguration,
+              let text = dictionary[TunnelConstants.configTextKey] as? String,
+              let data = text.data(using: .utf8),
+              let config = ConfigStore.decode(data),
+              config.validationIssues().isEmpty else {
+            return nil
+        }
+        ProxyLog.info("配置来源：App 下发（内联）")
+        return config
+    }
+
     private var gatewayEnabledFromProvider: Bool {
         let dict = (protocolConfiguration as? NETunnelProviderProtocol)?.providerConfiguration
         if let value = dict?[TunnelConstants.gatewayEnabledKey] as? Bool {

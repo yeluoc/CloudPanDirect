@@ -30,6 +30,8 @@ struct ContentView: View {
     @State private var showingDirectAllowlist = false
     /// v67：隧道内丢 QUIC（UDP 443）开关。存 App Group，扩展侧 2 秒刷新一次，拨完不用重开隧道。
     @AppStorage("us.dropQUIC", store: UserDefaults(suiteName: AppGroup.identifier)) private var dropQUIC = false
+    /// v84：每条网关并发上限（4–32，默认 8）。总容量 = 该值 × 网关数，扩展侧 2 秒跟随，不用重连。
+    @AppStorage("gateway.slotsPerHost", store: UserDefaults(suiteName: AppGroup.identifier)) private var gatewaySlotsPerHost = GatewaySlotPreference.defaultPerHost
     /// 可编辑的网关列表。
     @State private var panRows: [GatewayRow] = GatewayRow.rows(from: ConfigStore.loadGateway(ProxyProfile(kind: .pan)) ?? GatewayPolicy.cloudPanDirect)
     @State private var fraudRows: [GatewayRow] = GatewayRow.rows(from: ConfigStore.loadGateway(ProxyProfile(kind: .fraud)) ?? GatewayPolicy.fraudDirectA)
@@ -152,6 +154,18 @@ struct ContentView: View {
                         }
                     }
                     .font(.callout)
+                    // v84：网关并发上限可调。诊断里「超发 N 次」就是排队次数，调大能直接减少排队。
+                    Stepper(value: $gatewaySlotsPerHost,
+                            in: GatewaySlotPreference.minimum...GatewaySlotPreference.maximum,
+                            step: 2) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("每条网关并发 \(gatewaySlotsPerHost) 条（总容量 \(gatewaySlotsPerHost * max(1, controller.diagnostics?.gatewayServers?.count ?? 1))）")
+                                .font(.callout)
+                            Text("上限打满后多出来的连接只能排队等槽位，表现为握手变慢。改完 2 秒内生效，不用重连。")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
                 }
 
                 Section("本次流量") {
@@ -328,7 +342,7 @@ struct ContentView: View {
                             Text("网关探测：\(d.gatewayProbe ?? "未测")（白名单域名 / 真实目标）")
                             Text("APK 出口探测：\(d.apkExitProbe ?? "未测")（220.181.7.1 五种形态）")
                             Text("网关出口：\(d.gatewayExits ?? "未测")（真正建成隧道的条数）")
-                            Text("网关并发：\(d.gatewaySlot ?? "未测")（软上限，实测单网关 32 条并发全通）")
+                            Text("网关并发：\(d.gatewaySlot ?? "未测")（软上限，可在上方调；实测单网关 32 条并发全通）")
                             Text("流量细项：\(d.trafficBreakdownText)｜计费总量 \(d.trafficDirectText)")
                             Text("网关列表：\(d.gatewayServersText)")
                             Text("当前网关：\(d.activeGatewayText)")

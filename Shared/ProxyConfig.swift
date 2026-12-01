@@ -30,6 +30,28 @@ public enum TunnelConstants {
     /// v80：配置 JSON 全文。App 建隧道时一起塞进 providerConfiguration，
     /// 巨魔（TrollStore）伪签名拿不到 App Group 时，扩展靠它把配置带进来。
     public static let configTextKey = "configText"
+    /// v84：每条网关的并发上限（App Group UserDefaults）。总容量 = 该值 × 网关数，扩展侧 2 秒刷新。
+    public static let gatewaySlotsKey = "gateway.slotsPerHost"
+}
+
+/// v84：每条网关的并发上限。总容量 = 该值 × 网关数；改完扩展侧 2 秒内跟随，不用重连隧道。
+/// 依据：诊断里「并发 44/40，超发 34 次」——上限打满后多出来的连接只能排队等槽位，握手延迟会叠加。
+public enum GatewaySlotPreference {
+    public static let minimum = 4
+    public static let maximum = 32
+    public static let defaultPerHost = 8
+
+    public static var perHost: Int {
+        get {
+            let value = UserDefaults(suiteName: AppGroup.identifier)?.integer(forKey: TunnelConstants.gatewaySlotsKey) ?? 0
+            guard value > 0 else { return defaultPerHost }
+            return min(maximum, max(minimum, value))
+        }
+        set {
+            let clamped = min(maximum, max(minimum, newValue))
+            UserDefaults(suiteName: AppGroup.identifier)?.set(clamped, forKey: TunnelConstants.gatewaySlotsKey)
+        }
+    }
 }
 
 /// 代理范围，决定系统代理作用到哪些请求上。

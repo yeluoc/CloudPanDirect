@@ -78,7 +78,8 @@ public final class LocalProxyServer {
         self.gateway = gateway
         self.gatewayForAll = gatewayForAll
         self.selector = gateway.map { GatewaySelector(servers: $0.orderedServers) }
-        GatewaySlot.shared.configure(capacity: 8 * max(1, gateway?.servers.count ?? 1))
+        // v84：总容量 = 每网关条数（App 内可调）× 网关数；扩展侧 2 秒内跟随新设置。
+        GatewaySlot.shared.configure(hosts: max(1, gateway?.servers.count ?? 1))
     }
 
     /// 先绑 `127.0.0.1`：这个地址在任何时刻都存在，隧道设置下发之前就能用。
@@ -161,7 +162,8 @@ public final class LocalProxyServer {
     var gatewaySlotText: String {
         let snap = GatewaySlot.shared.snapshot()
         let over = snap.oversubscribed > 0 ? "，超发 \(snap.oversubscribed) 次" : ""
-        return "并发 \(snap.count)/\(snap.capacity)\(over)（\(snap.detail)）"
+        let per = snap.hosts > 1 ? "每网关 \(snap.perHost) 条 × \(snap.hosts)" : "每网关 \(snap.perHost) 条"
+        return "并发 \(snap.count)/\(snap.capacity)\(over)（\(per)｜\(snap.detail)）"
     }
 
     var gatewayExitsText: String {
@@ -230,29 +232,49 @@ final class GatewaySlot {
     private let lock = NSLock()
     private var holders: [UUID: (label: String, since: Date)] = [:]
     private var lastMatchedAt: Date?
-    private var capacity = 16
+    private var hosts = 1
+    /// v84：每网关并发上限，可在 App 里调（默认 8，范围 4–32）。
+    private var perHost = GatewaySlotPreference.defaultPerHost
+    private var preferenceReadAt = Date.distantFuture
+    private var capacity = GatewaySlotPreference.defaultPerHost
     private(set) var oversubscribed = 0
 
-    /// 每网关 8 条 × 网关数量（至少 8）。
-    func configure(capacity: Int) {
+    /// v84：总容量 = 每网关条数 × 网关数量。
+    func configure(hosts: Int) {
         lock.lock(); defer { lock.unlock() }
-        self.capacity = max(8, capacity)
+        self.hosts = max(1, hosts)
+        self.perHost = GatewaySlotPreference.perHost
+        self.preferenceReadAt = Date().addingTimeInterval(2)
+        self.capacity = max(1, self.perHost * self.hosts)
     }
 
-    func snapshot() -> (count: Int, capacity: Int, oversubscribed: Int, detail: String) {
+    /// v84：用户改完上限，扩展侧 2 秒内跟上（调用方已持锁）。
+    private func refreshPreferenceLocked() {
+        let now = Date()
+        guard now >= preferenceReadAt else { return }
+        preferenceReadAt = now.addingTimeInterval(2)
+        let value = GatewaySlotPreference.perHost
+        guard value != perHost else { return }
+        perHost = value
+        capacity = max(1, perHost * hosts)
+    }
+
+    func snapshot() -> (count: Int, capacity: Int, perHost: Int, hosts: Int, oversubscribed: Int, detail: String) {
         lock.lock(); defer { lock.unlock() }
+        refreshPreferenceLocked()
         let detail = holders.values
             .sorted { $0.since < $1.since }
             .prefix(4)
             .map { $0.label }
             .joined(separator: "、")
-        return (holders.count, capacity, oversubscribed, detail.isEmpty ? "无" : detail)
+        return (holders.count, capacity, perHost, hosts, oversubscribed, detail.isEmpty ? "无" : detail)
     }
 
     /// 一律放行，只做登记与超发计数。`matched` = 规则域名（云盘）本来的出口。
     @discardableResult
     func tryAcquire(_ id: UUID, matched: Bool, label: String) -> Bool {
         lock.lock(); defer { lock.unlock() }
+        refreshPreferenceLocked()
         if matched { lastMatchedAt = Date() }
         if holders.count >= capacity { oversubscribed += 1 }
         holders[id] = (label, Date())

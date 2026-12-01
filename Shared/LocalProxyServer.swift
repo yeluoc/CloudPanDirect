@@ -465,7 +465,12 @@ final class ProxySession {
         // 目标端口真在监听时同样回 200，能免流。省下来的等待靠两件事兜住：
         //   · 非常规端口超时从 4 秒收到 3 秒（GatewayPortPolicy.probeTimeout）；
         //   · 失败过的 host:port 进 GatewaySkipCache，5 分钟内同目标直接直连，不再重复白等。
+        // v66：修顺序 bug —— 原来 IPv6 / IP 查询域名的判断写在「全局代理注入」之前，
+        // 注入出来的新决策又回到 .gateway，等于白判（日志里 api.ipify.org 依旧 exit=未完成 ms=7817）。
+        // 现在把这两条直接并进注入条件。
         let gatewayPort = GatewayPortPolicy.allowsGateway(destination.port)
+            && GatewayHostPolicy.canUseGateway(destination.host)
+            && !DirectHostPolicy.isDirectOnly(destination.host)
             && !GatewaySkipCache.shared.isSkipped(host: destination.host, port: destination.port)
         if decision.mode == .passthrough, isConnect, gatewayForAll, let gateway, gatewayPort {
             decision = RoutingDecision(upstreamHost: destination.host,

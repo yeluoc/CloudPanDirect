@@ -1084,10 +1084,13 @@ final class USForwarder {
     private var udpFlows: [String: USUDPFlow] = [:]
     private var timer: DispatchSourceTimer?
 
-    private static let maxSegment = 1400
+    // v66：1300 比 1400 更不容易碰隧道 MTU 边界（1500 - 20 IP - 20 TCP = 1460，留够余量），
+    // 重传 0.6→0.35 秒、计时器 0.25→0.08 秒——日志里用户态栈的大流量连接只有 7–50KB/s，
+    // 而同一时刻代理路径能跑 1MB/s+，差别就在漏一段就干等 0.6 秒。
+    private static let maxSegment = 1300
     private static let tcpIdle: TimeInterval = 180
     private static let udpIdle: TimeInterval = 60
-    private static let retransmitAfter: TimeInterval = 0.6
+    private static let retransmitAfter: TimeInterval = 0.35
     private static let maxRetries = 6
     private static let hostWait: TimeInterval = 4
 
@@ -1110,7 +1113,7 @@ final class USForwarder {
     func start() {
         queue.async {
             let timer = DispatchSource.makeTimerSource(queue: self.queue)
-            timer.schedule(deadline: .now() + 0.25, repeating: 0.25)
+            timer.schedule(deadline: .now() + 0.08, repeating: 0.08)
             timer.setEventHandler { [weak self] in self?.tick() }
             timer.resume()
             self.timer = timer
@@ -1486,6 +1489,7 @@ final class USForwarder {
         session.downBytes += payload.count
         TrafficMeter.shared.add(payload.count, gateway: session.gatewayHost != nil, lane: .stack)
         var offset = 0
+        var segments: [Data] = []
         while offset < payload.count {
             let end = min(offset + Self.maxSegment, payload.count)
             let chunk = Array(payload[offset..<end])
@@ -1494,9 +1498,11 @@ final class USForwarder {
             let segment = makeTCPSegment(session: session, flags: USFlag.ack | USFlag.psh,
                                          seq: seq, ack: session.clientNext, payload: chunk)
             session.unacked.append((seq: seq, bytes: chunk, at: Date(), tries: 0))
-            write([segment])
+            segments.append(segment)
             offset = end
         }
+        // v66：一次 writePackets 提交整批段，不再每段一次系统调用（大流量下省掉大量开销）。
+        if !segments.isEmpty { write(segments) }
     }
 
     private func sendFinToClient(_ session: USTCPSession) {

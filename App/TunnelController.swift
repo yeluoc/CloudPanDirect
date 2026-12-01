@@ -1,5 +1,4 @@
 import CFNetwork
-import Darwin
 import Foundation
 import Network
 import NetworkExtension
@@ -11,10 +10,6 @@ final class TunnelController: ObservableObject {
 
     @Published private(set) var status: NEVPNStatus = .invalid
     @Published private(set) var config: ProxyConfig
-    /// v65：当前隧道用的 DNS（自动择优后的结果）。
-    @Published private(set) var dnsServer: String = ConfigStore.load().core.dns.server
-    /// 形如 `DNS 119.29.29.29（腾讯 DNSPod，23ms）`。
-    @Published private(set) var dnsSummary: String = ""
     @Published private(set) var isBusy = false
     @Published var errorMessage: String?
     @Published private(set) var diagnostics: TunnelDiagnostics?
@@ -96,8 +91,6 @@ final class TunnelController: ObservableObject {
 
     func refresh() async {
         do {
-            // v65：启动前先测一轮 DNS，挑最快的写进配置（免流判定在网关侧，换 DNS 不影响免不免流）。
-            await autoSelectDNS()
             let manager = try await loadOrCreateManager()
             self.manager = manager
             refreshStatus()
@@ -502,54 +495,6 @@ final class TunnelController: ObservableObject {
 
     /// 把扩展里的流量计量清零（只清计数，不动隧道）。
     /// 「一键清除缓存」：清日志、清计数、清曲线、删临时导出文件。
-    /// v65：内置几个常用 DNS，并发测 RTT 挑最快的写进当前方案配置。
-    /// 免流走的是 `CONNECT 目标:端口@后缀`，目标域名由网关自己的 DNS 解析，
-    /// 所以隧道内 DNS 换哪个都不影响免流判定，只影响解析速度、节点选择和有没有 AAAA。
-    func autoSelectDNS() async {
-        let current = config.core.dns.server
-        guard let best = await DNSAutoSelector.pickFastest() else {
-            dnsServer = current
-            dnsSummary = "DNS 测速失败，沿用 \(current)"
-            return
-        }
-        if best.candidate.server == current {
-            dnsServer = current
-            dnsSummary = "DNS \(current)（\(best.candidate.name)，\(best.ms)ms）"
-            return
-        }
-        guard applyDNS(best.candidate.server) else {
-            dnsServer = current
-            dnsSummary = "DNS 写入失败，沿用 \(current)"
-            return
-        }
-        dnsServer = best.candidate.server
-        dnsSummary = "DNS \(best.candidate.server)（\(best.candidate.name)，\(best.ms)ms）"
-        ProxyLog.info("DNS 自动切换 → \(best.candidate.server)（\(best.candidate.name)，\(best.ms)ms）")
-    }
-
-    /// 把 DNS 写进当前方案的配置 JSON（只动 `core.dns.server`，其余字段原样保留）。
-    private func applyDNS(_ server: String) -> Bool {
-        let profile = ProfileStore.load()
-        let raw = ConfigStore.rawJSON(for: profile)
-        guard let data = raw.data(using: .utf8),
-              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              var core = obj["core"] as? [String: Any],
-              var dns = core["dns"] as? [String: Any] else { return false }
-        guard dns["server"] as? String != server else { return true }
-        dns["server"] = server
-        core["dns"] = dns
-        var updated = obj
-        updated["core"] = core
-        guard let out = try? JSONSerialization.data(withJSONObject: updated,
-                                                    options: [.prettyPrinted, .withoutEscapingSlashes]),
-              let text = String(data: out, encoding: .utf8) else { return false }
-        if case .success(let saved) = saveConfigText(text, for: profile) {
-            config = saved
-            return true
-        }
-        return false
-    }
-
     /// v64：启动隧道后的自动清理。只清「本次会话」的东西——日志、流量计数、速率曲线——
     /// 不动当前 IP（启动流程里紧接着就要查），也不删临时目录（用户可能正在导出文件）。
     func autoClearOnStart() async {
@@ -1123,83 +1068,3 @@ struct HostStat {
     }
 }
 
-
-/// v65：动态 DNS —— 内置几个常用 DNS，每次启动隧道前并发测一轮 RTT，最快的写进配置。
-enum DNSAutoSelector {
-
-    struct Candidate {
-        let server: String
-        let name: String
-    }
-
-    /// 内置候选：三大公共 DNS + 两家联通本地 DNS（运营商内网 DNS 常常最快）。
-    static let builtin: [Candidate] = [
-        Candidate(server: "119.29.29.29", name: "腾讯 DNSPod"),
-        Candidate(server: "223.5.5.5", name: "阿里 5.5"),
-        Candidate(server: "223.6.6.6", name: "阿里 6.6"),
-        Candidate(server: "114.114.114.114", name: "114DNS"),
-        Candidate(server: "180.76.76.76", name: "百度 DNS"),
-        Candidate(server: "210.22.70.3", name: "联通上海"),
-        Candidate(server: "221.5.88.88", name: "联通广东")
-    ]
-
-    /// 发一次 A 查询量 RTT（毫秒）；超时或出错返回 nil。
-    static func measure(_ server: String,
-                        host: String = "www.baidu.com",
-                        timeout: TimeInterval = 1.2) -> Int? {
-        var addr = sockaddr_in()
-        addr.sin_family = sa_family_t(AF_INET)
-        addr.sin_port = CFSwapInt16HostToBig(53)
-        guard inet_pton(AF_INET, server, &addr.sin_addr) == 1 else { return nil }
-
-        let fd = socket(AF_INET, SOCK_DGRAM, 0)
-        guard fd >= 0 else { return nil }
-        defer { close(fd) }
-
-        var tv = timeval(tv_sec: 0, tv_usec: Int32(timeout * 1_000_000))
-        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
-
-        var query = Data([0x12, 0x34, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00])
-        for label in host.split(separator: ".") {
-            query.append(UInt8(label.utf8.count))
-            query.append(contentsOf: label.utf8)
-        }
-        query.append(0x00)
-        query.append(contentsOf: [0x00, 0x01, 0x00, 0x01])
-
-        let started = Date()
-        let sent = query.withUnsafeBytes { raw -> Int in
-            withUnsafePointer(to: &addr) { pointer in
-                pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
-                    sendto(fd, raw.baseAddress, query.count, 0, sa,
-                           socklen_t(MemoryLayout<sockaddr_in>.size))
-                }
-            }
-        }
-        guard sent > 0 else { return nil }
-
-        var buffer = [UInt8](repeating: 0, count: 512)
-        let got = recv(fd, &buffer, buffer.count, 0)
-        guard got > 12 else { return nil }
-        return Int(Date().timeIntervalSince(started) * 1000)
-    }
-
-    /// 并发测所有候选，返回最快的一个。
-    static func pickFastest() async -> (candidate: Candidate, ms: Int)? {
-        await withTaskGroup(of: (Candidate, Int)?.self) { group in
-            for item in builtin {
-                group.addTask {
-                    await Task.detached(priority: .utility) {
-                        measure(item.server).map { (item, $0) }
-                    }.value
-                }
-            }
-            var best: (Candidate, Int)?
-            for await result in group {
-                guard let result else { continue }
-                if best == nil || result.1 < best!.1 { best = result }
-            }
-            return best
-        }
-    }
-}

@@ -23,6 +23,7 @@ struct ContentView: View {
     /// v53：当前方案（底部导航切换）与两处结果折叠。
     @State private var profile: ProxyProfile = ProfileStore.load()
     @State private var showingPreset = false
+    @State private var showingLiveLog = false
     /// 可编辑的网关列表。
     @State private var panRows: [GatewayRow] = GatewayRow.rows(from: ConfigStore.loadGateway(ProxyProfile(kind: .pan)) ?? GatewayPolicy.cloudPanDirect)
     @State private var fraudRows: [GatewayRow] = GatewayRow.rows(from: ConfigStore.loadGateway(ProxyProfile(kind: .fraud)) ?? GatewayPolicy.fraudDirectA)
@@ -132,16 +133,6 @@ struct ContentView: View {
                     Button("当前使用的配置") {
                         showingPreset = true
                     }
-                    // v65：动态 DNS —— 启动隧道前自动测速择优，这里显示这次用的是哪个、多快。
-                    HStack {
-                        Text(controller.dnsSummary.isEmpty ? "DNS \(controller.dnsServer)" : controller.dnsSummary)
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                        Spacer()
-                        Text("自动择优")
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
-                    }
                 }
 
                 Section("本次流量") {
@@ -240,7 +231,13 @@ struct ContentView: View {
                     Button {
                         Task { await exportLogs() }
                     } label: {
-                        Label("导出诊断日志（发给作者定位没免流的站点）", systemImage: "square.and.arrow.up")
+                        Label("导出诊断日志", systemImage: "square.and.arrow.up")
+                    }
+                    // v66：不导出也能看——直接读 App Group 里的 proxy.log，尾部 800 行。
+                    Button {
+                        showingLiveLog = true
+                    } label: {
+                        Label("查看当前日志", systemImage: "doc.text.magnifyingglass")
                     }
                     if let exportStatus {
                         Text(exportStatus)
@@ -342,6 +339,9 @@ struct ContentView: View {
             .navigationTitle("联通直连")
             .navigationBarTitleDisplayMode(.inline)
             .scrollDismissesKeyboard(.immediately)
+            .sheet(isPresented: $showingLiveLog) {
+                LiveLogView()
+            }
             .sheet(isPresented: $showingPreset) {
                 PresetConfigView(profile: profile)
             }
@@ -1009,5 +1009,41 @@ struct PresetConfigView: View {
                 ShareSheet(items: [file.url])
             }
         }
+    }
+}
+
+
+/// v66：App 内直接看当前日志，不用先导出。
+struct LiveLogView: View {
+
+    @Environment(\.dismiss) private var dismiss
+    @State private var text = ""
+
+    var body: some View {
+        NavigationStack {
+            ScrollView {
+                Text(text.isEmpty ? "日志还是空的（隧道还没产生流量）。" : text)
+                    .font(.caption.monospaced())
+                    .textSelection(.enabled)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding()
+            }
+            .navigationTitle("当前日志")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    Button("刷新") { load() }
+                }
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("完成") { dismiss() }
+                }
+            }
+            .refreshable { load() }
+            .onAppear { load() }
+        }
+    }
+
+    private func load() {
+        text = ProxyLog.recentLines(limit: 800).joined(separator: "\n")
     }
 }

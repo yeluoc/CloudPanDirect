@@ -330,7 +330,9 @@ final class ProxySession {
     private var silentHeadBytes = 0
 
     /// 上游建连超时：免流 IP 在非联通网络里往往不可达，没有超时会一直挂着。
-    private static let connectTimeout: TimeInterval = 10
+    /// v62：10 秒 → 4 秒。实测网关握手只要 40–106ms，4 秒足够；原来是 10 秒 × 连试五六个网关，
+    /// QQ 的 configsvr/wspeed 这类连接被拖到 30–40 秒，表现就是「QQ 没网」。
+    private static let connectTimeout: TimeInterval = 4
 
     init(client: NWConnection,
          config: ProxyConfig,
@@ -429,8 +431,11 @@ final class ProxySession {
         ruleMatchedGateway = decision.mode == .gateway
         // 全局代理模式：没命中规则的 CONNECT 也交给网关。
         // v44 去掉了「一次 503 就 2 分钟内全站直连」的全局熔断：实测同一条 CONNECT 隔几秒就 200，
-        // 熔断只会把本来能免流的连接全推去计费。失败照旧换网关重试，六个都试完才回退直连。
-        if decision.mode == .passthrough, isConnect, gatewayForAll, let gateway {
+        // 熔断只会把本来能免流的连接全推去计费。失败换网关重试，v62 起最多试 3 个再回退直连。
+        // v62：CONNECT 也只让网页端口走网关。QQ 的 5533/5005/5010 这类 P2P/中转端口走网关没有
+        // 免流意义（日志里全是 exit=未完成、耗时 10–23 秒），直接直连反而更快。
+        if decision.mode == .passthrough, isConnect, gatewayForAll, let gateway,
+           destination.port == 80 || destination.port == 443 || (8000...8999).contains(destination.port) {
             decision = RoutingDecision(upstreamHost: destination.host,
                                        upstreamPort: destination.port,
                                        template: config.core.https.first,
@@ -502,7 +507,10 @@ final class ProxySession {
         }
 
         let candidates = selector.ordered()
-        guard attempt < candidates.count else {
+        // v62：最多试 3 个网关。原来要把 5–6 个全走完，每次失败/超时串行叠加，
+        // QQ 的登录与测速连接因此被拖到 30–40 秒（日志：configsvr 31.4s、xmaterial 36.9s、rmonitor 39.8s）。
+        let maxAttempts = min(candidates.count, 3)
+        guard attempt < maxAttempts else {
             let reason = lastGatewayNote.isEmpty ? "网关握手失败" : lastGatewayNote
             exitReason = reason
             if holdsGatewaySlot {

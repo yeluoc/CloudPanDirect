@@ -1361,9 +1361,10 @@ final class USForwarder {
         readHead()
     }
 
-    /// 网关这条不通时：先换下一个网关（最多把列表走完一圈），全不通才直连。
+    /// 网关这条不通时：换下一个网关，最多再试 2 个（共 3 次），全不通才直连。
+    /// v62：原来要把 5–6 个网关走完一圈，每圈单次超时上限又长，长连接被拖死；3 次足够判定。
     private func gatewayRetryOrDirect(_ session: USTCPSession, host: String) {
-        let total = max(1, gateway?.orderedServers.count ?? 1)
+        let total = min(3, max(1, gateway?.orderedServers.count ?? 1))
         session.gatewayAttempts += 1
         session.connection = nil
         if session.gatewayAttempts < total {

@@ -125,7 +125,8 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                     finish.call(error)
                     return
                 }
-                let forwarder = USForwarder(gateway: self.gatewayEnabledFromProvider ? self.gatewayPolicy : nil) { [weak self] packets in
+                let forwarder = USForwarder(gateway: self.gatewayEnabledFromProvider ? self.gatewayPolicy : nil,
+                                           allowlistKind: self.allowlistKind) { [weak self] packets in
                     guard let self, !packets.isEmpty else { return }
                     self.packetFlow.writePackets(packets, withProtocols: packets.map { _ in NSNumber(value: AF_INET) })
                 }
@@ -1019,6 +1020,8 @@ final class USForwarder {
     private let queue = DispatchQueue(label: "com.zaka.baidudirect.usstack")
     private let write: ([Data]) -> Void
     private let gateway: GatewayPolicy?
+    /// v88：当前方案，决定用户态栈读哪一份直连名单（云盘/反诈/百度）。
+    private let allowlistKind: ProxyProfileKind
     private var gatewayCursor = 0
     /// 单个网关连不上后的冷却（按网关 IP 记 30 秒）。不再「连续失败就整条链路停 60 秒」——
     /// 那会把本来能免流的网页一起推去直连。
@@ -1080,8 +1083,10 @@ final class USForwarder {
     /// 嗅探不到域名、按目标 IP 走网关的条数（v44）。
     private(set) var ipTunnel = 0
 
-    init(gateway: GatewayPolicy?, write: @escaping ([Data]) -> Void) {
+    init(gateway: GatewayPolicy?, allowlistKind: ProxyProfileKind = .pan,
+         write: @escaping ([Data]) -> Void) {
         self.gateway = gateway
+        self.allowlistKind = allowlistKind
         self.write = write
     }
 

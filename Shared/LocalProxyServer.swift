@@ -201,7 +201,8 @@ public final class LocalProxyServer {
             },
             onGatewayFailure: { [weak self] in
                 self?.queue.async { self?.gatewayFailureCount += 1 }
-            }
+            },
+            allowlistKind: allowlistKind
         )
         connectionCount += 1
         queue.async { self.sessions[session.id] = session }
@@ -305,6 +306,8 @@ final class ProxySession {
     private let onGatewayFailure: () -> Void
     /// 代理范围=全部网页流量时，任何 CONNECT 都交给网关。
     private let gatewayForAll: Bool
+    /// v88：当前方案，决定读哪一份直连名单（云盘/反诈/百度）。
+    private let allowlistKind: ProxyProfileKind
     /// 这条连接在规则表里本来就走网关（云盘域名）：这类连接失败时不能污染「网关不接外站」的判断。
     private var ruleMatchedGateway = false
     /// 回退直连的原因，写进 TRAFFIC 行，避免「全是直连却不知道为什么」。
@@ -370,11 +373,13 @@ final class ProxySession {
          selector: GatewaySelector?,
          onClose: @escaping (UUID) -> Void,
          onGatewaySuccess: @escaping (String) -> Void,
-         onGatewayFailure: @escaping () -> Void) {
+         onGatewayFailure: @escaping () -> Void,
+         allowlistKind: ProxyProfileKind = .pan) {
         self.client = client
         self.config = config
         self.gateway = gateway
         self.gatewayForAll = gatewayForAll
+        self.allowlistKind = allowlistKind
         self.selector = selector
         self.onClose = onClose
         self.onGatewaySuccess = onGatewaySuccess

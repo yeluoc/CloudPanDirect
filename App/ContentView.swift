@@ -578,9 +578,14 @@ struct ContentView: View {
         }
     }
 
-    /// v90：顶部方案分段切换。没开隧道时只换方案；已开隧道则切过去并重启（间隔 0.6 秒）。
+    /// v90：顶部方案分段切换。没开隧道时只换方案；已开隧道则走 `enableTunnel` 重启
+    /// （复用「停旧隧道 → 保存方案 → 重载 → 选最快网关 → 启动」这一条路径，不再自己抄一遍 stop/start）。
     private func selectScheme(_ kind: ProxyProfileKind) {
         guard kind != profile.kind else { return }
+        if controller.isActive {
+            Task { await enableTunnel(kind) }
+            return
+        }
         var next = profile
         next.kind = kind
         ProfileStore.save(next)
@@ -588,13 +593,6 @@ struct ContentView: View {
         refreshRules()
         controller.reloadConfig()
         controller.reloadGatewayPolicy()
-        guard controller.isActive else { return }
-        gatewaySaveNote = "已切到\(shortName(kind))，正在重启隧道（间隔 0.6 秒）…"
-        Task {
-            controller.stop()
-            try? await Task.sleep(nanoseconds: 600_000_000)
-            await controller.start()
-        }
     }
 
     /// 打开哪条隧道就用哪套方案：先把方案落盘，扩展启动时才读得到对应配置与出口。

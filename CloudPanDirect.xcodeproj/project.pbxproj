@@ -7,11 +7,11 @@
 	objects = {
 
 /* Begin PBXBuildFile section */
-		A9B0C1D2E3F4A5B6C7D8E001 /* AppTheme.swift in Sources */ = {isa = PBXBuildFile; fileRef = A9B0C1D2E3F4A5B6C7D8E001 /* AppTheme.swift */; };
-		A9B0C1D2E3F4A5B6C7D8E001 /* HomeSections.swift in Sources */ = {isa = PBXBuildFile; fileRef = A9B0C1D2E3F4A5B6C7D8E002 /* HomeSections.swift */; };
-		A9B0C1D2E3F4A5B6C7D8E001 /* Panes.swift in Sources */ = {isa = PBXBuildFile; fileRef = A9B0C1D2E3F4A5B6C7D8E003 /* Panes.swift */; };
-		A9B0C1D2E3F4A5B6C7D8E001 /* SharedComponents.swift in Sources */ = {isa = PBXBuildFile; fileRef = A9B0C1D2E3F4A5B6C7D8E004 /* SharedComponents.swift */; };
-		A9B0C1D2E3F4A5B6C7D8E001 /* DirectAllowlistPane.swift in Sources */ = {isa = PBXBuildFile; fileRef = A9B0C1D2E3F4A5B6C7D8E005 /* DirectAllowlistPane.swift */; };
+		A9B0C1D2E3F4A5B6C7D8E101 /* AppTheme.swift in Sources */ = {isa = PBXBuildFile; fileRef = A9B0C1D2E3F4A5B6C7D8E001 /* AppTheme.swift */; };
+		A9B0C1D2E3F4A5B6C7D8E102 /* HomeSections.swift in Sources */ = {isa = PBXBuildFile; fileRef = A9B0C1D2E3F4A5B6C7D8E002 /* HomeSections.swift */; };
+		A9B0C1D2E3F4A5B6C7D8E103 /* Panes.swift in Sources */ = {isa = PBXBuildFile; fileRef = A9B0C1D2E3F4A5B6C7D8E003 /* Panes.swift */; };
+		A9B0C1D2E3F4A5B6C7D8E104 /* SharedComponents.swift in Sources */ = {isa = PBXBuildFile; fileRef = A9B0C1D2E3F4A5B6C7D8E004 /* SharedComponents.swift */; };
+		A9B0C1D2E3F4A5B6C7D8E105 /* DirectAllowlistPane.swift in Sources */ = {isa = PBXBuildFile; fileRef = A9B0C1D2E3F4A5B6C7D8E005 /* DirectAllowlistPane.swift */; };
 		C03752514565BAE405F220A7 /* CloudPanDirectApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = B3BE584026060D16FF3CB43D /* CloudPanDirectApp.swift */; };
 		B51B7D7F0DCE7E0DC48494A0 /* ContentView.swift in Sources */ = {isa = PBXBuildFile; fileRef = F49933B2A32D31EFCFB077CA /* ContentView.swift */; };
 		8182F760007E68954410BB93 /* TunnelController.swift in Sources */ = {isa = PBXBuildFile; fileRef = 19D611E0A5E9E6E2D44DFE38 /* TunnelController.swift */; };
@@ -305,11 +305,11 @@
 			files = (
 				C03752514565BAE405F220A7 /* CloudPanDirectApp.swift in Sources */,
 				B51B7D7F0DCE7E0DC48494A0 /* ContentView.swift in Sources */,
-				A9B0C1D2E3F4A5B6C7D8E001 /* AppTheme.swift in Sources */,
-				A9B0C1D2E3F4A5B6C7D8E001 /* HomeSections.swift in Sources */,
-				A9B0C1D2E3F4A5B6C7D8E001 /* Panes.swift in Sources */,
-				A9B0C1D2E3F4A5B6C7D8E001 /* SharedComponents.swift in Sources */,
-				A9B0C1D2E3F4A5B6C7D8E001 /* DirectAllowlistPane.swift in Sources */,
+				A9B0C1D2E3F4A5B6C7D8E101 /* AppTheme.swift in Sources */,
+				A9B0C1D2E3F4A5B6C7D8E102 /* HomeSections.swift in Sources */,
+				A9B0C1D2E3F4A5B6C7D8E103 /* Panes.swift in Sources */,
+				A9B0C1D2E3F4A5B6C7D8E104 /* SharedComponents.swift in Sources */,
+				A9B0C1D2E3F4A5B6C7D8E105 /* DirectAllowlistPane.swift in Sources */,
 				8182F760007E68954410BB93 /* TunnelController.swift in Sources */,
 				583E336A33980A7C68DB5A62 /* ProxyConfig.swift in Sources */,
 				3572F04B0827379B28F45B81 /* ConfigStore.swift in Sources */,

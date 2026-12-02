@@ -37,7 +37,7 @@ struct ContentView: View {
     @State private var showingDiagnostics = false
     /// v67：隧道内丢 QUIC（UDP 443）开关。存 App Group，扩展侧 2 秒刷新一次，拨完不用重开隧道。
     @AppStorage("us.dropQUIC", store: UserDefaults(suiteName: AppGroup.identifier)) private var dropQUIC = false
-    /// v84：每条网关并发上限（4–32，默认 8）。总容量 = 该值 × 网关数，扩展侧 2 秒跟随，不用重连。
+    /// v84：每条网关并发上限（4–32，默认 16）。总容量 = 该值 × 网关数，扩展侧 2 秒跟随，不用重连。
     @AppStorage("gateway.slotsPerHost", store: UserDefaults(suiteName: AppGroup.identifier)) private var gatewaySlotsPerHost = GatewaySlotPreference.defaultPerHost
     /// 可编辑的网关列表。
     @State private var panRows: [GatewayRow] = GatewayRow.rows(from: ConfigStore.loadGateway(ProxyProfile(kind: .pan)) ?? GatewayPolicy.cloudPanDirect)
@@ -56,7 +56,7 @@ struct ContentView: View {
     @State private var gatewaySaveNote: String?
     /// v57：启动隧道后自检不通过时的提示。
     @State private var selfCheckAlert: String?
-    /// v90：外观（跟随系统/浅色/深色），存 UserDefaults，改完立即生效。
+    /// v92：外观（深色 / 浅色，默认深色），存 UserDefaults，改完立即生效。
     @AppStorage(AppearancePreference.key) private var appearanceRaw = AppearanceMode.dark.rawValue
     /// v90：当前方案的网关策略缓存 —— 避免每次 body 重绘都去读一次 App Group 的 JSON。
     @State private var activePolicy: GatewayPolicy? = ConfigStore.loadGateway()
@@ -79,14 +79,14 @@ struct ContentView: View {
                                isBusy: controller.isBusy,
                                preferredGateway: controller.preferredGatewayHost,
                                palette: palette)
-                    TrafficTripleCard(gatewayRate: controller.gatewayRateNow,
-                                      directRate: controller.directRateNow,
-                                      gatewayBytes: controller.liveGatewayBytes,
+                    TrafficTripleCard(gatewayBytes: controller.liveGatewayBytes,
                                       directBytes: controller.liveDirectBytes,
+                                      slotUsed: controller.diagnostics?.gatewaySlotUsed ?? 0,
+                                      slotLimit: controller.diagnostics?.gatewaySlotLimit ?? 0,
+                                      slotOverflow: controller.diagnostics?.gatewaySlotOverflow ?? 0,
                                       palette: palette)
                     routingGroup
                     entriesGroup
-                    AboutArtCard(palette: palette, isDark: colorScheme == .dark)
                 }
                 .padding(.horizontal, 16)
                 .padding(.top, 8)
@@ -134,7 +134,6 @@ struct ContentView: View {
             }
             .sheet(isPresented: $showingDiagnostics) {
                 panel("诊断", isPresented: $showingDiagnostics) {
-                    trafficCard
                     diagnosticsCard
                     aboutCard
                     logCard
@@ -314,6 +313,19 @@ struct ContentView: View {
     /// 底部常驻操作条：状态 + 启停。和方案卡分开，避免同屏两个动作区。
     private var actionBar: some View {
         HStack(spacing: 12) {
+            // v93：当前 IP 挪到底部条左侧，和「隧道已生效」同一行居中。
+            // 值用主文字色（与「隧道已生效」一致），「IP」两个字用次级色（与方案卡上「免流身份」一致）。
+            VStack(alignment: .leading, spacing: 2) {
+                Text("IP")
+                    .font(.caption2)
+                    .foregroundStyle(palette.onSchemeSub)
+                Text(controller.currentIP ?? "读取中…")
+                    .font(.system(size: 12.5, weight: .semibold, design: .monospaced))
+                    .foregroundStyle(palette.text)
+                    .lineLimit(1)
+                    .textSelection(.enabled)
+            }
+            .frame(minWidth: 76, alignment: .leading)
             VStack(alignment: .leading, spacing: 2) {
                 Text(controller.isActive ? "隧道已生效" : "隧道未启动")
                     .font(.callout.weight(.semibold))
@@ -377,10 +389,6 @@ struct ContentView: View {
             Divider().overlay(palette.stroke)
             EntryRow(icon: "doc.text", title: "当前使用的配置", subtitle: "查看 JSON 原文与导出",
                      palette: palette) { showingPreset = true }
-            EntryRow(icon: "list.bullet.rectangle", title: "域名直连名单",
-                     subtitle: "云盘 / 反诈 / 百度 各一份",
-                     value: "\(DirectAllowlist.domains(for: profile.kind).count) 条",
-                     palette: palette) { showingDirectAllowlist = true }
         }
     }
 
@@ -453,8 +461,8 @@ struct ContentView: View {
         }
     }
 
-    private var trafficCard: some View {
-        CardContainer(palette: palette, title: "流量明细") {
+    private var diagnosticsCard: some View {
+        CardContainer(palette: palette, title: "诊断") {
             if let alertText = controller.billingAlert {
                 VStack(alignment: .leading, spacing: 4) {
                     Text("计费异常")
@@ -467,50 +475,8 @@ struct ContentView: View {
                     Button("清除") { controller.clearBillingAlert() }
                         .font(.caption2)
                 }
+                Divider().overlay(palette.stroke)
             }
-            HStack(alignment: .top) {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("免流（走网关）").font(.caption2).foregroundStyle(palette.subText)
-                    Text(TrafficFormat.bytes(controller.liveGatewayBytes))
-                        .font(.title3.weight(.semibold))
-                        .foregroundStyle(palette.accent)
-                }
-                Spacer()
-                VStack(alignment: .trailing, spacing: 2) {
-                    Text("计费（没走网关）").font(.caption2).foregroundStyle(palette.subText)
-                    Text(TrafficFormat.bytes(controller.liveDirectBytes))
-                        .font(.title3.weight(.semibold))
-                        .foregroundStyle(palette.warn)
-                }
-            }
-            if let d = controller.diagnostics {
-                Text(d.trafficBreakdownText)
-                    .font(.caption2)
-                    .foregroundStyle(palette.subText)
-            } else {
-                Text(controller.diagnosticsNote ?? "正在读隧道计数…（开隧道后自动更新）")
-                    .font(.caption2)
-                    .foregroundStyle(palette.subText)
-            }
-            HStack(spacing: 6) {
-                Text("当前 IP").font(.caption2).foregroundStyle(palette.subText)
-                Text(controller.currentIP ?? "读取中…")
-                    .font(.system(.caption, design: .monospaced))
-                    .foregroundStyle(palette.text)
-                    .textSelection(.enabled)
-                Spacer()
-            }
-            if controller.currentIP == nil, let note = controller.currentIPNote {
-                Text(note).font(.caption2).foregroundStyle(palette.subText)
-            }
-            Text("计数只算这条隧道真正转发的字节（上下行都算），断开后归零。")
-                .font(.caption2)
-                .foregroundStyle(palette.subText)
-        }
-    }
-
-    private var diagnosticsCard: some View {
-        CardContainer(palette: palette, title: "诊断") {
             Button("自检：请求是否走了代理") {
                 Task { await controller.runSelfTest() }
             }
@@ -592,17 +558,15 @@ struct ContentView: View {
                     .textSelection(.enabled)
                 }
             } else {
-                Text(controller.diagnosticHint)
+                Text(controller.diagnosticsNote ?? controller.diagnosticHint)
                     .font(.caption2)
                     .foregroundStyle(palette.subText)
             }
             Divider().overlay(palette.stroke)
-            EntryRow(icon: "trash.slash",
-                     title: "清理重复的 VPN 配置",
-                     subtitle: "系统设置里出现两个 VPN 配置时点这里（重装 / 换签名会留下旧条目）",
-                     value: controller.duplicateVPNConfigs > 1 ? "\(controller.duplicateVPNConfigs) 条" : "1 条",
-                     palette: palette) {
-                Task { await cleanupVPNConfigs() }
+            if controller.currentIP == nil, let note = controller.currentIPNote {
+                Text(note)
+                    .font(.caption2)
+                    .foregroundStyle(palette.subText)
             }
             EntryRow(icon: "square.and.arrow.up", title: "导出诊断日志",
                      subtitle: "纯文本：状态 + 按域名汇总 + 最近 300 条 + 扩展日志",
@@ -697,7 +661,7 @@ struct ContentView: View {
         let current = profile
         let policy = ConfigStore.loadGateway(current)
         activePolicy = policy
-        ruleLines = RuleEngine.summaryLines(config: ConfigStore.load(profile: current), gateway: policy)
+        ruleLines = RuleEngine.summaryLines(config: ConfigStore.load(profile: current))
     }
 
     /// v90：方案卡上的启停按钮（等价于原来那条 Toggle）。
@@ -1102,21 +1066,13 @@ struct ContentView: View {
     }
 
     /// 一键清除缓存：日志、流量计数、临时导出文件。
-    /// v92：清掉重装留下的重复 VPN 配置，结果直接显示在诊断页那行提示里。
-    private func cleanupVPNConfigs() async {
-        let message = await controller.cleanupDuplicateVPNConfigs()
-        exportStatus = message
-        if controller.duplicateVPNConfigs == 1 && !controller.isActive {
-            // 只剩一条且没连着时，重新建一次引用，避免界面还抱着被删掉的那个 manager。
-            await controller.refresh()
-        }
-    }
-
     private func clearCache() async {
         await controller.clearCache()
         refreshTrafficLog()
         exportFile = nil
-        exportStatus = "缓存已清除：日志、流量计数、临时文件都清空了"
+        exportStatus = "已清除：代理日志、流量计数、临时导出文件"
+        // v93：清完弹一下，不然只在页脚留一行字很容易看不出到底清没清。
+        alertMessage = exportStatus
         await controller.fetchCurrentIP()
     }
 

@@ -4,11 +4,9 @@ import SwiftUI
 ///
 /// 存 `UserDefaults.standard`：只有 App 自己渲染界面，扩展（隧道进程）没有 UI，不需要跟随系统。
 /// 值变化时通过 `@AppStorage` 观察，`.preferredColorScheme` 立即生效，不用重启 App。
-enum AppearanceMode: String, CaseIterable, Identifiable {
+enum AppearanceMode: String {
     case dark
     case light
-
-    var id: String { rawValue }
 
     var title: String {
         switch self {

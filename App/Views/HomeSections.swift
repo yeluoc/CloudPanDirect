@@ -77,24 +77,41 @@ struct SchemeCard: View {
     }
 }
 
-/// v92：流量三栏 —— 实时网速 / 免流 / 计费。
+/// v93：流量三栏 —— 免流 / 计费 / 网关并发。
 ///
-/// 按用户要求去掉了「合计」与环形占比：只留三个数，中间一条细分隔线。
-/// 数值口径没变：网速 = 网关速率 + 直连速率；免流 = 走网关的字节；计费 = 没走网关的字节。
+/// 按用户要求换掉了「实时网速」：网速每天都是 0，看不看也没用；改成并发占用更有价值 ——
+/// 打满或超发就标黄，第三栏下面再补一行「超发 N 次」，一眼能看出网关是不是在排队。
 struct TrafficTripleCard: View {
-    let gatewayRate: Double
-    let directRate: Double
     let gatewayBytes: Int
     let directBytes: Int
+    let slotUsed: Int
+    let slotLimit: Int
+    let slotOverflow: Int
     let palette: AppPalette
+
+    private var slotColor: Color {
+        if slotOverflow > 0 { return palette.warn }
+        if slotLimit > 0, slotUsed >= slotLimit { return palette.warn }
+        return palette.text
+    }
+
+    private var slotValue: String {
+        slotLimit > 0 ? "\(slotUsed)/\(slotLimit)" : "—"
+    }
+
+    private var slotFootnote: String? {
+        if slotOverflow > 0 { return "超发 \(slotOverflow) 次" }
+        if slotLimit > 0, slotUsed >= slotLimit { return "已打满" }
+        return nil
+    }
 
     var body: some View {
         HStack(alignment: .top, spacing: 0) {
-            cell("实时网速", TrafficFormat.rate(gatewayRate + directRate), palette.accent)
+            cell("免流", TrafficFormat.bytes(gatewayBytes), palette.accent, nil)
             divider
-            cell("免流", TrafficFormat.bytes(gatewayBytes), palette.text)
+            cell("计费", TrafficFormat.bytes(directBytes), palette.warn, nil)
             divider
-            cell("计费", TrafficFormat.bytes(directBytes), palette.warn)
+            cell("网关并发", slotValue, slotColor, slotFootnote)
         }
         .padding(.vertical, 13)
         .background(
@@ -106,7 +123,7 @@ struct TrafficTripleCard: View {
         .accessibilityElement(children: .contain)
     }
 
-    private func cell(_ title: String, _ value: String, _ color: Color) -> some View {
+    private func cell(_ title: String, _ value: String, _ color: Color, _ footnote: String?) -> some View {
         VStack(alignment: .leading, spacing: 5) {
             Text(title)
                 .font(.system(size: 10.5))
@@ -116,6 +133,12 @@ struct TrafficTripleCard: View {
                 .foregroundStyle(color)
                 .lineLimit(1)
                 .minimumScaleFactor(0.62)
+            if let footnote {
+                Text(footnote)
+                    .font(.system(size: 9.5, weight: .medium))
+                    .foregroundStyle(palette.warn)
+                    .lineLimit(1)
+            }
         }
         .padding(.horizontal, 14)
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -165,8 +188,8 @@ struct HomeRowDivider: View {
 
 /// v92：首页入口行 —— 图标 + 标题/副标题 + 右侧箭头，点整行触发。
 struct HomeRow: View {
-    enum Chevron: Equatable {
-        case right, up, down, none
+    enum Chevron {
+        case right, up, down
     }
 
     let icon: String
@@ -196,11 +219,9 @@ struct HomeRow: View {
                     }
                 }
                 Spacer(minLength: 6)
-                if chevron != .none {
-                    Image(systemName: symbol)
-                        .font(.system(size: 11, weight: .semibold))
-                        .foregroundStyle(palette.subText.opacity(0.6))
-                }
+                Image(systemName: symbol)
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(palette.subText.opacity(0.6))
             }
             .padding(.horizontal, 13)
             .padding(.vertical, 11)
@@ -214,66 +235,7 @@ struct HomeRow: View {
         case .right: return "chevron.right"
         case .up: return "chevron.up"
         case .down: return "chevron.down"
-        case .none: return "chevron.right"
         }
-    }
-}
-
-/// v92：关于区的概念示意 —— 三段渐变竖排，跟着深浅色走。
-/// 用代码画而不是塞位图：不占工程体积，主题切换也不用换图。
-struct AboutArtCard: View {
-    let palette: AppPalette
-    /// 由调用方传当前配色，别在视图里靠比色判断（Color 相等性不可靠）。
-    let isDark: Bool
-
-    var body: some View {
-        VStack(spacing: 0) {
-            ZStack {
-                LinearGradient(
-                    colors: isDark
-                        ? [Color(red: 0.05, green: 0.10, blue: 0.16), Color(red: 0.03, green: 0.04, blue: 0.09)]
-                        : [Color(red: 0.93, green: 0.97, blue: 1.0), Color(red: 0.88, green: 0.93, blue: 0.99)],
-                    startPoint: .top, endPoint: .bottom
-                )
-                HStack(spacing: 5) {
-                    panel(colors: [Color(red: 0.05, green: 0.55, blue: 0.62), Color(red: 0.02, green: 0.28, blue: 0.42)])
-                    panel(colors: [Color(red: 0.06, green: 0.40, blue: 0.55), Color(red: 0.04, green: 0.20, blue: 0.36)])
-                    panel(colors: [Color(red: 0.32, green: 0.12, blue: 0.55), Color(red: 0.22, green: 0.06, blue: 0.38)])
-                }
-                .padding(.horizontal, 12)
-                .padding(.vertical, 14)
-            }
-            .frame(height: 122)
-            .clipped()
-
-            HStack(spacing: 6) {
-                Text("三种模式各自独立的网关与直连名单（概念示意）")
-                    .font(.system(size: 11))
-                    .foregroundStyle(palette.subText)
-                Spacer(minLength: 4)
-            }
-            .padding(.horizontal, 13)
-            .padding(.vertical, 10)
-        }
-        .background(RoundedRectangle(cornerRadius: 20, style: .continuous).fill(palette.card))
-        .overlay(
-            RoundedRectangle(cornerRadius: 20, style: .continuous).stroke(palette.stroke, lineWidth: 1)
-        )
-        .clipShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel("概念示意图：三种模式各自独立的网关与直连名单")
-    }
-
-    private func panel(colors: [Color]) -> some View {
-        RoundedRectangle(cornerRadius: 3, style: .continuous)
-            .fill(
-                LinearGradient(colors: colors, startPoint: .topLeading, endPoint: .bottomTrailing)
-            )
-            .overlay(
-                RoundedRectangle(cornerRadius: 3, style: .continuous)
-                    .stroke(Color.white.opacity(isDark ? 0.10 : 0.35), lineWidth: 1)
-            )
-            .frame(maxWidth: .infinity)
     }
 }
 

@@ -774,14 +774,6 @@ public final class TrafficMeter {
 /// 字节数转人话。
 public enum TrafficFormat {
 
-    /// 速率（字节/秒）转人话，给实时图表用。
-    public static func rate(_ value: Double) -> String {
-        guard value >= 1 else { return "0 B/s" }
-        if value < 1024 { return String(format: "%.0f B/s", value) }
-        if value < 1024 * 1024 { return String(format: "%.1f KB/s", value / 1024) }
-        return String(format: "%.2f MB/s", value / 1024 / 1024)
-    }
-
     public static func bytes(_ value: Int) -> String {
         guard value > 0 else { return "0 B" }
         let d = Double(value)

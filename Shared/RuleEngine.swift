@@ -162,16 +162,11 @@ public enum RuleEngine {
 
     /// App 首页展示用的规则摘要。
     ///
-    /// v88：加了 `gateway` 之后摘要能体现「当前是哪个方案、免流身份是什么、几个出口」——
-    /// 原来三套配置的摘要都只有 4 行且前缀相同，切方案时看着像「没变化」。
-    public static func summaryLines(config: ProxyConfig, gateway: GatewayPolicy? = nil) -> [String] {
+    /// v93：方案的名称 / 网关数 / 免流身份已经在顶部方案卡上，摘要只回规则本身。
+    public static func summaryLines(config: ProxyConfig) -> [String] {
         let httpsRule = config.core.https
         let httpRule = config.core.http
         var lines: [String] = []
-        if let gateway {
-            lines.append("方案：\(gateway.name) · \(gateway.servers.count) 个网关")
-            lines.append("免流身份：\(gateway.identityText)")
-        }
         lines.append("DNS：\(config.core.dns.server)")
         let hosts = config.matchHosts
         lines.append("改写域名：\(hosts.isEmpty ? "未配置（全部直连）" : hosts.joined(separator: "、"))")

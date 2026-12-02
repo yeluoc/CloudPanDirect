@@ -30,6 +30,11 @@ struct ContentView: View {
     @State private var showingBillingLogs = false
     /// v79：域名直连名单编辑器。
     @State private var showingDirectAllowlist = false
+    /// v92：首页四组入口各自进弹层（原来全平铺在首页，一屏放不下）。
+    @State private var showingExits = false
+    @State private var showingConfigSheet = false
+    @State private var showingAdvanced = false
+    @State private var showingDiagnostics = false
     /// v67：隧道内丢 QUIC（UDP 443）开关。存 App Group，扩展侧 2 秒刷新一次，拨完不用重开隧道。
     @AppStorage("us.dropQUIC", store: UserDefaults(suiteName: AppGroup.identifier)) private var dropQUIC = false
     /// v84：每条网关并发上限（4–32，默认 8）。总容量 = 该值 × 网关数，扩展侧 2 秒跟随，不用重连。
@@ -52,20 +57,20 @@ struct ContentView: View {
     /// v57：启动隧道后自检不通过时的提示。
     @State private var selfCheckAlert: String?
     /// v90：外观（跟随系统/浅色/深色），存 UserDefaults，改完立即生效。
-    @AppStorage(AppearancePreference.key) private var appearanceRaw = AppearanceMode.system.rawValue
+    @AppStorage(AppearancePreference.key) private var appearanceRaw = AppearanceMode.dark.rawValue
     /// v90：当前方案的网关策略缓存 —— 避免每次 body 重绘都去读一次 App Group 的 JSON。
     @State private var activePolicy: GatewayPolicy? = ConfigStore.loadGateway()
     @Environment(\.colorScheme) private var colorScheme
 
     private var palette: AppPalette { AppPalette.resolve(colorScheme) }
     private var appearance: AppearanceMode {
-        AppearanceMode(rawValue: appearanceRaw) ?? .system
+        AppearanceMode(rawValue: appearanceRaw) ?? .dark
     }
 
     var body: some View {
         NavigationStack {
             ScrollView {
-                VStack(alignment: .leading, spacing: 14) {
+                VStack(alignment: .leading, spacing: 12) {
                     header
                     schemePicker
                     SchemeCard(kind: profile.kind,
@@ -74,29 +79,17 @@ struct ContentView: View {
                                isBusy: controller.isBusy,
                                preferredGateway: controller.preferredGatewayHost,
                                palette: palette)
-                    TrafficRingCard(gatewayRate: controller.gatewayRateNow,
-                                    directRate: controller.directRateNow,
-                                    gatewayBytes: controller.liveGatewayBytes,
-                                    directBytes: controller.liveDirectBytes,
-                                    series: controller.trafficSeries,
-                                    palette: palette)
-                    HStack(spacing: 10) {
-                        InfoTile(title: "生效规则", value: "\(ruleLines.count) 条",
-                                 hint: shortName(profile.kind) + "方案专用", palette: palette)
-                        InfoTile(title: "域名直连名单", value: "\(DirectAllowlist.domains(for: profile.kind).count) 条",
-                                 hint: "三份独立，可自动收录", palette: palette)
-                    }
-                    rulesCard
-                    exitsCard
-                    configCard
-                    advancedCard
-                    trafficCard
-                    diagnosticsCard
-                    aboutCard
-                    logCard
+                    TrafficTripleCard(gatewayRate: controller.gatewayRateNow,
+                                      directRate: controller.directRateNow,
+                                      gatewayBytes: controller.liveGatewayBytes,
+                                      directBytes: controller.liveDirectBytes,
+                                      palette: palette)
+                    routingGroup
+                    entriesGroup
+                    AboutArtCard(palette: palette, isDark: colorScheme == .dark)
                 }
                 .padding(.horizontal, 16)
-                .padding(.top, 10)
+                .padding(.top, 8)
                 .padding(.bottom, 26)
             }
             .background(palette.background.ignoresSafeArea())
@@ -130,6 +123,23 @@ struct ContentView: View {
             }
             .sheet(isPresented: $showingBillingLogs) { BillingAlertLogView() }
             .sheet(isPresented: $showingDirectAllowlist) { DirectAllowlistView() }
+            .sheet(isPresented: $showingExits) {
+                panel("免流出口", isPresented: $showingExits) { exitsCard }
+            }
+            .sheet(isPresented: $showingConfigSheet) {
+                panel("配置", isPresented: $showingConfigSheet) { configCard }
+            }
+            .sheet(isPresented: $showingAdvanced) {
+                panel("高级", isPresented: $showingAdvanced) { advancedCard }
+            }
+            .sheet(isPresented: $showingDiagnostics) {
+                panel("诊断", isPresented: $showingDiagnostics) {
+                    trafficCard
+                    diagnosticsCard
+                    aboutCard
+                    logCard
+                }
+            }
             .alert("自检结果", isPresented: selfCheckAlertBinding) {
                 Button("知道了", role: .cancel) {}
             } message: {
@@ -156,6 +166,96 @@ struct ContentView: View {
             .preferredColorScheme(appearance.colorScheme)
         }
     }
+
+    /// v92：弹层外壳 —— 统一的标题栏 + 「完成」按钮，内容沿用原来的功能区卡片，逻辑一处不改。
+    private func panel<Content: View>(_ title: String,
+                                      isPresented: Binding<Bool>,
+                                      @ViewBuilder content: () -> Content) -> some View {
+        NavigationStack {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 12) {
+                    content()
+                }
+                .padding(.horizontal, 16)
+                .padding(.top, 8)
+                .padding(.bottom, 24)
+            }
+            .background(palette.background.ignoresSafeArea())
+            .navigationTitle(title)
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("完成") { isPresented.wrappedValue = false }
+                }
+            }
+        }
+    }
+
+    // MARK: - v92 首页分组
+
+    /// 规则与名单：规则在行内展开（保持原来的 summaryLines 口径），名单进独立页。
+    private var routingGroup: some View {
+        HomeGroup(palette: palette) {
+            HomeRow(icon: "list.bullet.rectangle.portrait",
+                    title: "生效规则",
+                    subtitle: "\(ruleLines.count) 条 · 随方案变化",
+                    chevron: showingRules ? .up : .down,
+                    palette: palette) {
+                showingRules.toggle()
+                if showingRules { refreshRules() }
+            }
+            if showingRules {
+                VStack(alignment: .leading, spacing: 5) {
+                    ForEach(ruleLines, id: \.self) { line in
+                        Text(line)
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(palette.subText)
+                            .textSelection(.enabled)
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, 14)
+                .padding(.bottom, 12)
+            }
+            HomeRowDivider(palette: palette)
+            HomeRow(icon: "checklist",
+                    title: "域名直连名单",
+                    subtitle: "\(shortName(profile.kind)) \(DirectAllowlist.domains(for: profile.kind).count) 条 · 三份独立，403 自动收录",
+                    palette: palette) { showingDirectAllowlist = true }
+        }
+    }
+
+    /// 四组功能入口：出口 / 配置 / 高级 / 诊断，各进一个弹层。
+    private var entriesGroup: some View {
+        HomeGroup(palette: palette) {
+            HomeRow(icon: "arrow.triangle.branch",
+                    title: "免流出口",
+                    subtitle: "\(primaryGatewayHost) · \(exitCount) 个网关按顺序尝试",
+                    palette: palette) { showingExits = true }
+            HomeRowDivider(palette: palette)
+            HomeRow(icon: "doc.on.doc",
+                    title: "配置",
+                    subtitle: "云盘 / 反诈 / 百度 三份独立",
+                    palette: palette) { showingConfigSheet = true }
+            HomeRowDivider(palette: palette)
+            HomeRow(icon: "slider.horizontal.3",
+                    title: "高级",
+                    subtitle: "QUIC 丢弃 · 并发 \(gatewaySlotsPerHost) · 代理范围",
+                    palette: palette) { showingAdvanced = true }
+            HomeRowDivider(palette: palette)
+            HomeRow(icon: "waveform.path.ecg",
+                    title: "诊断",
+                    subtitle: "自检 · 计数 · 导出日志",
+                    palette: palette) { showingDiagnostics = true }
+        }
+    }
+
+    private var primaryGatewayHost: String {
+        if let host = controller.preferredGatewayHost, !host.isEmpty { return host }
+        return activePolicy?.servers.first?.host ?? "—"
+    }
+
+    private var exitCount: Int { activePolicy?.servers.count ?? 0 }
 
     // MARK: - 顶部
 
@@ -197,11 +297,9 @@ struct ContentView: View {
         }
     }
 
-    /// 点一次换一种外观：跟随系统 → 浅色 → 深色 → 跟随系统。
+    /// v92：点一次换一种外观（只有深色 / 浅色，默认深色）。
     private func cycleAppearance() {
-        let all = AppearanceMode.allCases
-        guard let index = all.firstIndex(of: appearance) else { return }
-        appearanceRaw = all[(index + 1) % all.count].rawValue
+        appearanceRaw = appearance.toggled.rawValue
     }
 
     private var schemePicker: some View {
@@ -253,44 +351,6 @@ struct ContentView: View {
     }
 
     // MARK: - 各功能区
-
-    private var rulesCard: some View {
-        CardContainer(palette: palette, title: "生效规则") {
-            Button {
-                showingRules.toggle()
-                if showingRules { refreshRules() }
-            } label: {
-                HStack {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("\(ruleLines.count) 条 · 随方案变化")
-                            .font(.callout)
-                            .foregroundStyle(palette.text)
-                        Text(shortName(profile.kind) + "方案的改写与免流身份")
-                            .font(.caption2)
-                            .foregroundStyle(palette.subText)
-                    }
-                    Spacer()
-                    Image(systemName: showingRules ? "chevron.up" : "chevron.down")
-                        .font(.caption2.weight(.semibold))
-                        .foregroundStyle(palette.subText)
-                }
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-
-            if showingRules {
-                VStack(alignment: .leading, spacing: 6) {
-                    ForEach(ruleLines, id: \.self) { line in
-                        Text(line)
-                            .font(.system(size: 12))
-                            .foregroundStyle(palette.subText)
-                            .textSelection(.enabled)
-                    }
-                }
-                .padding(.top, 2)
-            }
-        }
-    }
 
     private var exitsCard: some View {
         CardContainer(palette: palette, title: "免流出口") {
@@ -424,9 +484,6 @@ struct ContentView: View {
                 }
             }
             if let d = controller.diagnostics {
-                Text(controller.trafficSummaryText)
-                    .font(.caption)
-                    .foregroundStyle(palette.subText)
                 Text(d.trafficBreakdownText)
                     .font(.caption2)
                     .foregroundStyle(palette.subText)
@@ -540,6 +597,13 @@ struct ContentView: View {
                     .foregroundStyle(palette.subText)
             }
             Divider().overlay(palette.stroke)
+            EntryRow(icon: "trash.slash",
+                     title: "清理重复的 VPN 配置",
+                     subtitle: "系统设置里出现两个 VPN 配置时点这里（重装 / 换签名会留下旧条目）",
+                     value: controller.duplicateVPNConfigs > 1 ? "\(controller.duplicateVPNConfigs) 条" : "1 条",
+                     palette: palette) {
+                Task { await cleanupVPNConfigs() }
+            }
             EntryRow(icon: "square.and.arrow.up", title: "导出诊断日志",
                      subtitle: "纯文本：状态 + 按域名汇总 + 最近 300 条 + 扩展日志",
                      palette: palette) { Task { await exportLogs() } }
@@ -1038,6 +1102,16 @@ struct ContentView: View {
     }
 
     /// 一键清除缓存：日志、流量计数、临时导出文件。
+    /// v92：清掉重装留下的重复 VPN 配置，结果直接显示在诊断页那行提示里。
+    private func cleanupVPNConfigs() async {
+        let message = await controller.cleanupDuplicateVPNConfigs()
+        exportStatus = message
+        if controller.duplicateVPNConfigs == 1 && !controller.isActive {
+            // 只剩一条且没连着时，重新建一次引用，避免界面还抱着被删掉的那个 manager。
+            await controller.refresh()
+        }
+    }
+
     private func clearCache() async {
         await controller.clearCache()
         refreshTrafficLog()

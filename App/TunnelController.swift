@@ -27,14 +27,6 @@ final class TunnelController: ObservableObject {
     /// 本次流量的实时字节（来自扩展的 `traffic` 指令，每秒刷新，不依赖「刷新诊断」）。
     @Published private(set) var liveGatewayBytes = 0
     @Published private(set) var liveDirectBytes = 0
-    /// 「合计 X · 免流占比 Y%」，按实时字节算（不再依赖「刷新诊断」）。
-    var trafficSummaryText: String {
-        let total = liveGatewayBytes + liveDirectBytes
-        guard total > 0 else { return "合计 0 B · 免流占比 0%" }
-        let ratio = Int((Double(liveGatewayBytes) / Double(total) * 100).rounded())
-        return "合计 \(TrafficFormat.bytes(total)) · 免流占比 \(ratio)%"
-    }
-
     /// 出口 IP（打开页面自动查一次，清缓存后再查）。
     @Published private(set) var currentIP: String?
     @Published private(set) var currentIPNote: String?
@@ -42,11 +34,8 @@ final class TunnelController: ObservableObject {
     @Published private(set) var gatewayLatency: [String: Int] = [:]
     /// 手动指定的优先网关 host：点「用这个」后写进 App Group，重连隧道生效。
     @Published private(set) var preferredGatewayHost: String? = (ConfigStore.loadGateway() ?? .cloudPanDirect).preferredHost
-    /// 实时流量曲线：最近 60 个采样点，每点 1 秒。
-    @Published private(set) var trafficSeries: [TrafficSample] = []
     @Published private(set) var gatewayRateNow: Double = 0
     @Published private(set) var directRateNow: Double = 0
-    static let trafficCapacity = 60
 
     private var trafficTimer: Timer?
     private var trafficBaseline: (at: Date, gateway: Int, direct: Int)?
@@ -54,6 +43,11 @@ final class TunnelController: ObservableObject {
 
     private var manager: NETunnelProviderManager?
     private var statusObserver: NSObjectProtocol?
+    /// v92：同一时刻只跑一个「读配置 / 建配置」任务。原来 init 的 refresh 和用户点「开始」
+    /// 可能并发进 loadOrCreateManager，两边都判「没有」，于是各建一条 —— 系统设置里就出现两个 VPN 配置。
+    private var managerTask: Task<NETunnelProviderManager, Error>?
+    /// v92：本次读到的同 bundle 重复 VPN 配置条数（0 = 正常，>0 会自动清理）。
+    @Published private(set) var duplicateVPNConfigs = 0
 
     init() {
         config = ConfigStore.load()
@@ -180,7 +174,6 @@ final class TunnelController: ObservableObject {
     private var directRateEMA = 0.0
 
     private func resetTrafficSeries() {
-        trafficSeries.removeAll()
         trafficBaseline = nil
         gatewayRateEMA = 0
         directRateEMA = 0
@@ -216,18 +209,31 @@ final class TunnelController: ObservableObject {
         directRateNow = directRateEMA
         checkBillingGuard(direct: payload.direct)
         maybeAutoHarvestAllowlist()
-        trafficSeries.append(TrafficSample(at: now, gatewayRate: gatewayRateEMA, directRate: directRateEMA))
-        if trafficSeries.count > Self.trafficCapacity {
-            trafficSeries.removeFirst(trafficSeries.count - Self.trafficCapacity)
-        }
     }
 
     private func loadOrCreateManager() async throws -> NETunnelProviderManager {
+        if let task = managerTask { return try await task.value }
+        let task = Task { @MainActor [self] in try await makeOrLoadManager() }
+        managerTask = task
+        defer { managerTask = nil }
+        return try await task.value
+    }
+
+    /// v92：读已有配置；同 bundle 有多条时留一条、其余删掉。
+    /// 重装 / 换签名（Xcode ↔ 巨魔）会留下旧条目，系统「设置 → VPN」里就会看到两个配置。
+    private func makeOrLoadManager() async throws -> NETunnelProviderManager {
         let managers = try await NETunnelProviderManager.loadAllFromPreferences()
-        if let existing = managers.first(where: { manager in
-            guard let proto = manager.protocolConfiguration as? NETunnelProviderProtocol else { return false }
-            return proto.providerBundleIdentifier == TunnelConstants.providerBundleIdentifier
-        }) {
+        let mine = managers.filter { manager in
+            (manager.protocolConfiguration as? NETunnelProviderProtocol)?.providerBundleIdentifier
+                == TunnelConstants.providerBundleIdentifier
+        }
+        duplicateVPNConfigs = mine.count
+        if mine.count > 1 {
+            await pruneDuplicateManagers(mine)
+        }
+        if let existing = mine.first(where: { [.connected, .connecting, .reasserting, .disconnecting].contains($0.connection.status) })
+            ?? mine.first(where: { $0.isEnabled })
+            ?? mine.first {
             return existing
         }
 
@@ -243,6 +249,56 @@ final class TunnelController: ObservableObject {
         try await manager.saveToPreferences()
         try await manager.loadFromPreferences()
         return manager
+    }
+
+    /// 留一条（优先正在连的、其次启用中的、最后第一条），其它能删的都删；
+    /// 正在连的那条不删，免得把当前隧道掐断。
+    private func pruneDuplicateManagers(_ all: [NETunnelProviderManager]) async {
+        let live: (NEVPNStatus) -> Bool = { status in
+            switch status {
+            case .connected, .connecting, .reasserting, .disconnecting: return true
+            default: return false
+            }
+        }
+        let keeper = all.first(where: { live($0.connection.status) })
+            ?? all.first(where: { $0.isEnabled })
+            ?? all[0]
+        var removed = 0
+        for manager in all where manager !== keeper {
+            if live(manager.connection.status) { continue }
+            do {
+                try await manager.removeFromPreferences()
+                removed += 1
+            } catch {
+                ProxyLog.error("删除重复 VPN 配置失败：\(error.localizedDescription)")
+            }
+        }
+        duplicateVPNConfigs = max(1, all.count - removed)
+        if removed > 0 {
+            ProxyLog.info("清理重复 VPN 配置 \(removed) 条，只留「\(keeper.localizedDescription ?? TunnelConstants.configFileName)」")
+        }
+    }
+
+    /// 诊断页的手动清理入口：重新读一遍所有配置再剪一次，返回给人看的结果。
+    func cleanupDuplicateVPNConfigs() async -> String {
+        do {
+            managerTask = nil
+            let managers = try await NETunnelProviderManager.loadAllFromPreferences()
+            let mine = managers.filter { manager in
+                (manager.protocolConfiguration as? NETunnelProviderProtocol)?.providerBundleIdentifier
+                    == TunnelConstants.providerBundleIdentifier
+            }
+            guard mine.count > 1 else {
+                duplicateVPNConfigs = mine.count
+                return mine.isEmpty ? "只有 0 条本 App 的 VPN 配置（还没安装过）" : "没有重复：只剩 1 条 VPN 配置"
+            }
+            await pruneDuplicateManagers(mine)
+            return duplicateVPNConfigs > 1
+                ? "还有 \(duplicateVPNConfigs) 条删不掉（多半正在连接中），先断开隧道再清一次"
+                : "已清理重复配置，只留 1 条"
+        } catch {
+            return "读取 VPN 配置失败：\(error.localizedDescription)"
+        }
     }
 
     private func providerConfiguration(scope: ProxyScope) -> [String: Any] {
@@ -1214,14 +1270,6 @@ enum ProxyScopePreference {
             UserDefaults.standard.set(newValue.rawValue, forKey: key)
         }
     }
-}
-
-/// 一次流量采样：1 秒一个点，用来画曲线。
-struct TrafficSample: Identifiable {
-    let id = UUID()
-    let at: Date
-    let gatewayRate: Double
-    let directRate: Double
 }
 
 /// 扩展回给 `traffic` 指令的精简负载。

@@ -39,7 +39,8 @@ public enum TunnelConstants {
 public enum GatewaySlotPreference {
     public static let minimum = 4
     public static let maximum = 32
-    public static let defaultPerHost = 8
+    /// v92：默认每个网关 16 条（总容量 = 16 × 网关数）。原来 8 条在诊断里常打满，超发只能排队。
+    public static let defaultPerHost = 16
 
     public static var perHost: Int {
         get {

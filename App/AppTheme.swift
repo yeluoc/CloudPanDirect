@@ -1,53 +1,47 @@
 import SwiftUI
 
-/// v90：外观模式（跟随系统 / 浅色 / 深色）。
+/// v92：外观模式 —— 只有深色 / 浅色两态，默认深色。
 ///
-/// 存在 `UserDefaults.standard`：只有 App 自己渲染界面，扩展（隧道进程）没有 UI，不需要跟随。
+/// 存 `UserDefaults.standard`：只有 App 自己渲染界面，扩展（隧道进程）没有 UI，不需要跟随系统。
 /// 值变化时通过 `@AppStorage` 观察，`.preferredColorScheme` 立即生效，不用重启 App。
 enum AppearanceMode: String, CaseIterable, Identifiable {
-    case system
-    case light
     case dark
+    case light
 
     var id: String { rawValue }
 
     var title: String {
         switch self {
-        case .system: return "跟随系统"
-        case .light: return "浅色"
         case .dark: return "深色"
+        case .light: return "浅色"
         }
     }
 
-    /// 顶部切换按钮上的图标。
+    /// 顶部切换按钮上的图标（显示的是「当前」外观）。
     var iconName: String {
         switch self {
-        case .system: return "circle.lefthalf.filled"
-        case .light: return "sun.max"
         case .dark: return "moon"
+        case .light: return "sun.max"
         }
     }
 
-    /// 交给 `.preferredColorScheme`：nil 表示跟随系统。
-    var colorScheme: ColorScheme? {
-        switch self {
-        case .system: return nil
-        case .light: return .light
-        case .dark: return .dark
-        }
+    /// 点一下换另一种。
+    var toggled: AppearanceMode {
+        self == .dark ? .light : .dark
+    }
+
+    var colorScheme: ColorScheme {
+        self == .dark ? .dark : .light
     }
 }
 
 enum AppearancePreference {
     static let key = "appearance.mode"
 
-    static var current: AppearanceMode {
-        get {
-            guard let raw = UserDefaults.standard.string(forKey: key),
-                  let mode = AppearanceMode(rawValue: raw) else { return .system }
-            return mode
-        }
-        set { UserDefaults.standard.set(newValue.rawValue, forKey: key) }
+    /// v92：把 v90 的 `system` 旧值迁移成 `dark`，只在启动时调一次。
+    static func migrateLegacyValue() {
+        guard let raw = UserDefaults.standard.string(forKey: key), raw == "system" else { return }
+        UserDefaults.standard.set(AppearanceMode.dark.rawValue, forKey: key)
     }
 }
 

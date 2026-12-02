@@ -6,9 +6,9 @@ import SwiftUI
 struct SchemeCard: View {
     let kind: ProxyProfileKind
     let policy: GatewayPolicy?
-    let isActive: Bool
-    let isBusy: Bool
     let preferredGateway: String?
+    /// v94：右上角显示当前出口 IP（原来这里是「隧道已生效 / 未启动」，挪到下面底部条）。
+    let ipText: String
     let palette: AppPalette
 
     private var identity: String {
@@ -30,12 +30,16 @@ struct SchemeCard: View {
                     .font(.system(size: 17, weight: .bold))
                     .foregroundStyle(palette.onSchemeText)
                 Spacer(minLength: 6)
-                if isBusy {
-                    ProgressView().scaleEffect(0.7)
-                } else {
-                    Text(isActive ? "隧道已生效" : "未启动")
-                        .font(.caption2.weight(.semibold))
-                        .foregroundStyle(isActive ? palette.accent : palette.onSchemeSub)
+                VStack(alignment: .trailing, spacing: 2) {
+                    Text("IP")
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(palette.onSchemeSub)
+                    Text(ipText)
+                        .font(.system(size: 12.5, weight: .semibold, design: .monospaced))
+                        .foregroundStyle(palette.accent)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.7)
+                        .textSelection(.enabled)
                 }
             }
 
@@ -133,12 +137,12 @@ struct TrafficTripleCard: View {
                 .foregroundStyle(color)
                 .lineLimit(1)
                 .minimumScaleFactor(0.62)
-            if let footnote {
-                Text(footnote)
-                    .font(.system(size: 9.5, weight: .medium))
-                    .foregroundStyle(palette.warn)
-                    .lineLimit(1)
-            }
+            // v94：脚注行永远占位，超发时才显示文字，三列高度才不会跳。
+            Text(footnote ?? " ")
+                .font(.system(size: 9.5, weight: .medium))
+                .foregroundStyle(palette.warn)
+                .lineLimit(1)
+                .opacity(footnote == nil ? 0 : 1)
         }
         .padding(.horizontal, 14)
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -174,6 +178,15 @@ struct HomeGroup<Content: View>: View {
     }
 }
 
+/// v94：行内布局尺寸集中在这里，分割线缩进跟图标宽度联动，改 padding 不会再错位。
+enum HomeRowMetrics {
+    static let horizontal: CGFloat = 13
+    static let icon: CGFloat = 28
+    static let gap: CGFloat = 11
+    /// 文字左边缘 = 左右内边距 + 图标 + 间距。
+    static var textInset: CGFloat { horizontal + icon + gap }
+}
+
 /// 分组卡里的行分割线：从文字左边缘起画，不顶到卡边。
 struct HomeRowDivider: View {
     let palette: AppPalette
@@ -182,7 +195,7 @@ struct HomeRowDivider: View {
         Rectangle()
             .fill(palette.stroke)
             .frame(height: 1)
-            .padding(.leading, 52)
+            .padding(.leading, HomeRowMetrics.textInset)
     }
 }
 
@@ -205,7 +218,7 @@ struct HomeRow: View {
                 Image(systemName: icon)
                     .font(.system(size: 13, weight: .semibold))
                     .foregroundStyle(palette.accent)
-                    .frame(width: 28, height: 28)
+                    .frame(width: HomeRowMetrics.icon, height: HomeRowMetrics.icon)
                     .background(RoundedRectangle(cornerRadius: 9, style: .continuous).fill(palette.accentSoft))
                 VStack(alignment: .leading, spacing: 2) {
                     Text(title)
@@ -223,8 +236,8 @@ struct HomeRow: View {
                     .font(.system(size: 11, weight: .semibold))
                     .foregroundStyle(palette.subText.opacity(0.6))
             }
-            .padding(.horizontal, 13)
-            .padding(.vertical, 11)
+            .padding(.horizontal, HomeRowMetrics.horizontal)
+            .padding(.vertical, HomeRowMetrics.gap)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)

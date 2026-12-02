@@ -142,7 +142,7 @@ final class TunnelController: ObservableObject {
             if trafficTimer == nil { startTrafficPolling() }
         } else {
             stopTrafficPolling()
-            resetTrafficCounters()
+            clearLocalCounters()
         }
     }
 
@@ -163,7 +163,8 @@ final class TunnelController: ObservableObject {
     }
 
     /// v93：不再显示网速（三栏改成免流 / 计费 / 并发），采样只留累计字节，断开时清零。
-    private func resetTrafficCounters() {
+    /// v94：改名 clearLocalCounters，避免和扩展侧的 resetTraffic() 混淆。
+    private func clearLocalCounters() {
         liveGatewayBytes = 0
         liveDirectBytes = 0
     }
@@ -648,14 +649,14 @@ final class TunnelController: ObservableObject {
     func autoClearOnStart() async {
         ProxyLog.clearFile()
         await resetTraffic()
-        resetTrafficCounters()
+        clearLocalCounters()
     }
 
     /// 「一键清除缓存」：清日志、清计数、删临时导出文件。
     func clearCache() async {
         ProxyLog.clearFile()
         await resetTraffic()
-        resetTrafficCounters()
+        clearLocalCounters()
         currentIP = nil
         currentIPNote = nil
         Self.clearTemporaryFiles()
@@ -718,7 +719,7 @@ final class TunnelController: ObservableObject {
                 cont.resume(throwing: error)
             }
         }
-        resetTrafficCounters()
+        clearLocalCounters()
         await refreshDiagnostics()
     }
 
@@ -1002,6 +1003,8 @@ struct TunnelDiagnostics: Decodable {
     let gatewayProbe: String?
     /// 「云盘直连.apk」里 svpn.json 指的那条出口（220.181.7.1:443）探测结果。
     let apkExitProbe: String?
+    /// v94：当前实际在用网关的 IP（首页「网关」行的副标题用），拿不到时回退首选网关。
+    let activeGatewayHost: String?
     /// 网关并发占用（软上限，超发仍放行）。
     let gatewaySlot: String?
     /// v93：并发的结构化数字，首页三栏直接显示「已用/上限」与超发次数。
@@ -1095,6 +1098,7 @@ struct TunnelDiagnostics: Decodable {
             extProbe: nil,
             gatewayProbe: nil,
             apkExitProbe: nil,
+            activeGatewayHost: nil,
             gatewaySlot: nil,
             gatewaySlotUsed: nil,
             gatewaySlotLimit: nil,
@@ -1198,9 +1202,6 @@ enum ProxyScopePreference {
 private struct TrafficPayload: Decodable {
     let gateway: Int
     let direct: Int
-    let proxyGateway: Int
-    let stackGateway: Int
-    let uptime: Int
 }
 
 /// 导出时按域名归账：合计 / 走网关 / 没走网关 / 连接数 / 最近出口。

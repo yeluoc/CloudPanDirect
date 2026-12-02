@@ -229,6 +229,9 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             "gatewayPathHost": gatewayPolicy?.pathHost ?? "",
             "gatewayServers": gatewayPolicy?.servers.map(\.name) ?? [],
             "activeGateway": proxyServer?.activeGatewayName ?? "",
+            // v94：首页「网关」行要显示当前在用网关的 IP，名字对不上就留空让 App 回退首选网关。
+            "activeGatewayHost": gatewayPolicy?.servers
+                .first(where: { $0.name == proxyServer?.activeGatewayName })?.host ?? "",
             "recentLog": ProxyLog.recentLines(limit: 30),
             "lastError": lastErrorText ?? ""
         ]

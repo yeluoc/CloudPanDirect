@@ -54,8 +54,8 @@ struct ContentView: View {
     @State private var draftSuffixB: String = ProfileStore.load().fraudSuffixB
     @State private var editingKind: ProxyProfileKind = .pan
     @State private var gatewaySaveNote: String?
-    /// v57：启动隧道后自检不通过时的提示。
-    @State private var selfCheckAlert: String?
+    /// v94：自检结论不再弹窗，改成诊断卡里的一行内联提示（只有「隧道没连上」才填）。
+    @State private var selfCheckNote: String?
     /// v92：外观（深色 / 浅色，默认深色），存 UserDefaults，改完立即生效。
     @AppStorage(AppearancePreference.key) private var appearanceRaw = AppearanceMode.dark.rawValue
     /// v90：当前方案的网关策略缓存 —— 避免每次 body 重绘都去读一次 App Group 的 JSON。
@@ -75,9 +75,8 @@ struct ContentView: View {
                     schemePicker
                     SchemeCard(kind: profile.kind,
                                policy: activePolicy,
-                               isActive: controller.isActive,
-                               isBusy: controller.isBusy,
                                preferredGateway: controller.preferredGatewayHost,
+                               ipText: controller.currentIP ?? "读取中…",
                                palette: palette)
                     TrafficTripleCard(gatewayBytes: controller.liveGatewayBytes,
                                       directBytes: controller.liveDirectBytes,
@@ -138,11 +137,6 @@ struct ContentView: View {
                     aboutCard
                     logCard
                 }
-            }
-            .alert("自检结果", isPresented: selfCheckAlertBinding) {
-                Button("知道了", role: .cancel) {}
-            } message: {
-                Text(selfCheckAlert ?? "")
             }
             .onChange(of: controller.errorMessage) { newValue in
                 if let newValue {
@@ -228,8 +222,8 @@ struct ContentView: View {
     private var entriesGroup: some View {
         HomeGroup(palette: palette) {
             HomeRow(icon: "arrow.triangle.branch",
-                    title: "免流出口",
-                    subtitle: "\(primaryGatewayHost) · \(exitCount) 个网关按顺序尝试",
+                    title: "网关",
+                    subtitle: "\(currentGatewayIP) · \(exitCount) 个网关按顺序尝试",
                     palette: palette) { showingExits = true }
             HomeRowDivider(palette: palette)
             HomeRow(icon: "doc.on.doc",
@@ -255,6 +249,12 @@ struct ContentView: View {
     }
 
     private var exitCount: Int { activePolicy?.servers.count ?? 0 }
+
+    /// v94：优先用扩展回报的「当前实际在用网关 IP」，没有就退回首选网关。
+    private var currentGatewayIP: String {
+        if let host = controller.diagnostics?.activeGatewayHost, !host.isEmpty { return host }
+        return primaryGatewayHost
+    }
 
     // MARK: - 顶部
 
@@ -313,26 +313,14 @@ struct ContentView: View {
     /// 底部常驻操作条：状态 + 启停。和方案卡分开，避免同屏两个动作区。
     private var actionBar: some View {
         HStack(spacing: 12) {
-            // v93：当前 IP 挪到底部条左侧，和「隧道已生效」同一行居中。
-            // 值用主文字色（与「隧道已生效」一致），「IP」两个字用次级色（与方案卡上「免流身份」一致）。
+            // v94：IP 挪到方案卡右上角；这里只留状态，开始免流后「隧道已生效」四个字变绿。
             VStack(alignment: .leading, spacing: 2) {
-                Text("IP")
-                    .font(.caption2)
-                    .foregroundStyle(palette.onSchemeSub)
-                Text(controller.currentIP ?? "读取中…")
-                    .font(.system(size: 12.5, weight: .semibold, design: .monospaced))
-                    .foregroundStyle(palette.text)
-                    .lineLimit(1)
-                    .textSelection(.enabled)
-            }
-            .frame(minWidth: 76, alignment: .leading)
-            VStack(alignment: .leading, spacing: 2) {
-                Text(controller.isActive ? "隧道已生效" : "隧道未启动")
+                Text(controller.isActive ? "隧道已生效" : "点右侧按钮开始免流")
                     .font(.callout.weight(.semibold))
-                    .foregroundStyle(palette.text)
+                    .foregroundStyle(controller.isActive ? palette.accent : palette.text)
                 Text(controller.isActive
                      ? "系统代理已采纳 · 接管默认路由"
-                     : "点右侧按钮开始，会先测这套出口的延迟")
+                     : "会先测这套出口的延迟")
                     .font(.caption2)
                     .foregroundStyle(palette.subText)
             }
@@ -486,6 +474,18 @@ struct ContentView: View {
                     .font(.caption2)
                     .foregroundStyle(palette.subText)
                     .textSelection(.enabled)
+                if !text.hasPrefix("系统代理已生效") {
+                    Text(SelfCheckAdvice.text(for: text))
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(palette.warn)
+                        .textSelection(.enabled)
+                }
+            }
+            if let note = selfCheckNote {
+                Text(note)
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(palette.warn)
+                    .textSelection(.enabled)
             }
             if let d = controller.diagnostics {
                 Button {
@@ -584,6 +584,9 @@ struct ContentView: View {
 
     private var aboutCard: some View {
         CardContainer(palette: palette, title: "使用说明") {
+            Text("流量三栏里的数字只算这条隧道真正转发的字节（上下行都算），断开后归零。")
+                .font(.caption2)
+                .foregroundStyle(palette.subText)
             Text("隧道会接管默认路由并下发系统代理，HTTP/HTTPS 全部经本地代理转发：命中规则的走联通网关，没命中的直连；UDP 与非 HTTP 的 TCP 不在代理范围内会被丢掉，这是系统级代理方案的固有代价。若扩展发现网页 SYN 泄漏且代理零连接，会自动回退为不接管路由，保证设备仍能上网。首次使用需在系统设置里允许 VPN 配置。")
                 .font(.caption2)
                 .foregroundStyle(palette.subText)
@@ -710,7 +713,7 @@ struct ContentView: View {
         if await waitForTunnelActive() {
             await runLaunchSelfCheck()
         } else {
-            selfCheckAlert = "隧道一直没连上（系统没报告「已连接」），这次没有自检。\n\n怎么办：①确认当前是联通流量、不是 WiFi；②到「设置 → 通用 → VPN 与设备管理」允许本 App 的 VPN 配置；③断开重开一次；④仍不行就展开「免流出口」点「刷新全部延迟」，换一个延迟低的网关。"
+            selfCheckNote = "隧道一直没连上（系统没报告「已连接」），这次没有自检。怎么办：①确认是联通流量、不是 WiFi；②到「设置 → 通用 → VPN 与设备管理」允许本 App 的 VPN 配置；③断开重开一次；④仍不行就在「网关」里刷新延迟换一个。"
         }
         await controller.fetchCurrentIP()
     }
@@ -781,10 +784,8 @@ struct ContentView: View {
     }
 
     private func runLaunchSelfCheck() async {
+        // v94：启动自检只跑、不弹；结论和处置建议都在「诊断」卡里内联显示。
         await controller.runSelfTest()
-        guard let text = controller.selfTestText else { return }
-        guard !text.hasPrefix("系统代理已生效") else { return }
-        selfCheckAlert = SelfCheckAdvice.text(for: text)
     }
 
     /// 提交 A/B 后缀：写进 profile + 把已存的反诈配置里旧后缀替换掉。
@@ -1096,14 +1097,6 @@ struct ContentView: View {
         )
     }
 
-    private var selfCheckAlertBinding: Binding<Bool> {
-        Binding(
-            get: { selfCheckAlert != nil },
-            set: { newValue in
-                if !newValue { selfCheckAlert = nil }
-            }
-        )
-    }
 }
 
 /// v57：启动隧道后自检不通过时的弹窗文案 —— 先说是什么问题，再说怎么办。

@@ -556,10 +556,11 @@ final class TunnelController: ObservableObject {
     private func gatewayJSONText() -> String {
         guard var policy = effectiveGatewayPolicy() else { return "" }
         if let host = preferredHostForProvider, !host.isEmpty { policy.preferredHost = host }
-        let key = policy.servers.map { "\($0.host):\($0.port)" }.joined(separator: ",")
-            + "|" + (policy.preferredHost ?? "")
-            + "|" + (policy.identityHeaders?.joined(separator: ";") ?? "")
-            + "|" + policy.pathHost
+        // v98（评审 MAJOR）：拆成几步再拼，原来 7 项字符串连加会让类型检查超时。
+        let serversKey = policy.servers.map { "\($0.host):\($0.port)" }.joined(separator: ",")
+        let headersKey = policy.identityHeaders?.joined(separator: ";") ?? ""
+        let key = [serversKey, policy.preferredHost ?? "", headersKey, policy.pathHost]
+            .joined(separator: "|")
         if let cache = gatewayJSONCache, cache.key == key { return cache.text }
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.withoutEscapingSlashes]
@@ -1104,6 +1105,12 @@ struct TunnelDiagnostics: Decodable {
         return name.isEmpty ? "尚未建立隧道" : name
     }
 
+
+    var trafficDirectText: String { TrafficFormat.bytes(trafficDirect ?? 0) }
+    /// v98：`trafficSince` 已随冗余字段一起删掉，这里只留拆分字节（诊断卡「流量细项」那一行要用）。
+    var trafficBreakdownText: String {
+        "代理路径 \(TrafficFormat.bytes(trafficProxyGw ?? 0)) · 用户态栈 \(TrafficFormat.bytes(trafficStackGw ?? 0))"
+    }
 
     var addressModeText: String {
         ProxyAddressMode(rawValue: proxyAddressMode ?? "")?.displayName ?? "未知"

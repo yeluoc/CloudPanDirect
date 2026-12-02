@@ -242,6 +242,20 @@ struct ContentView: View {
         }
     }
 
+    /// 当前方案的网关（优先用户选的，其次策略里的第一条）。
+    private var primaryGatewayHost: String {
+        if let host = controller.preferredGatewayHost, !host.isEmpty { return host }
+        return activePolicy?.servers.first?.host ?? "—"
+    }
+
+    private var exitCount: Int { activePolicy?.servers.count ?? 0 }
+
+    /// v94：优先用扩展回报的「当前实际在用网关 IP」，没有就退回首选网关。
+    private var currentGatewayIP: String {
+        if let host = controller.diagnostics?.activeGatewayHost, !host.isEmpty { return host }
+        return primaryGatewayHost
+    }
+
     // MARK: - 顶部
 
     /// v96：标题只留「直连免流」并居中；「云盘 · 未连接 · 代理 …」那行与右上角状态/外观都删了，

@@ -1,58 +1,77 @@
 import SwiftUI
 
-/// v90：方案卡 —— 首页最上面那张卡。方案名、免流身份、网关数、首选网关都在这一张里，
-/// 取代原来的三条 Toggle 平铺；切换方案用上面的分段控件（同一个 `profile.kind`，行为不变）。
-/// v92：按预览稿把状态挪到右上角（隧道已生效 / 未启动），标题左侧不再堆圆点。
+/// v95：方案卡 —— 把「当前 IP」和「免流 / 计费 / 网关并发」都收进这一张卡。
+///
+/// 按用户要求删掉了「免流身份」那一行和下面的三个标签：身份在 CONNECT 时自动拼，日常看它没意义；
+/// 参数（网关数 / 首选 / 配置名）在「网关」「配置」里都有，不必在首页重复。
+/// 现在卡片就三行：标题（带运行状态点）→ IP → 三栏指标。
 struct SchemeCard: View {
     let kind: ProxyProfileKind
-    let policy: GatewayPolicy?
-    let preferredGateway: String?
-    /// v94：右上角显示当前出口 IP（原来这里是「隧道已生效 / 未启动」，挪到下面底部条）。
+    let isActive: Bool
+    /// 当前出口 IP（右上角挪到第二行，颜色：值用 accent、标签用 onSchemeSub）。
     let ipText: String
+    let gatewayBytes: Int
+    let directBytes: Int
+    let slotUsed: Int
+    let slotLimit: Int
+    let slotOverflow: Int
     let palette: AppPalette
 
-    private var identity: String {
-        guard let policy else { return "未启用免流网关" }
-        return policy.identityText
+    private var title: String {
+        switch kind {
+        case .pan: return "云盘直连"
+        case .fraud: return "反诈直连"
+        case .baidu: return "百度直连"
+        }
     }
 
-    private var gatewayCount: Int { policy?.servers.count ?? 0 }
+    private var slotValue: String {
+        slotLimit > 0 ? "\(slotUsed)/\(slotLimit)" : "—"
+    }
 
-    private var primaryGateway: String {
-        if let preferredGateway, !preferredGateway.isEmpty { return preferredGateway }
-        return policy?.servers.first?.host ?? "—"
+    private var slotColor: Color {
+        if slotOverflow > 0 { return palette.warn }
+        if slotLimit > 0, slotUsed >= slotLimit { return palette.warn }
+        return palette.onSchemeText
+    }
+
+    private var slotFootnote: String {
+        if slotOverflow > 0 { return "超发 \(slotOverflow) 次" }
+        if slotLimit > 0, slotUsed >= slotLimit { return "已打满" }
+        return ""
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack(alignment: .firstTextBaseline, spacing: 10) {
-                Text(kind == .pan ? "云盘直连" : (kind == .fraud ? "反诈直连" : "百度直连"))
+        VStack(alignment: .leading, spacing: 9) {
+            HStack(spacing: 8) {
+                Circle()
+                    .fill(isActive ? palette.accent : palette.onSchemeSub.opacity(0.45))
+                    .frame(width: 8, height: 8)
+                Text(title)
                     .font(.system(size: 17, weight: .bold))
                     .foregroundStyle(palette.onSchemeText)
                 Spacer(minLength: 6)
-                VStack(alignment: .trailing, spacing: 2) {
-                    Text("IP")
-                        .font(.system(size: 10.5))
-                        .foregroundStyle(palette.onSchemeSub)
-                    Text(ipText)
-                        .font(.system(size: 12.5, weight: .semibold, design: .monospaced))
-                        .foregroundStyle(palette.accent)
-                        .lineLimit(1)
-                        .minimumScaleFactor(0.7)
-                        .textSelection(.enabled)
-                }
             }
 
-            Text("免流身份 \(identity)")
-                .font(.system(size: 13, design: .monospaced))
-                .foregroundStyle(palette.onSchemeSub)
-                .lineLimit(2)
-                .minimumScaleFactor(0.72)
+            HStack(alignment: .firstTextBaseline, spacing: 6) {
+                Text("IP")
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(palette.onSchemeSub)
+                Text(ipText)
+                    .font(.system(size: 13, weight: .semibold, design: .monospaced))
+                    .foregroundStyle(palette.accent)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.7)
+                    .textSelection(.enabled)
+                Spacer(minLength: 0)
+            }
 
-            HStack(spacing: 6) {
-                chip("\(gatewayCount) 个网关")
-                chip("首选 \(primaryGateway)")
-                chip(kind.configFileName)
+            HStack(alignment: .top, spacing: 0) {
+                metric("免流", TrafficFormat.bytes(gatewayBytes), palette.accent, "")
+                metricDivider
+                metric("计费", TrafficFormat.bytes(directBytes), palette.warn, "")
+                metricDivider
+                metric("网关并发", slotValue, slotColor, slotFootnote)
             }
         }
         .padding(15)
@@ -70,87 +89,31 @@ struct SchemeCard: View {
         )
     }
 
-    private func chip(_ text: String) -> some View {
-        Text(text)
-            .font(.system(size: 10.5, weight: .medium))
-            .foregroundStyle(palette.onSchemeSub)
-            .padding(.horizontal, 8)
-            .padding(.vertical, 4)
-            .background(Capsule().fill(palette.onSchemeSub.opacity(0.12)))
-            .lineLimit(1)
-    }
-}
-
-/// v93：流量三栏 —— 免流 / 计费 / 网关并发。
-///
-/// 按用户要求换掉了「实时网速」：网速每天都是 0，看不看也没用；改成并发占用更有价值 ——
-/// 打满或超发就标黄，第三栏下面再补一行「超发 N 次」，一眼能看出网关是不是在排队。
-struct TrafficTripleCard: View {
-    let gatewayBytes: Int
-    let directBytes: Int
-    let slotUsed: Int
-    let slotLimit: Int
-    let slotOverflow: Int
-    let palette: AppPalette
-
-    private var slotColor: Color {
-        if slotOverflow > 0 { return palette.warn }
-        if slotLimit > 0, slotUsed >= slotLimit { return palette.warn }
-        return palette.text
-    }
-
-    private var slotValue: String {
-        slotLimit > 0 ? "\(slotUsed)/\(slotLimit)" : "—"
-    }
-
-    private var slotFootnote: String? {
-        if slotOverflow > 0 { return "超发 \(slotOverflow) 次" }
-        if slotLimit > 0, slotUsed >= slotLimit { return "已打满" }
-        return nil
-    }
-
-    var body: some View {
-        HStack(alignment: .top, spacing: 0) {
-            cell("免流", TrafficFormat.bytes(gatewayBytes), palette.accent, nil)
-            divider
-            cell("计费", TrafficFormat.bytes(directBytes), palette.warn, nil)
-            divider
-            cell("网关并发", slotValue, slotColor, slotFootnote)
-        }
-        .padding(.vertical, 13)
-        .background(
-            RoundedRectangle(cornerRadius: 20, style: .continuous).fill(palette.card)
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: 20, style: .continuous).stroke(palette.stroke, lineWidth: 1)
-        )
-        .accessibilityElement(children: .contain)
-    }
-
-    private func cell(_ title: String, _ value: String, _ color: Color, _ footnote: String?) -> some View {
-        VStack(alignment: .leading, spacing: 5) {
+    private func metric(_ title: String, _ value: String, _ color: Color, _ footnote: String) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
             Text(title)
                 .font(.system(size: 10.5))
-                .foregroundStyle(palette.subText)
+                .foregroundStyle(palette.onSchemeSub)
             Text(value)
-                .font(.system(size: 19, weight: .bold, design: .rounded))
+                .font(.system(size: 18, weight: .bold, design: .rounded))
                 .foregroundStyle(color)
                 .lineLimit(1)
                 .minimumScaleFactor(0.62)
-            // v94：脚注行永远占位，超发时才显示文字，三列高度才不会跳。
-            Text(footnote ?? " ")
+            // 固定高度占位：有没有「超发 N 次」都不改变卡片高度。
+            Text(footnote)
                 .font(.system(size: 9.5, weight: .medium))
                 .foregroundStyle(palette.warn)
                 .lineLimit(1)
-                .opacity(footnote == nil ? 0 : 1)
+                .frame(height: 12, alignment: .leading)
+                .opacity(footnote.isEmpty ? 0 : 1)
         }
-        .padding(.horizontal, 14)
+        .padding(.horizontal, 12)
         .frame(maxWidth: .infinity, alignment: .leading)
     }
 
-    private var divider: some View {
+    private var metricDivider: some View {
         Rectangle()
-            .fill(palette.stroke)
+            .fill(palette.onSchemeSub.opacity(0.25))
             .frame(width: 1)
             .padding(.vertical, 2)
     }
@@ -182,7 +145,10 @@ struct HomeGroup<Content: View>: View {
 enum HomeRowMetrics {
     static let horizontal: CGFloat = 13
     static let icon: CGFloat = 28
+    /// 图标与文字之间。
     static let gap: CGFloat = 11
+    /// 行上下内边距。
+    static let vertical: CGFloat = 11
     /// 文字左边缘 = 左右内边距 + 图标 + 间距。
     static var textInset: CGFloat { horizontal + icon + gap }
 }
@@ -237,7 +203,7 @@ struct HomeRow: View {
                     .foregroundStyle(palette.subText.opacity(0.6))
             }
             .padding(.horizontal, HomeRowMetrics.horizontal)
-            .padding(.vertical, HomeRowMetrics.gap)
+            .padding(.vertical, HomeRowMetrics.vertical)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)

@@ -67,12 +67,16 @@ public final class LocalProxyServer {
     private(set) var connectionCount = 0
     /// 已成功绑定的监听地址。
     private(set) var boundHosts: [String] = []
-    /// 最近一次握手成功的网关名。
+    /// 最近一次握手成功的网关名 / 网关 IP（v95：IP 单独记，同名网关也不会对错）。
     private(set) var activeGatewayName = ""
+    private(set) var activeGatewayHost = ""
 
     /// 启动预热/诊断也能点亮「当前网关」。
-    public func markActiveGateway(_ name: String) {
-        queue.async { [weak self] in self?.activeGatewayName = name }
+    public func markActiveGateway(_ name: String, host: String = "") {
+        queue.async { [weak self] in
+            self?.activeGatewayName = name
+            if !host.isEmpty { self?.activeGatewayHost = host }
+        }
     }
 
     public init(config: ProxyConfig, gateway: GatewayPolicy? = nil, gatewayForAll: Bool = false,
@@ -192,9 +196,10 @@ public final class LocalProxyServer {
             onClose: { [weak self] id in
                 self?.queue.async { self?.sessions.removeValue(forKey: id) }
             },
-            onGatewaySuccess: { [weak self] name in
+            onGatewaySuccess: { [weak self] name, host in
                 self?.queue.async {
                     self?.activeGatewayName = name
+                    self?.activeGatewayHost = host
                     self?.gatewaySuccessCount += 1
                     self?.lastGatewayOKAt = Date()
                 }
@@ -302,7 +307,7 @@ final class ProxySession {
     private let gateway: GatewayPolicy?
     private let selector: GatewaySelector?
     private let onClose: (UUID) -> Void
-    private let onGatewaySuccess: (String) -> Void
+    private let onGatewaySuccess: (String, String) -> Void
     private let onGatewayFailure: () -> Void
     /// 代理范围=全部网页流量时，任何 CONNECT 都交给网关。
     private let gatewayForAll: Bool
@@ -372,7 +377,7 @@ final class ProxySession {
          gatewayForAll: Bool,
          selector: GatewaySelector?,
          onClose: @escaping (UUID) -> Void,
-         onGatewaySuccess: @escaping (String) -> Void,
+         onGatewaySuccess: @escaping (String, String) -> Void,
          onGatewayFailure: @escaping () -> Void,
          allowlistKind: ProxyProfileKind = .pan) {
         self.client = client
@@ -689,7 +694,7 @@ final class ProxySession {
                 let status = GatewayHandshake.statusCode(in: reply)
                 if status == 200 {
                     self.selector?.markGood(endpoint)
-                    self.onGatewaySuccess(endpoint.name)
+                    self.onGatewaySuccess(endpoint.name, endpoint.host)
                     ProxyLog.info("网关 \(endpoint.name) 隧道建立成功")
                     self.logTraffic(exit: "网关 \(endpoint.name)")
                     self.finishGatewayTunnel(consumedBytes: length)

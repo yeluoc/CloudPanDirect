@@ -89,7 +89,14 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         // v88：记住当前方案——直连名单按方案分三份，代理路径与用户态栈都要读对那一份。
         let profile = ProfileStore.load()
         allowlistKind = profile.kind
-        gatewayPolicy = gatewayEnabledFromProvider ? ConfigStore.loadGateway(profile) : nil
+        // v95：App Group 写不进去时，网关列表与「本次要用哪条出口」都由 App 随 providerConfiguration 下发。
+        gatewayPolicy = gatewayEnabledFromProvider
+            ? (inlineGatewayPolicy(profile) ?? ConfigStore.loadGateway(profile))
+            : nil
+        if var policy = gatewayPolicy, let host = preferredGatewayHostFromProvider, !host.isEmpty {
+            policy.preferredHost = host
+            gatewayPolicy = policy
+        }
         if let gatewayPolicy {
             ProxyLog.info("免流出口：\(gatewayPolicy.name)（\(gatewayPolicy.servers.count) 个网关，免流身份 \(gatewayPolicy.identityText)）")
         } else {
@@ -229,9 +236,8 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             "gatewayPathHost": gatewayPolicy?.pathHost ?? "",
             "gatewayServers": gatewayPolicy?.servers.map(\.name) ?? [],
             "activeGateway": proxyServer?.activeGatewayName ?? "",
-            // v94：首页「网关」行要显示当前在用网关的 IP，名字对不上就留空让 App 回退首选网关。
-            "activeGatewayHost": gatewayPolicy?.servers
-                .first(where: { $0.name == proxyServer?.activeGatewayName })?.host ?? "",
+            // v95：IP 直接来自握手成功的那条，不再按名字反查（同名网关会对错）。
+            "activeGatewayHost": proxyServer?.activeGatewayHost ?? "",
             "recentLog": ProxyLog.recentLines(limit: 30),
             "lastError": lastErrorText ?? ""
         ]
@@ -256,7 +262,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             finished = true
             connection.cancel()
             ProxyLog.info("网关预热 \(endpoint.name)：\(note)")
-            if ok { self.proxyServer?.markActiveGateway(endpoint.name) }
+            if ok { self.proxyServer?.markActiveGateway(endpoint.name, host: endpoint.host) }
         }
 
         queue.asyncAfter(deadline: .now() + 8) { finish(false, "8 秒无响应") }
@@ -377,6 +383,29 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
 
     /// 是否启用免流网关，由 App 写进 providerConfiguration，默认开。
     /// v80：providerConfiguration 里内联的配置 JSON。
+    private var preferredGatewayHostFromProvider: String? {
+        (protocolConfiguration as? NETunnelProviderProtocol)?
+            .providerConfiguration?[TunnelConstants.preferredGatewayHostKey] as? String
+    }
+
+    /// v95：网关策略随 providerConfiguration 内联下发，App Group 不可用时也能用用户改过的网关。
+    private func inlineGatewayPolicy(_ profile: ProxyProfile) -> GatewayPolicy? {
+        guard let dictionary = (protocolConfiguration as? NETunnelProviderProtocol)?.providerConfiguration,
+              let text = dictionary[TunnelConstants.gatewayTextKey] as? String,
+              let data = text.data(using: .utf8),
+              var policy = try? JSONDecoder().decode(GatewayPolicy.self, from: data),
+              !policy.servers.isEmpty else { return nil }
+        // 名称 / 后缀 / del_host 一律以当前方案为准，避免旧文件串味。
+        let template = profile.defaultPolicy
+        policy.pathHost = template.pathHost
+        policy.name = template.name
+        policy.note = template.note
+        policy.suffixHosts = template.suffixHosts
+        policy.delHost = template.delHost
+        ProxyLog.info("网关来源：App 下发（内联，\(policy.servers.count) 条）")
+        return policy
+    }
+
     private func inlineConfig() -> ProxyConfig? {
         guard let dictionary = (protocolConfiguration as? NETunnelProviderProtocol)?.providerConfiguration,
               let text = dictionary[TunnelConstants.configTextKey] as? String,

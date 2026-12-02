@@ -32,6 +32,10 @@ public enum TunnelConstants {
     public static let configTextKey = "configText"
     /// v84：每条网关的并发上限（App Group UserDefaults）。总容量 = 该值 × 网关数，扩展侧 2 秒刷新。
     public static let gatewaySlotsKey = "gateway.slotsPerHost"
+    /// v95：网关策略 JSON 全文。App Group 写不进去时（自签 / 巨魔），改过的网关与选中出口靠它下发。
+    public static let gatewayTextKey = "gatewayText"
+    /// v95：本次要用哪条网关（host）。开始免流前测完延迟挑最低的那条，直接下发，不依赖落盘。
+    public static let preferredGatewayHostKey = "preferredGatewayHost"
 }
 
 /// v84：每条网关的并发上限。总容量 = 该值 × 网关数；改完扩展侧 2 秒内跟随，不用重连隧道。

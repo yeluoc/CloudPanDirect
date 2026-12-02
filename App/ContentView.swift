@@ -74,16 +74,14 @@ struct ContentView: View {
                     header
                     schemePicker
                     SchemeCard(kind: profile.kind,
-                               policy: activePolicy,
-                               preferredGateway: controller.preferredGatewayHost,
+                               isActive: controller.isActive,
                                ipText: controller.currentIP ?? "读取中…",
+                               gatewayBytes: controller.liveGatewayBytes,
+                               directBytes: controller.liveDirectBytes,
+                               slotUsed: controller.diagnostics?.gatewaySlotUsed ?? 0,
+                               slotLimit: controller.diagnostics?.gatewaySlotLimit ?? 0,
+                               slotOverflow: controller.diagnostics?.gatewaySlotOverflow ?? 0,
                                palette: palette)
-                    TrafficTripleCard(gatewayBytes: controller.liveGatewayBytes,
-                                      directBytes: controller.liveDirectBytes,
-                                      slotUsed: controller.diagnostics?.gatewaySlotUsed ?? 0,
-                                      slotLimit: controller.diagnostics?.gatewaySlotLimit ?? 0,
-                                      slotOverflow: controller.diagnostics?.gatewaySlotOverflow ?? 0,
-                                      palette: palette)
                     routingGroup
                     entriesGroup
                 }
@@ -238,7 +236,7 @@ struct ContentView: View {
             HomeRowDivider(palette: palette)
             HomeRow(icon: "waveform.path.ecg",
                     title: "诊断",
-                    subtitle: "自检 · 计数 · 导出日志",
+                    subtitle: selfCheckStateText,
                     palette: palette) { showingDiagnostics = true }
         }
     }
@@ -718,7 +716,8 @@ struct ContentView: View {
         await controller.fetchCurrentIP()
     }
 
-    /// v59：开隧道前先跑一遍这套方案的「刷新全部延迟」，把最低延迟的网关设为优先。
+    /// v59：开隧道前先把这套方案的网关全部测一遍，挑延迟最低的那条用。
+    /// v95：选中的出口同时随 providerConfiguration 下发，App Group 写不进去也照样生效。
     private func pickFastestGateway(_ kind: ProxyProfileKind) async {
         let rows = gatewayRows(kind)
         let endpoints = rows.compactMap { $0.endpoint }
@@ -738,10 +737,10 @@ struct ContentView: View {
             }
             .min(by: { $0.ms < $1.ms })
         if let best, let endpoint = best.row.endpoint {
-            if let error = controller.setPreferredGateway(endpoint, for: profile) {
-                gatewaySaveNote = "最快是 \(best.row.host)（\(best.ms)ms），但写盘失败：\(error)"
+            if let error = controller.setPreferredGateway(endpoint, for: profileOf(kind)) {
+                gatewaySaveNote = "最快是 \(best.row.host)（\(best.ms)ms），写入失败：\(error)"
             } else {
-                gatewaySaveNote = "已选最快网关 \(best.row.host)（\(best.ms)ms），开始打开隧道…"
+                gatewaySaveNote = "已按最快网关 \(best.row.host)（\(best.ms)ms）开始 · \(controller.gatewayPersistNote)"
             }
         } else {
             gatewaySaveNote = "这套出口这次都没测通（或全超时），按原来的网关开隧道…"
@@ -873,7 +872,7 @@ struct ContentView: View {
     }
 
     private func gatewayLatencyText(_ kind: ProxyProfileKind, _ row: GatewayRow) -> String {
-        let star = (kind == profile.kind && controller.preferredGatewayHost == row.host) ? "★ " : ""
+        let star = isCurrentGateway(kind, row) ? "★ " : ""
         guard let value = controller.gatewayLatency[row.host] else { return star + "延迟 未测" }
         switch value {
         case -1: return star + "延迟 测中…"
@@ -905,7 +904,7 @@ struct ContentView: View {
         if let error = controller.saveGatewayServers(servers, for: profileOf(kind)) {
             gatewaySaveNote = error
         } else {
-            gatewaySaveNote = "已保存 \(servers.count) 个\(shortName(kind))网关，重连隧道后生效"
+            gatewaySaveNote = "已保存 \(servers.count) 个\(shortName(kind))网关 · \(controller.gatewayPersistNote)"
             refreshRules()
         }
     }
@@ -927,7 +926,7 @@ struct ContentView: View {
                 }
                 .buttonStyle(.plain)
                 if isExpanded.wrappedValue {
-                    Button("刷新全部延迟") {
+                    Button("刷新本卡延迟") {
                         Task {
                             await controller.measureAllGateways(rows.wrappedValue.compactMap { $0.endpoint }, kind: kind)
                             rows.wrappedValue = sortedRowsByLatency(rows.wrappedValue)
@@ -962,18 +961,34 @@ struct ContentView: View {
                             .font(.system(.caption2, design: .monospaced))
                             .keyboardType(.numberPad)
                             .frame(width: 48)
-                        // v58：正在使用的网关，在「端口」与「删除」之间点一个绿点。
+                        // v95：网关探测到 403 就给个红标，一眼看出这条出口被网关拒了。
+                        if controller.gatewayStatus[row.host] == 403 {
+                            Text("403")
+                                .font(.system(size: 9, weight: .bold))
+                                .foregroundStyle(.white)
+                                .padding(.horizontal, 4)
+                                .padding(.vertical, 1)
+                                .background(Capsule().fill(Color.red.opacity(0.85)))
+                        }
+                        // v58：正在使用的网关点一个绿点（v95 改按扩展回报的实际出口判断）。
                         Circle()
                             .fill(isCurrentGateway(kind, row) ? Color.green : Color.clear)
-                            .frame(width: 8, height: 8)
+                            .frame(width: 9, height: 9)
+                            .overlay(
+                                Circle().stroke(Color.secondary.opacity(0.35), lineWidth: 0.5)
+                            )
                             .padding(.horizontal, 2)
                         Button {
                             removeGateway(kind, row)
                         } label: {
                             Image(systemName: "trash")
+                                .font(.system(size: 13))
+                                .frame(width: 22, height: 22)
+                                .contentShape(Rectangle())
                         }
                         .buttonStyle(.borderless)
                         .foregroundStyle(.red)
+                        .accessibilityLabel("删除网关 \(row.host)")
                     }
                     HStack(spacing: 12) {
                         Text(gatewayLatencyText(kind, row))
@@ -1053,10 +1068,21 @@ struct ContentView: View {
     /// v57：这一行网关是不是当前正在用的（当前方案 + 优先网关一致）。
     private func isCurrentGateway(_ kind: ProxyProfileKind, _ row: GatewayRow) -> Bool {
         guard kind == profile.kind else { return false }
+        let active = controller.diagnostics?.activeGatewayHost ?? ""
+        if !active.isEmpty { return active == row.host }
         return controller.preferredGatewayHost == row.host
     }
 
-    /// v57：点「刷新全部延迟」后按延迟从小到大排（测中/不通/未测排在后面）。
+    /// 自检状态：不弹窗了，就用「诊断」这一行把结论带出来。
+    private var selfCheckStateText: String {
+        if let text = controller.selfTestText, !text.hasPrefix("系统代理已生效") {
+            return "自检未通过 · 点开看原因"
+        }
+        if selfCheckNote != nil { return "自检没跑 · 隧道没连上" }
+        return "自检 · 计数 · 导出日志"
+    }
+
+    /// v57：点「刷新本卡延迟」后按延迟从小到大排（测中/不通/未测排在后面）。
     private func sortedRowsByLatency(_ rows: [GatewayRow]) -> [GatewayRow] {
         func rank(_ host: String) -> Int {
             guard let value = controller.gatewayLatency[host] else { return 99_000 }

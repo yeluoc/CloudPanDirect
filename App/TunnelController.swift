@@ -39,6 +39,12 @@ final class TunnelController: ObservableObject {
 
     private var manager: NETunnelProviderManager?
     private var statusObserver: NSObjectProtocol?
+    /// v95：本次要用的出口（测完延迟挑最低那条），随 providerConfiguration 下发，不依赖落盘。
+    private var pendingGatewayHost: String?
+    /// v95：App Group 写不进去时（自签 / 巨魔）的内存兜底，本次运行照常生效。
+    private var memoryGateway: [ProxyProfileKind: GatewayPolicy] = [:]
+    /// v95：每条网关最近一次探测的 HTTP 状态码（403 这类），网关列表里显示标记。
+    @Published private(set) var gatewayStatus: [String: Int] = [:]
     /// v92：同一时刻只跑一个「读配置 / 建配置」任务。原来 init 的 refresh 和用户点「开始」
     /// 可能并发进 loadOrCreateManager，两边都判「没有」，于是各建一条 —— 系统设置里就出现两个 VPN 配置。
     private var managerTask: Task<NETunnelProviderManager, Error>?
@@ -226,6 +232,9 @@ final class TunnelController: ObservableObject {
             TunnelConstants.providerConfigKey: TunnelConstants.configFileName,
             // v80：配置全文一起带进去。正常签名环境扩展仍读 App Group，读不到才用这份。
             TunnelConstants.configTextKey: ConfigStore.rawJSON(),
+            // v95：网关列表和本次选中的出口一起下发 —— App Group 不可写时，改网关 / 选最快出口仍然生效。
+            TunnelConstants.gatewayTextKey: gatewayJSONText(),
+            TunnelConstants.preferredGatewayHostKey: preferredHostForProvider ?? "",
             TunnelConstants.proxyScopeKey: scope.rawValue,
             TunnelConstants.proxyAddressModeKey: proxyAddressMode.rawValue,
             TunnelConstants.gatewayEnabledKey: gatewayEnabled,
@@ -441,20 +450,18 @@ final class TunnelController: ObservableObject {
     /// 返回 nil 表示保存成功，否则是给人看的错误文案。
     func saveGatewayServers(_ servers: [GatewayEndpoint], for profile: ProxyProfile = ProfileStore.load()) -> String? {
         guard !servers.isEmpty else { return "至少要留一个网关" }
-        var policy = ConfigStore.loadGateway(profile) ?? profile.defaultPolicy
+        var policy = effectiveGatewayPolicy(profile) ?? profile.defaultPolicy
         policy.servers = servers
         return writeGatewayPolicy(policy, for: profile)
     }
 
     /// 把某个网关设成优先：写进 `cloudpan-direct.json` 的 `preferredHost`，隧道下次启动按它排第一。
     func setPreferredGateway(_ endpoint: GatewayEndpoint, for profile: ProxyProfile = ProfileStore.load()) -> String? {
-        var policy = ConfigStore.loadGateway(profile) ?? profile.defaultPolicy
+        var policy = effectiveGatewayPolicy(profile) ?? profile.defaultPolicy
         policy.preferredHost = endpoint.host
-        guard let error = writeGatewayPolicy(policy, for: profile) else {
-            if ProfileStore.load().kind == profile.kind { preferredGatewayHost = endpoint.host }
-            return nil
-        }
-        return error
+        pendingGatewayHost = endpoint.host
+        if ProfileStore.load().kind == profile.kind { preferredGatewayHost = endpoint.host }
+        return writeGatewayPolicy(policy, for: profile)
     }
 
     /// 改了反诈白名单后缀后，把已存的反诈配置里的旧后缀一起换掉（配置里跟着体现）。
@@ -494,6 +501,11 @@ final class TunnelController: ObservableObject {
         let result = await probe(endpoint: endpoint, pathHost: policy.pathHost, port: port,
                                  delHost: policy.delHost, identityHeaders: policy.identityHeaders)
         gatewayLatency[trimmed] = result.reachable ? result.milliseconds : -2
+        if let status = result.status {
+            gatewayStatus[trimmed] = status
+        } else {
+            gatewayStatus.removeValue(forKey: trimmed)
+        }
     }
 
     /// 列表里的网关依次测一遍（串行，免得并发抢同一条蜂窝链路把数字测飘）。
@@ -504,13 +516,45 @@ final class TunnelController: ObservableObject {
     }
 
     private func writeGatewayPolicy(_ policy: GatewayPolicy, for profile: ProxyProfile) -> String? {
-        guard ConfigStore.containerURL() != nil else { return "App Group 不可用，网关配置写不进去" }
+        // v95：先记进内存，本次运行一定能用上；App Group 可写再落盘。
+        memoryGateway[profile.kind] = policy
+        guard ConfigStore.containerURL() != nil else { return nil }
         return ConfigStore.saveGateway(policy, for: profile) ? nil : "写入失败：磁盘不可写"
+    }
+
+    /// v95：保存网关后给界面的提示 —— App Group 不可写时要说清楚「只是本次生效」。
+    var gatewayPersistNote: String {
+        appGroupAvailable
+            ? "已保存，扩展下次启动直接读 App Group"
+            : "已生效（App Group 不可用，本次运行有效）"
+    }
+
+    /// v95：当前应生效的网关策略（内存优先，其次 App Group，最后内置预设）。
+    func effectiveGatewayPolicy(_ profile: ProxyProfile = ProfileStore.load()) -> GatewayPolicy? {
+        memoryGateway[profile.kind] ?? ConfigStore.loadGateway(profile)
+    }
+
+    /// v95：本次下发给扩展的出口：用户刚选的 > 策略里存的。
+    private var preferredHostForProvider: String? {
+        if let pending = pendingGatewayHost, !pending.isEmpty { return pending }
+        return effectiveGatewayPolicy()?.preferredHost
+    }
+
+    /// v95：把生效的网关策略编码成 JSON 下发；编码失败就回空串，扩展退回 App Group。
+    private func gatewayJSONText() -> String {
+        guard var policy = effectiveGatewayPolicy() else { return "" }
+        if let host = preferredHostForProvider, !host.isEmpty { policy.preferredHost = host }
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.withoutEscapingSlashes]
+        guard let data = try? encoder.encode(policy),
+              let text = String(data: data, encoding: .utf8) else { return "" }
+        return text
     }
 
     /// 切换方案后刷新「优先网关」显示（网关列表由界面自己重读）。
     func reloadGatewayPolicy() {
-        preferredGatewayHost = ConfigStore.loadGateway()?.preferredHost
+        pendingGatewayHost = nil
+        preferredGatewayHost = effectiveGatewayPolicy()?.preferredHost
     }
 
     /// App Group 是否可用：免费 Apple ID 自签时这一项通常是「否」，

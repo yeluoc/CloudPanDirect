@@ -184,7 +184,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         let sinceFormatter = DateFormatter()
         sinceFormatter.dateFormat = "HH:mm:ss"
         let sinceText = sinceFormatter.string(from: traffic.startedAt)
-        let slot = proxyServer?.snapshot()
+        let slot = GatewaySlot.shared.snapshot()
         let payload: [String: Any] = [
             "running": true,
             "listenHost": proxyAddressInUse,
@@ -201,9 +201,9 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             "gatewayProbe": gatewayProbeText,
             "apkExitProbe": apkExitProbeText,
             "gatewaySlot": proxyServer?.gatewaySlotText ?? "未就绪",
-            "gatewaySlotUsed": slot?.count ?? 0,
-            "gatewaySlotLimit": slot?.capacity ?? 0,
-            "gatewaySlotOverflow": slot?.oversubscribed ?? 0,
+            "gatewaySlotUsed": slot.count,
+            "gatewaySlotLimit": slot.capacity,
+            "gatewaySlotOverflow": slot.oversubscribed,
             "gatewayExits": proxyServer?.gatewayExitsText ?? "未就绪",
             "webSynLeaked": webSynCount,
             "udpPackets": udpPacketCount,

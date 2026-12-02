@@ -19,7 +19,6 @@ struct ContentView: View {
     @State private var showingTrafficLog = false
     /// v45：各分区默认收起。
     @State private var showingRules = false
-    @State private var showingScope = false
     @State private var showingExtLog = false
     /// v57：运行诊断整段（App Group → 隧道内 IP 包）折叠，默认收起。
     @State private var showingDiagDetail = false
@@ -65,418 +64,46 @@ struct ContentView: View {
 
     var body: some View {
         NavigationStack {
-            List {
-                Section {
-                    if showingTrafficLog {
-                        HStack(spacing: 18) {
-                            Spacer()
-                            Button("刷新") { refreshTrafficLog() }
-                                .font(.caption)
-                                .buttonStyle(.borderless)
-                            Button("清空") {
-                                ProxyLog.clearFile()
-                                controller.refreshSystemProxy()
-                                refreshTrafficLog()
-                            }
-                            .font(.caption)
-                            .buttonStyle(.borderless)
-                            Spacer()
-                        }
-                        .frame(maxWidth: .infinity)
-                        .listRowSeparator(.hidden)
-                        if trafficLines.isEmpty {
-                            Text(controller.scope == .all
-                                 ? "全局代理已开启，但还没有流量经过。用 Safari 随便开个网页，这里会逐条出现：哪个站点 → 走了哪个网关、花了多少毫秒。"
-                                 : "当前是「仅规则域名」模式，只有命中规则的连接会进代理。打开下面「接管全部网页流量」，整机流量才会逐条记在这里。")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                        } else {
-                            ForEach(trafficLines, id: \.self) { line in
-                                Text(line)
-                                    .font(.caption.monospaced())
-                                    .textSelection(.enabled)
-                            }
-                        }
-                    }
-                } header: {
-                    HStack(spacing: 6) {
-                        Text(controller.scope == .all ? "全局代理日志（最近 15 条）" : "代理日志（最近 15 条）")
-                        Spacer()
-                        Button {
-                            showingTrafficLog.toggle()
-                        } label: {
-                            Image(systemName: showingTrafficLog ? "chevron.down" : "chevron.right")
-                                .font(.caption2)
-                                .foregroundStyle(.secondary)
-                        }
-                        .buttonStyle(.borderless)
-                    }
-                }
-                Section {
-                    Picker("方案", selection: Binding(get: { profile.kind }, set: { selectScheme($0) })) {
-                        Text("云盘").tag(ProxyProfileKind.pan)
-                        Text("反诈").tag(ProxyProfileKind.fraud)
-                        Text("百度").tag(ProxyProfileKind.baidu)
-                    }
-                    .pickerStyle(.segmented)
-
+            ScrollView {
+                VStack(alignment: .leading, spacing: 14) {
+                    header
+                    schemePicker
                     SchemeCard(kind: profile.kind,
                                policy: activePolicy,
                                isActive: controller.isActive,
                                isBusy: controller.isBusy,
                                preferredGateway: controller.preferredGatewayHost,
-                               palette: palette) { toggleScheme() }
-
+                               palette: palette)
                     TrafficRingCard(gatewayRate: controller.gatewayRateNow,
                                     directRate: controller.directRateNow,
                                     gatewayBytes: controller.liveGatewayBytes,
                                     directBytes: controller.liveDirectBytes,
                                     series: controller.trafficSeries,
                                     palette: palette)
+                    HStack(spacing: 10) {
+                        InfoTile(title: "生效规则", value: "\(ruleLines.count) 条",
+                                 hint: shortName(profile.kind) + "方案专用", palette: palette)
+                        InfoTile(title: "域名直连名单", value: "\(DirectAllowlist.domains(for: profile.kind).count) 条",
+                                 hint: "三份独立，可自动收录", palette: palette)
+                    }
+                    rulesCard
+                    exitsCard
+                    configCard
+                    advancedCard
+                    trafficCard
+                    diagnosticsCard
+                    aboutCard
+                    logCard
                 }
-                .listRowBackground(Color.clear)
-
-                DisclosureGroup(isExpanded: $showingRules) {
-                    ForEach(ruleLines, id: \.self) { line in
-                        Text(line)
-                            .font(.callout)
-                            .textSelection(.enabled)
-                    }
-                } label: {
-                    Text("生效规则（\(ruleLines.count) 条）")
-                }
-                .onChange(of: showingRules) { expanded in
-                    if expanded { refreshRules() }
-                }
-                .onChange(of: profile.kind) { _ in refreshRules() }
-                .onAppear { refreshRules() }
-
-                Section("外观") {
-                    AppearancePicker(mode: Binding(get: { appearance }, set: { appearanceRaw = $0.rawValue }))
-                    Text("深色/浅色只影响界面配色，隧道与免流行为完全不变。选「跟随系统」就跟着 iOS 的深色模式走。")
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                }
-
-                Section("配置") {
-                    Button {
-                        editingKind = .pan
-                        showingEditor = true
-                    } label: {
-                        HStack {
-                            Text("编辑云盘配置（svpn.json）")
-                            Spacer()
-                            if controller.isActive && profile.kind == .pan {
-                                Image(systemName: "checkmark.circle.fill")
-                                    .foregroundStyle(.green)
-                            }
-                        }
-                    }
-                    Button {
-                        editingKind = .fraud
-                        showingEditor = true
-                    } label: {
-                        HStack {
-                            Text("编辑反诈配置（fraud-svpn.json）")
-                            Spacer()
-                            if controller.isActive && profile.kind == .fraud {
-                                Image(systemName: "checkmark.circle.fill")
-                                    .foregroundStyle(.green)
-                            }
-                        }
-                    }
-                    Button {
-                        editingKind = .baidu
-                        showingEditor = true
-                    } label: {
-                        HStack {
-                            Text("编辑百度配置（baidu-svpn.json）")
-                            Spacer()
-                            if controller.isActive && profile.kind == .baidu {
-                                Image(systemName: "checkmark.circle.fill")
-                                    .foregroundStyle(.green)
-                            }
-                        }
-                    }
-                    Button("当前使用的配置") {
-                        showingPreset = true
-                    }
-                    Button("域名直连名单") {
-                        showingDirectAllowlist = true
-                    }
-                    // v67：QUIC 在隧道里只能直连转发（免不了流、还常卡）。丢掉 UDP 443，App 退回 TCP 走网关。
-                    Toggle(isOn: $dropQUIC) {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("隧道内丢弃 QUIC（UDP 443）")
-                            Text("丢掉 QUIC 后 App 会退回 TCP、走网关，视频更容易播且照样免流；语音/视频通话这类实时业务可能受影响。")
-                                .font(.caption2)
-                                .foregroundStyle(.secondary)
-                        }
-                    }
-                    .font(.callout)
-                    // v84：网关并发上限可调。诊断里「超发 N 次」就是排队次数，调大能直接减少排队。
-                    Stepper(value: $gatewaySlotsPerHost,
-                            in: GatewaySlotPreference.minimum...GatewaySlotPreference.maximum,
-                            step: 2) {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("每条网关并发 \(gatewaySlotsPerHost) 条（总容量 \(gatewaySlotsPerHost * max(1, controller.diagnostics?.gatewayServers?.count ?? 1))）")
-                                .font(.callout)
-                            Text("上限打满后多出来的连接只能排队等槽位，表现为握手变慢。改完 2 秒内生效，不用重连。")
-                                .font(.caption2)
-                                .foregroundStyle(.secondary)
-                        }
-                    }
-                }
-
-                Section("本次流量") {
-                    HStack(spacing: 14) {
-                        Text("当前免流 \(TrafficFormat.rate(controller.gatewayRateNow))")
-                            .font(.caption).foregroundStyle(.green)
-                        Text("当前计费 \(TrafficFormat.rate(controller.directRateNow))")
-                            .font(.caption).foregroundStyle(.orange)
-                        Spacer()
-                        Text(controller.trafficSeries.isEmpty
-                             ? "等待采样…"
-                             : "最近 \(controller.trafficSeries.count) 秒")
-                            .font(.caption2).foregroundStyle(.secondary)
-                    }
-                    // v76：计费守护——超阈值就报警、存异常日志、自动重启隧道，并把「谁在花计费流量」列出来。
-                    if let alertText = controller.billingAlert {
-                        VStack(alignment: .leading, spacing: 4) {
-                            Text("计费异常").font(.footnote.weight(.semibold)).foregroundStyle(.red)
-                            Text(alertText)
-                                .font(.caption2)
-                                .textSelection(.enabled)
-                                .foregroundStyle(.secondary)
-                            Button("清除") { controller.clearBillingAlert() }
-                                .font(.caption2)
-                        }
-                        .padding(.vertical, 2)
-                    }
-                    HStack {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("计费守护（超阈值报警并重启）").font(.callout)
-                            Text("计费流量每跨过一次阈值：本地通知 + 存异常日志 + 自动重启隧道；30 分钟内只触发一次。")
-                                .font(.caption2)
-                                .foregroundStyle(.secondary)
-                        }
-                        Spacer()
-                        Toggle("", isOn: $controller.billingGuardEnabled)
-                            .labelsHidden()
-                    }
-                    Stepper("阈值 \(controller.billingThresholdMB) MB",
-                            value: $controller.billingThresholdMB,
-                            in: 20...2000,
-                            step: 20)
-                        .font(.callout)
-                    // v77：维护性入口——历史上触发过哪些、原因是什么，都在这里翻。
-                    Button {
-                        showingBillingLogs = true
-                    } label: {
-                        Label("查看计费异常日志", systemImage: "doc.text.magnifyingglass")
-                            .font(.callout)
-                    }
-                    if let d = controller.diagnostics {
-                        HStack(alignment: .top) {
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text("免流（走网关）").font(.caption2).foregroundStyle(.secondary)
-                                Text(TrafficFormat.bytes(controller.liveGatewayBytes))
-                                    .font(.title3.weight(.semibold))
-                                    .foregroundStyle(.green)
-                            }
-                            Spacer()
-                            VStack(alignment: .trailing, spacing: 2) {
-                                Text("计费（没走网关）").font(.caption2).foregroundStyle(.secondary)
-                                Text(TrafficFormat.bytes(controller.liveDirectBytes))
-                                    .font(.title3.weight(.semibold))
-                                    .foregroundStyle(.orange)
-                            }
-                        }
-                        Text(controller.trafficSummaryText)
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                        Text(d.trafficBreakdownText)
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
-                    } else {
-                        Text(controller.diagnosticsNote ?? "正在读隧道计数…（开隧道后自动更新）")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
-                    HStack(spacing: 6) {
-                        Text("当前 IP")
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
-                        Text(controller.currentIP ?? "读取中…")
-                            .font(.system(.caption, design: .monospaced))
-                            .textSelection(.enabled)
-                        Spacer()
-                    }
-                    if controller.currentIP == nil, let note = controller.currentIPNote {
-                        Text(note)
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
-                    }
-                    Text("计数只算这条隧道真正转发的字节（上、下行都算）。断开隧道后归零。")
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                }
-
-                gatewaySection(.pan, isExpanded: $showingPanGateway, rows: $panRows)
-                gatewaySection(.fraud, isExpanded: $showingFraudGateway, rows: $fraudRows)
-                gatewaySection(.baidu, isExpanded: $showingBaiduGateway, rows: $baiduRows)
-
-                DisclosureGroup(isExpanded: $showingScope) {
-                    Toggle("全部站点走免流网关", isOn: Binding(
-                        get: { controller.scope == .all },
-                        set: { newValue in Task { await controller.applyScope(newValue ? .all : .matched) } }
-                    ))
-                    .disabled(controller.isBusy)
-                    Text(controller.scope == .all
-                         ? "每一台 App 的 HTTP/HTTPS 都先经本地代理，再由代理转给联通网关（全站免流尝试；网关连不上会自动回退直连）。"
-                         : "所有 HTTP/HTTPS 仍经本地代理，但只有规则点名的域名（\(controller.config.matchHosts.isEmpty ? "当前未配置" : controller.config.matchHosts.joined(separator: "、"))）交给联通网关，其余由代理直连。")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                    Text("隧道会接管默认路由（否则系统代理不生效）：HTTP/HTTPS 全部交给本地代理转发，顶栏日志逐条记录出口与耗时。代价是 UDP 与非 HTTP 的 TCP（游戏、语音）会被丢掉。")
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                    Toggle("接管默认路由（关掉后其它 App 恢复正常）", isOn: Binding(
-                        get: { controller.takeOverRoute },
-                        set: { newValue in Task { await controller.applyRouteTakeover(newValue) } }
-                    ))
-                    .disabled(controller.isBusy)
-                    Text(controller.takeOverRoute
-                         ? "开启：网页走本地代理（日志逐条）。代价是进隧道的 UDP / 私有协议被丢——腾讯视频离线下载、游戏、语音正是这类，会表现为「网页能开、App 没网」。"
-                         : "关闭：隧道不抢任何流量，腾讯视频下载、游戏、语音全部正常；但系统代理不生效，网页也不走代理，日志会停。")
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                    Text("隧道不接管任何 IP 路由，所以打开这个开关也不会断网。代价是绕过系统代理的流量（HTTP/3、自定义协议）不会免流，仍然按原样直连。")
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                } label: {
-                    Text("代理范围")
-                }
-
-                Section("日志导出") {
-                    Button {
-                        Task { await exportLogs() }
-                    } label: {
-                        Label("导出诊断日志", systemImage: "square.and.arrow.up")
-                    }
-                    // v66：不导出也能看——直接读 App Group 里的 proxy.log，尾部 800 行。
-                    Button {
-                        showingLiveLog = true
-                    } label: {
-                        Label("查看当前日志", systemImage: "doc.text.magnifyingglass")
-                    }
-                    if let exportStatus {
-                        Text(exportStatus)
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
-                    Text("导出的是纯文本单文件：设备与隧道状态、免流/计费总量、按域名汇总（每个域名走网关多少、直连多少）、最近 300 条连接明细，以及扩展日志全文。上面「按域名汇总」就是「哪些没免」的答案；用微信/AirDrop/存储到文件发回来即可。")
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                    Text("日志只保留最近 3000 行（约 768KB），攒太多会自动裁掉最旧的；清空日志会连这些一起清掉。")
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                }
-
-                Section("诊断") {
-                    Button("自检：请求是否走了代理") {
-                        Task { await controller.runSelfTest() }
-                    }
-                    if let text = controller.selfTestText {
-                        Text(text)
-                            .font(.footnote)
-                            .foregroundStyle(.secondary)
-                            .textSelection(.enabled)
-                    }
-                    if let d = controller.diagnostics {
-                        DisclosureGroup(isExpanded: $showingDiagDetail) {
-                            Text("App Group 可用：\(controller.appGroupAvailable ? "是" : "否")（否则扩展日志写不进也读不到）")
-                            Text("本地日志条数：\(controller.logLineCount)")
-                            Text("扩展运行：\(d.running ? "是" : "否")")
-                            Text("网络设置下发：\(d.settingsApplied ? "成功" : "未完成")\(d.settingsApplied || d.lastError.isEmpty ? "" : "（原因：\(d.lastError)）")")
-                            Text("代理范围：\(d.scopeText)")
-                            Text("免流出口：\(d.gatewayText)")
-                            Text("网关探测：\(d.gatewayProbe ?? "未测")（白名单域名 / 真实目标）")
-                            Text("APK 出口探测：\(d.apkExitProbe ?? "未测")（220.181.7.1 五种形态）")
-                            Text("网关出口：\(d.gatewayExits ?? "未测")（真正建成隧道的条数）")
-                            Text("网关并发：\(d.gatewaySlot ?? "未测")（软上限，可在上方调；实测单网关 32 条并发全通）")
-                            Text("流量细项：\(d.trafficBreakdownText)｜计费总量 \(d.trafficDirectText)")
-                            Text("网关列表：\(d.gatewayServersText)")
-                            Text("当前网关：\(d.activeGatewayText)")
-                            Text("代理地址：\(d.listenHost):\(d.listenPort)")
-                            Text("代理地址走法：\(d.addressModeText)")
-                            Text("系统代理：\(controller.systemProxyText ?? "读取中…")")
-                            Text("接管默认路由：\(d.fullTunnel ? "是" : "否")\(d.autoReverted == true ? "（已自动回退：系统没采纳代理）" : "")")
-                            Text("隧道内网页 SYN：\(d.webSynLeaked ?? 0)（正常应为 0，非 0 说明 HTTP 连接绕过了代理）")
-                            Text("隧道内 UDP 包：\(d.udpPackets ?? 0)（腾讯视频离线下载、QUIC、语音都在这类）")
-                            Text("用户态栈：TCP \(d.usTcp ?? 0) 条 / UDP \(d.usUdp ?? 0) 个 / 丢弃 \(d.usDropped ?? 0)（非零=这些流量已被转发，不再丢）")
-                            Text("用户态栈免流：走网关成功 \(d.usGwTcp ?? 0) / 失败 \(d.usGwFail ?? 0) / 直连 \(d.usDirect ?? 0)（成功=这些 TCP 已经走联通网关）")
-                            Text("扩展出网：\(d.extProbe ?? "未测")（接管路由后扩展自己还能不能出网）")
-                            Text("已绑定监听：\(d.boundHostsText)")
-                            Text("改写域名：\(d.matchHostsText)")
-                            Text("代理连接数：\(d.proxyConnections)")
-                            Text("隧道内 IP 包：\(d.packetCount)（接管路由后只该有 UDP 等非 HTTP 流量）")
-                            if !d.lastError.isEmpty {
-                                Text("\(d.running ? "最近错误" : "扩展响应")：\(d.lastError)")
-                            }
-                            if let log = d.recentLog, !log.isEmpty {
-                                DisclosureGroup(isExpanded: $showingExtLog) {
-                                    ForEach(Array(log.enumerated()), id: \.offset) { _, line in
-                                        Text(line)
-                                            .font(.system(.caption2, design: .monospaced))
-                                            .foregroundStyle(.secondary)
-                                            .textSelection(.enabled)
-                                    }
-                                } label: {
-                                    Text("扩展日志（App Group · 最近 \(log.count) 条）")
-                                        .font(.caption)
-                                        .foregroundStyle(.secondary)
-                                }
-                            }
-                        } label: {
-                            Text("运行诊断（App Group / 扩展 / 路由 / 计数）")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                        }
-                    } else {
-                        Text(controller.diagnosticHint)
-                            .font(.footnote)
-                            .foregroundStyle(.secondary)
-                    }
-                }
-
-                Section {
-                    HStack {
-                        Spacer()
-                        Button("一键清除缓存") {
-                            Task { await clearCache() }
-                        }
-                        .font(.callout)
-                        Spacer()
-                    }
-                }
-
-                Section("使用说明") {
-                    Text("隧道会接管默认路由并下发系统代理（这是系统代理生效的前提），HTTP/HTTPS 全部经本地代理转发：命中规则的走联通网关，没命中的直连。UDP 与非 HTTP 的 TCP 不在代理范围内，会被丢掉——这是系统级代理方案的固有代价。若扩展发现隧道里有网页 SYN 泄漏且代理零连接（说明系统没采纳代理），会自动回退为不接管路由，保证设备仍能上网。首次使用需在系统设置里允许 VPN 配置，并在开发者证书处信任本应用。")
-                        .font(.footnote)
-                        .foregroundStyle(.secondary)
-                }
+                .padding(.horizontal, 16)
+                .padding(.top, 10)
+                .padding(.bottom, 26)
             }
-            .scrollContentBackground(.hidden)
-            .background(palette.background)
-            .navigationTitle("联通直连")
-            .navigationBarTitleDisplayMode(.inline)
-            .scrollDismissesKeyboard(.immediately)
-            .sheet(isPresented: $showingLiveLog) {
-                LiveLogView()
-            }
-            .sheet(isPresented: $showingPreset) {
-                PresetConfigView(profile: profile)
-            }
+            .background(palette.background.ignoresSafeArea())
+            .navigationBarHidden(true)
+            .safeAreaInset(edge: .bottom, spacing: 0) { actionBar }
+            .sheet(isPresented: $showingLiveLog) { LiveLogView() }
+            .sheet(isPresented: $showingPreset) { PresetConfigView(profile: profile) }
             .sheet(isPresented: $showingEditor) {
                 ConfigEditorView(
                     title: profileOf(editingKind).kind.configFileName,
@@ -485,7 +112,6 @@ struct ContentView: View {
                         let result = controller.saveConfigText(text, for: profileOf(editingKind))
                         switch result {
                         case .success:
-                            // v88：改完配置立即重建「生效规则」，否则面板还停在启动隧道时的旧规则。
                             refreshRules()
                             return nil
                         case .failure(let error):
@@ -502,12 +128,8 @@ struct ContentView: View {
             } message: {
                 Text(alertMessage ?? "")
             }
-            .sheet(isPresented: $showingBillingLogs) {
-                BillingAlertLogView()
-            }
-            .sheet(isPresented: $showingDirectAllowlist) {
-                DirectAllowlistView()
-            }
+            .sheet(isPresented: $showingBillingLogs) { BillingAlertLogView() }
+            .sheet(isPresented: $showingDirectAllowlist) { DirectAllowlistView() }
             .alert("自检结果", isPresented: selfCheckAlertBinding) {
                 Button("知道了", role: .cancel) {}
             } message: {
@@ -523,10 +145,7 @@ struct ContentView: View {
                 var tick = 0
                 while !Task.isCancelled {
                     tick += 1
-                    // v86（评审 MINOR）：原来每 2 秒在主线程读 300 行日志，降到 6 秒一次，与诊断错开 tick。
                     if tick % 3 == 1 { refreshTrafficLog() }
-                    // v85：每 3 个采样（约 6 秒）主动补一次诊断。原来只在连上/点按钮时读，
-                    // 一旦那次消息丢了，界面就一直是「正在读隧道计数」。
                     if tick % 3 == 0 { await controller.refreshDiagnostics() }
                     try? await Task.sleep(nanoseconds: 2_000_000_000)
                 }
@@ -535,6 +154,454 @@ struct ContentView: View {
                 await controller.fetchCurrentIP()
             }
             .preferredColorScheme(appearance.colorScheme)
+        }
+    }
+
+    // MARK: - 顶部
+
+    private var headerSubtitle: String {
+        let scheme = shortName(profile.kind)
+        let state = controller.isActive ? "已连接" : "未连接"
+        return "\(scheme) · \(state) · 代理 \(TunnelConstants.listenHost):\(TunnelConstants.listenPort)"
+    }
+
+    private var header: some View {
+        HStack(alignment: .top, spacing: 10) {
+            VStack(alignment: .leading, spacing: 3) {
+                Text("免流隧道")
+                    .font(.system(size: 25, weight: .bold))
+                    .foregroundStyle(palette.text)
+                Text(headerSubtitle)
+                    .font(.caption)
+                    .foregroundStyle(palette.subText)
+            }
+            Spacer(minLength: 6)
+            VStack(alignment: .trailing, spacing: 8) {
+                Text(controller.isActive ? "运行中" : "待机")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(controller.isActive ? palette.accent : palette.subText)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 5)
+                    .background(Capsule().fill(controller.isActive ? palette.accentSoft : palette.subText.opacity(0.10)))
+                Button { cycleAppearance() } label: {
+                    Image(systemName: appearance.iconName)
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(palette.subText)
+                        .frame(width: 30, height: 30)
+                        .background(Circle().fill(palette.card))
+                        .overlay(Circle().stroke(palette.stroke, lineWidth: 1))
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("切换外观（当前 \(appearance.title)）")
+            }
+        }
+    }
+
+    /// 点一次换一种外观：跟随系统 → 浅色 → 深色 → 跟随系统。
+    private func cycleAppearance() {
+        let all = AppearanceMode.allCases
+        guard let index = all.firstIndex(of: appearance) else { return }
+        appearanceRaw = all[(index + 1) % all.count].rawValue
+    }
+
+    private var schemePicker: some View {
+        Picker("方案", selection: Binding(get: { profile.kind }, set: { selectScheme($0) })) {
+            Text("云盘").tag(ProxyProfileKind.pan)
+            Text("反诈").tag(ProxyProfileKind.fraud)
+            Text("百度").tag(ProxyProfileKind.baidu)
+        }
+        .pickerStyle(.segmented)
+    }
+
+    /// 底部常驻操作条：状态 + 启停。和方案卡分开，避免同屏两个动作区。
+    private var actionBar: some View {
+        HStack(spacing: 12) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(controller.isActive ? "隧道已生效" : "隧道未启动")
+                    .font(.callout.weight(.semibold))
+                    .foregroundStyle(palette.text)
+                Text(controller.isActive
+                     ? "系统代理已采纳 · 接管默认路由"
+                     : "点右侧按钮开始，会先测这套出口的延迟")
+                    .font(.caption2)
+                    .foregroundStyle(palette.subText)
+            }
+            Spacer(minLength: 8)
+            Button { toggleScheme() } label: {
+                HStack(spacing: 6) {
+                    if controller.isBusy {
+                        ProgressView().scaleEffect(0.7)
+                    }
+                    Text(controller.isActive ? "停止" : "开始免流")
+                        .font(.callout.weight(.semibold))
+                }
+                .padding(.horizontal, 18)
+                .padding(.vertical, 11)
+                .background(Capsule().fill(controller.isActive ? palette.warn.opacity(0.18) : palette.accent))
+                .foregroundStyle(controller.isActive ? palette.warn : Color.black.opacity(0.82))
+            }
+            .buttonStyle(.plain)
+            .disabled(controller.isBusy)
+        }
+        .padding(12)
+        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 20, style: .continuous).stroke(palette.stroke, lineWidth: 1)
+        )
+        .padding(.horizontal, 16)
+        .padding(.bottom, 8)
+    }
+
+    // MARK: - 各功能区
+
+    private var rulesCard: some View {
+        CardContainer(palette: palette, title: "生效规则") {
+            Button {
+                showingRules.toggle()
+                if showingRules { refreshRules() }
+            } label: {
+                HStack {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("\(ruleLines.count) 条 · 随方案变化")
+                            .font(.callout)
+                            .foregroundStyle(palette.text)
+                        Text(shortName(profile.kind) + "方案的改写与免流身份")
+                            .font(.caption2)
+                            .foregroundStyle(palette.subText)
+                    }
+                    Spacer()
+                    Image(systemName: showingRules ? "chevron.up" : "chevron.down")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(palette.subText)
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+
+            if showingRules {
+                VStack(alignment: .leading, spacing: 6) {
+                    ForEach(ruleLines, id: \.self) { line in
+                        Text(line)
+                            .font(.system(size: 12))
+                            .foregroundStyle(palette.subText)
+                            .textSelection(.enabled)
+                    }
+                }
+                .padding(.top, 2)
+            }
+        }
+    }
+
+    private var exitsCard: some View {
+        CardContainer(palette: palette, title: "免流出口") {
+            gatewaySection(.pan, isExpanded: $showingPanGateway, rows: $panRows)
+            Divider().overlay(palette.stroke)
+            gatewaySection(.fraud, isExpanded: $showingFraudGateway, rows: $fraudRows)
+            Divider().overlay(palette.stroke)
+            gatewaySection(.baidu, isExpanded: $showingBaiduGateway, rows: $baiduRows)
+        }
+    }
+
+    private var configCard: some View {
+        CardContainer(palette: palette, title: "配置") {
+            ForEach(ProxyProfileKind.allCases, id: \.rawValue) { kind in
+                EntryRow(icon: kind == .pan ? "internaldrive" : (kind == .fraud ? "shield.lefthalf.filled" : "b.circle"),
+                         title: "编辑" + kind.title + "配置",
+                         subtitle: kind.configFileName,
+                         value: controller.isActive && profile.kind == kind ? "使用中" : nil,
+                         palette: palette) {
+                    editingKind = kind
+                    showingEditor = true
+                }
+            }
+            Divider().overlay(palette.stroke)
+            EntryRow(icon: "doc.text", title: "当前使用的配置", subtitle: "查看 JSON 原文与导出",
+                     palette: palette) { showingPreset = true }
+            EntryRow(icon: "list.bullet.rectangle", title: "域名直连名单",
+                     subtitle: "云盘 / 反诈 / 百度 各一份",
+                     value: "\(DirectAllowlist.domains(for: profile.kind).count) 条",
+                     palette: palette) { showingDirectAllowlist = true }
+        }
+    }
+
+    private var advancedCard: some View {
+        CardContainer(palette: palette, title: "高级") {
+            Toggle(isOn: $dropQUIC) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("丢弃 QUIC（UDP 443）")
+                        .font(.callout)
+                        .foregroundStyle(palette.text)
+                    Text("丢掉后 App 退回 TCP 走网关，视频更容易播且照样免流；语音/视频通话可能受影响。")
+                        .font(.caption2)
+                        .foregroundStyle(palette.subText)
+                }
+            }
+            Divider().overlay(palette.stroke)
+            Stepper(value: $gatewaySlotsPerHost,
+                    in: GatewaySlotPreference.minimum...GatewaySlotPreference.maximum,
+                    step: 2) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("每条网关并发 \(gatewaySlotsPerHost) 条")
+                        .font(.callout)
+                        .foregroundStyle(palette.text)
+                    Text("总容量 \(gatewaySlotsPerHost * max(1, activePolicy?.servers.count ?? 1)) 条；改完 2 秒生效，不用重连。")
+                        .font(.caption2)
+                        .foregroundStyle(palette.subText)
+                }
+            }
+            Divider().overlay(palette.stroke)
+            Toggle(isOn: $controller.billingGuardEnabled) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("计费守护")
+                        .font(.callout)
+                        .foregroundStyle(palette.text)
+                    Text("计费流量每跨过一次阈值：通知 + 存异常日志 + 自动重启隧道，30 分钟只触发一次。")
+                        .font(.caption2)
+                        .foregroundStyle(palette.subText)
+                }
+            }
+            Stepper("阈值 \(controller.billingThresholdMB) MB",
+                    value: $controller.billingThresholdMB,
+                    in: 20...2000,
+                    step: 20)
+                .font(.caption)
+            EntryRow(icon: "doc.text.magnifyingglass", title: "查看计费异常日志",
+                     palette: palette) { showingBillingLogs = true }
+            Divider().overlay(palette.stroke)
+            Toggle("全部站点走免流网关", isOn: Binding(
+                get: { controller.scope == .all },
+                set: { newValue in Task { await controller.applyScope(newValue ? .all : .matched) } }
+            ))
+            .font(.callout)
+            .disabled(controller.isBusy)
+            Toggle("接管默认路由（关掉后其它 App 恢复正常）", isOn: Binding(
+                get: { controller.takeOverRoute },
+                set: { newValue in Task { await controller.applyRouteTakeover(newValue) } }
+            ))
+            .font(.callout)
+            .disabled(controller.isBusy)
+            Text(controller.scope == .all
+                 ? "全部站点：每台 App 的 HTTP/HTTPS 先经本地代理，再转给联通网关；网关连不上自动回退直连。"
+                 : "仅规则域名：只有规则点名的域名交给网关，其余由代理直连。")
+                .font(.caption2)
+                .foregroundStyle(palette.subText)
+            Text(controller.takeOverRoute
+                 ? "接管路由：网页走本地代理并逐条记日志；代价是进隧道的 UDP / 私有协议会被丢（离线下载、游戏、语音）。"
+                 : "不接管路由：腾讯视频下载、游戏、语音都正常；但系统代理不生效，网页也不走代理。")
+                .font(.caption2)
+                .foregroundStyle(palette.subText)
+        }
+    }
+
+    private var trafficCard: some View {
+        CardContainer(palette: palette, title: "流量明细") {
+            if let alertText = controller.billingAlert {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("计费异常")
+                        .font(.footnote.weight(.semibold))
+                        .foregroundStyle(palette.warn)
+                    Text(alertText)
+                        .font(.caption2)
+                        .foregroundStyle(palette.subText)
+                        .textSelection(.enabled)
+                    Button("清除") { controller.clearBillingAlert() }
+                        .font(.caption2)
+                }
+            }
+            HStack(alignment: .top) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("免流（走网关）").font(.caption2).foregroundStyle(palette.subText)
+                    Text(TrafficFormat.bytes(controller.liveGatewayBytes))
+                        .font(.title3.weight(.semibold))
+                        .foregroundStyle(palette.accent)
+                }
+                Spacer()
+                VStack(alignment: .trailing, spacing: 2) {
+                    Text("计费（没走网关）").font(.caption2).foregroundStyle(palette.subText)
+                    Text(TrafficFormat.bytes(controller.liveDirectBytes))
+                        .font(.title3.weight(.semibold))
+                        .foregroundStyle(palette.warn)
+                }
+            }
+            if let d = controller.diagnostics {
+                Text(controller.trafficSummaryText)
+                    .font(.caption)
+                    .foregroundStyle(palette.subText)
+                Text(d.trafficBreakdownText)
+                    .font(.caption2)
+                    .foregroundStyle(palette.subText)
+            } else {
+                Text(controller.diagnosticsNote ?? "正在读隧道计数…（开隧道后自动更新）")
+                    .font(.caption2)
+                    .foregroundStyle(palette.subText)
+            }
+            HStack(spacing: 6) {
+                Text("当前 IP").font(.caption2).foregroundStyle(palette.subText)
+                Text(controller.currentIP ?? "读取中…")
+                    .font(.system(.caption, design: .monospaced))
+                    .foregroundStyle(palette.text)
+                    .textSelection(.enabled)
+                Spacer()
+            }
+            if controller.currentIP == nil, let note = controller.currentIPNote {
+                Text(note).font(.caption2).foregroundStyle(palette.subText)
+            }
+            Text("计数只算这条隧道真正转发的字节（上下行都算），断开后归零。")
+                .font(.caption2)
+                .foregroundStyle(palette.subText)
+        }
+    }
+
+    private var diagnosticsCard: some View {
+        CardContainer(palette: palette, title: "诊断") {
+            Button("自检：请求是否走了代理") {
+                Task { await controller.runSelfTest() }
+            }
+            .font(.callout)
+            if let text = controller.selfTestText {
+                Text(text)
+                    .font(.caption2)
+                    .foregroundStyle(palette.subText)
+                    .textSelection(.enabled)
+            }
+            if let d = controller.diagnostics {
+                Button {
+                    showingDiagDetail.toggle()
+                } label: {
+                    HStack {
+                        Text("运行诊断（App Group / 扩展 / 路由 / 计数）")
+                            .font(.caption)
+                            .foregroundStyle(palette.subText)
+                        Spacer()
+                        Image(systemName: showingDiagDetail ? "chevron.up" : "chevron.down")
+                            .font(.caption2)
+                            .foregroundStyle(palette.subText)
+                    }
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                if showingDiagDetail {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("App Group：\(controller.appGroupAvailable ? "可用" : "不可用")")
+                        Text("扩展运行：\(d.running ? "是" : "否")")
+                        Text("网络设置下发：\(d.settingsApplied ? "成功" : "未完成")")
+                        Text("代理范围：\(d.scopeText)")
+                        Text("免流出口：\(d.gatewayText)")
+                        Text("网关探测：\(d.gatewayProbe ?? "未测")")
+                        Text("网关出口：\(d.gatewayExits ?? "未测")")
+                        Text("网关并发：\(d.gatewaySlot ?? "未测")")
+                        Text("流量细项：\(d.trafficBreakdownText)")
+                        Text("当前网关：\(d.activeGatewayText)")
+                        Text("代理地址：\(d.listenHost):\(d.listenPort)（\(d.addressModeText)）")
+                        Text("系统代理：\(controller.systemProxyText ?? "读取中…")")
+                        Text("接管默认路由：\(d.fullTunnel ? "是" : "否")")
+                        Text("隧道内网页 SYN：\(d.webSynLeaked ?? 0)（正常应为 0）")
+                        Text("隧道内 UDP 包：\(d.udpPackets ?? 0)")
+                        Text("用户态栈：TCP \(d.usTcp ?? 0) / UDP \(d.usUdp ?? 0) / 丢弃 \(d.usDropped ?? 0)")
+                        Text("用户态栈免流：成功 \(d.usGwTcp ?? 0) / 失败 \(d.usGwFail ?? 0) / 直连 \(d.usDirect ?? 0)")
+                        Text("扩展出网：\(d.extProbe ?? "未测")")
+                        Text("已绑定监听：\(d.boundHostsText)")
+                        Text("改写域名：\(d.matchHostsText)")
+                        Text("代理连接数：\(d.proxyConnections)")
+                        if !d.lastError.isEmpty {
+                            Text("\(d.running ? "最近错误" : "扩展响应")：\(d.lastError)")
+                        }
+                        if let log = d.recentLog, !log.isEmpty {
+                            Button {
+                                showingExtLog.toggle()
+                            } label: {
+                                HStack {
+                                    Text("扩展日志（最近 \(log.count) 条）")
+                                    Spacer()
+                                    Image(systemName: showingExtLog ? "chevron.up" : "chevron.down")
+                                }
+                                .font(.caption2)
+                                .foregroundStyle(palette.subText)
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            if showingExtLog {
+                                ForEach(Array(log.enumerated()), id: \.offset) { _, line in
+                                    Text(line)
+                                        .font(.system(size: 10, design: .monospaced))
+                                        .foregroundStyle(palette.subText)
+                                        .textSelection(.enabled)
+                                }
+                            }
+                        }
+                    }
+                    .font(.caption2)
+                    .foregroundStyle(palette.subText)
+                    .textSelection(.enabled)
+                }
+            } else {
+                Text(controller.diagnosticHint)
+                    .font(.caption2)
+                    .foregroundStyle(palette.subText)
+            }
+            Divider().overlay(palette.stroke)
+            EntryRow(icon: "square.and.arrow.up", title: "导出诊断日志",
+                     subtitle: "纯文本：状态 + 按域名汇总 + 最近 300 条 + 扩展日志",
+                     palette: palette) { Task { await exportLogs() } }
+            EntryRow(icon: "doc.text.magnifyingglass", title: "查看当前日志",
+                     palette: palette) { showingLiveLog = true }
+            if let exportStatus {
+                Text(exportStatus).font(.caption2).foregroundStyle(palette.subText)
+            }
+            Button("一键清除缓存") { Task { await clearCache() } }
+                .font(.caption)
+                .foregroundStyle(palette.subText)
+        }
+    }
+
+    private var aboutCard: some View {
+        CardContainer(palette: palette, title: "使用说明") {
+            Text("隧道会接管默认路由并下发系统代理，HTTP/HTTPS 全部经本地代理转发：命中规则的走联通网关，没命中的直连；UDP 与非 HTTP 的 TCP 不在代理范围内会被丢掉，这是系统级代理方案的固有代价。若扩展发现网页 SYN 泄漏且代理零连接，会自动回退为不接管路由，保证设备仍能上网。首次使用需在系统设置里允许 VPN 配置。")
+                .font(.caption2)
+                .foregroundStyle(palette.subText)
+        }
+    }
+
+    private var logCard: some View {
+        CardContainer(palette: palette, title: controller.scope == .all ? "全局代理日志" : "代理日志") {
+            HStack {
+                Text(showingTrafficLog ? "最近 \(trafficLines.count) 条" : "收起")
+                    .font(.caption2)
+                    .foregroundStyle(palette.subText)
+                Spacer()
+                Button("刷新") { refreshTrafficLog() }
+                    .font(.caption2)
+                    .buttonStyle(.borderless)
+                Button("清空") {
+                    ProxyLog.clearFile()
+                    controller.refreshSystemProxy()
+                    refreshTrafficLog()
+                }
+                .font(.caption2)
+                .buttonStyle(.borderless)
+                Button { showingTrafficLog.toggle() } label: {
+                    Image(systemName: showingTrafficLog ? "chevron.up" : "chevron.down")
+                        .font(.caption2)
+                        .foregroundStyle(palette.subText)
+                }
+                .buttonStyle(.borderless)
+            }
+            if showingTrafficLog {
+                if trafficLines.isEmpty {
+                    Text(controller.scope == .all
+                         ? "还没有流量经过。用 Safari 随便开个网页，这里会逐条出现。"
+                         : "当前只代理规则域名。打开「全部站点走免流网关」后，整机流量才会逐条记在这里。")
+                        .font(.caption2)
+                        .foregroundStyle(palette.subText)
+                } else {
+                    ForEach(trafficLines, id: \.self) { line in
+                        Text(line)
+                            .font(.system(size: 11, design: .monospaced))
+                            .foregroundStyle(palette.subText)
+                            .textSelection(.enabled)
+                    }
+                }
+            }
         }
     }
 
@@ -818,7 +885,7 @@ struct ContentView: View {
     private func gatewaySection(_ kind: ProxyProfileKind,
                                 isExpanded: Binding<Bool>,
                                 rows: Binding<[GatewayRow]>) -> some View {
-        Section {
+        VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 8) {
                 Button {
                     isExpanded.wrappedValue.toggle()
@@ -942,7 +1009,6 @@ struct ContentView: View {
                 .font(.caption)
                 .buttonStyle(.borderless)
             }
-            .listRowSeparator(.hidden)
             if let gatewaySaveNote {
                 Text(gatewaySaveNote)
                     .font(.caption2)

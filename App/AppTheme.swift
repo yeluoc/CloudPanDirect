@@ -19,6 +19,15 @@ enum AppearanceMode: String, CaseIterable, Identifiable {
         }
     }
 
+    /// 顶部切换按钮上的图标。
+    var iconName: String {
+        switch self {
+        case .system: return "circle.lefthalf.filled"
+        case .light: return "sun.max"
+        case .dark: return "moon"
+        }
+    }
+
     /// 交给 `.preferredColorScheme`：nil 表示跟随系统。
     var colorScheme: ColorScheme? {
         switch self {

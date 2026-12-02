@@ -9,7 +9,6 @@ struct SchemeCard: View {
     let isBusy: Bool
     let preferredGateway: String?
     let palette: AppPalette
-    let onToggle: () -> Void
 
     private var identity: String {
         guard let policy else { return "未启用免流网关" }
@@ -70,24 +69,6 @@ struct SchemeCard: View {
                 chip(kind.configFileName)
             }
 
-            Button(action: onToggle) {
-                HStack(spacing: 6) {
-                    Image(systemName: isActive ? "stop.circle.fill" : "play.circle.fill")
-                    Text(isActive ? "停止隧道" : "开始免流")
-                        .font(.callout.weight(.semibold))
-                }
-                .frame(maxWidth: .infinity)
-                .padding(.vertical, 11)
-                .background(
-                    Capsule().fill(isActive ? palette.onSchemeText.opacity(0.10) : palette.accent)
-                )
-                .foregroundStyle(isActive ? palette.onSchemeText : Color.black.opacity(0.82))
-                .overlay(
-                    Capsule().stroke(isActive ? palette.onSchemeSub.opacity(0.22) : Color.clear, lineWidth: 1)
-                )
-            }
-            .buttonStyle(.plain)
-            .disabled(isBusy)
         }
         .padding(15)
         .background(
@@ -212,5 +193,120 @@ struct AppearancePicker: View {
             }
         }
         .pickerStyle(.segmented)
+    }
+}
+
+/// v91：卡片容器 —— 截图那套布局的基本单元（自定义背景 + 圆角 + 细描边 + 可选标题）。
+struct CardContainer<Content: View>: View {
+    let palette: AppPalette
+    var title: String? = nil
+    let content: Content
+
+    init(palette: AppPalette, title: String? = nil, @ViewBuilder content: () -> Content) {
+        self.palette = palette
+        self.title = title
+        self.content = content()
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            if let title {
+                Text(title)
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(palette.subText)
+                    .textCase(.uppercase)
+                    .padding(.leading, 4)
+            }
+            VStack(alignment: .leading, spacing: 12) {
+                content
+            }
+            .padding(14)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(
+                RoundedRectangle(cornerRadius: 18, style: .continuous).fill(palette.card)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 18, style: .continuous).stroke(palette.stroke, lineWidth: 1)
+            )
+        }
+    }
+}
+
+/// v91：入口行 —— 图标 + 标题/副标题 + 右侧值 + 箭头，点整行触发。
+struct EntryRow: View {
+    let icon: String
+    let title: String
+    var subtitle: String? = nil
+    var value: String? = nil
+    var showsArrow: Bool = true
+    let palette: AppPalette
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 10) {
+                Image(systemName: icon)
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(palette.accent)
+                    .frame(width: 26, height: 26)
+                    .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(palette.accentSoft))
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(title)
+                        .font(.callout)
+                        .foregroundStyle(palette.text)
+                    if let subtitle {
+                        Text(subtitle)
+                            .font(.caption2)
+                            .foregroundStyle(palette.subText)
+                            .lineLimit(2)
+                    }
+                }
+                Spacer(minLength: 6)
+                if let value {
+                    Text(value)
+                        .font(.caption)
+                        .foregroundStyle(palette.subText)
+                        .lineLimit(1)
+                }
+                if showsArrow {
+                    Image(systemName: "chevron.right")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(palette.subText.opacity(0.6))
+                }
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+    }
+}
+
+/// v91：信息小卡（规则条数、名单条数这类一眼能看完的数字）。
+struct InfoTile: View {
+    let title: String
+    let value: String
+    var hint: String? = nil
+    let palette: AppPalette
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text(title)
+                .font(.caption2)
+                .foregroundStyle(palette.subText)
+            Text(value)
+                .font(.callout.weight(.semibold))
+                .foregroundStyle(palette.text)
+                .lineLimit(1)
+                .minimumScaleFactor(0.8)
+            if let hint {
+                Text(hint)
+                    .font(.system(size: 10))
+                    .foregroundStyle(palette.subText)
+                    .lineLimit(1)
+            }
+        }
+        .padding(12)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(RoundedRectangle(cornerRadius: 16, style: .continuous).fill(palette.card))
+        .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).stroke(palette.stroke, lineWidth: 1))
     }
 }

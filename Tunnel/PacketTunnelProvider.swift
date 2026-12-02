@@ -42,6 +42,8 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     private var scope: ProxyScope = .matched
     private var proxyAddressInUse = TunnelConstants.listenHost
     private var gatewayPolicy: GatewayPolicy?
+    /// v88：当前方案，决定读哪一份直连名单（云盘/反诈/百度）。
+    private var allowlistKind: ProxyProfileKind = .pan
     private var addressMode: ProxyAddressMode = .loopback
     /// 是否正在接管默认路由。看门狗回退后置 false。
     private var routingEnabled = true
@@ -84,14 +86,18 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         activeConfig = config
         scope = scopeFromProvider
         routingEnabled = routingFromProvider
-        gatewayPolicy = gatewayEnabledFromProvider ? ConfigStore.loadGateway() : nil
+        // v88：记住当前方案——直连名单按方案分三份，代理路径与用户态栈都要读对那一份。
+        let profile = ProfileStore.load()
+        allowlistKind = profile.kind
+        gatewayPolicy = gatewayEnabledFromProvider ? ConfigStore.loadGateway(profile) : nil
         if let gatewayPolicy {
-            ProxyLog.info("免流出口：\(gatewayPolicy.name)（\(gatewayPolicy.servers.count) 个网关，CONNECT \(gatewayPolicy.pathHost)）")
+            ProxyLog.info("免流出口：\(gatewayPolicy.name)（\(gatewayPolicy.servers.count) 个网关，免流身份 \(gatewayPolicy.identityText)）")
         } else {
             ProxyLog.info("免流出口：未启用网关，走 svpn.json 改头直连")
         }
 
-        let server = LocalProxyServer(config: config, gateway: gatewayPolicy, gatewayForAll: scope == .all)
+        let server = LocalProxyServer(config: config, gateway: gatewayPolicy,
+                                      gatewayForAll: scope == .all, allowlistKind: profile.kind)
         proxyServer = server
 
         // 代理地址固定用 127.0.0.1：loopback 不参与路由，任何时刻都能连上；
@@ -498,7 +504,8 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             switch state {
             case .ready:
                 let request = GatewayHandshake.connectRequest(host: target, port: 443,
-                                                              suffix: self.gatewayPolicy?.activeSuffix, delHost: true)
+                                                              suffix: self.gatewayPolicy?.activeSuffix, delHost: true,
+                                                              identityHeaders: self.gatewayPolicy?.identityHeaders)
                 connection.send(content: request, completion: .contentProcessed { error in
                     if error != nil {
                         finish("发送失败")
@@ -1227,7 +1234,7 @@ final class USForwarder {
         // v79：直连名单命中就直接直连。用户态栈只能靠 DNS 反查到的域名来判断，
         // 反查不到域名时按 IP 走，名单管不到（与代理路径的后缀匹配口径一致）。
         let knownHost = USDNSMap.host(for: usDescription(session.targetIP))
-        if let knownHost, DirectAllowlist.matches(knownHost) {
+        if let knownHost, DirectAllowlist.matches(knownHost, for: allowlistKind) {
             noteAllowlistHit(knownHost)
             directTcp += 1
             connectDirect(session)

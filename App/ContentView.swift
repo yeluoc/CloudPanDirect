@@ -35,8 +35,11 @@ struct ContentView: View {
     /// 可编辑的网关列表。
     @State private var panRows: [GatewayRow] = GatewayRow.rows(from: ConfigStore.loadGateway(ProxyProfile(kind: .pan)) ?? GatewayPolicy.cloudPanDirect)
     @State private var fraudRows: [GatewayRow] = GatewayRow.rows(from: ConfigStore.loadGateway(ProxyProfile(kind: .fraud)) ?? GatewayPolicy.fraudDirectA)
+    /// v88：百度直连的网关列表（17 个出口，照 Mihomo 配置）。
+    @State private var baiduRows: [GatewayRow] = GatewayRow.rows(from: ConfigStore.loadGateway(ProxyProfile(kind: .baidu)) ?? GatewayPolicy.baiduDirect)
     @State private var showingPanGateway = false
     @State private var showingFraudGateway = false
+    @State private var showingBaiduGateway = false
     @State private var fraudVariant: Int = ProfileStore.load().fraudVariant
     @State private var fraudSuffixA: String = ProfileStore.load().fraudSuffixA
     @State private var fraudSuffixB: String = ProfileStore.load().fraudSuffixB
@@ -99,6 +102,7 @@ struct ContentView: View {
                 Section("状态") {
                     tunnelRow(.pan)
                     tunnelRow(.fraud)
+                    tunnelRow(.baidu)
                 }
 
                 DisclosureGroup(isExpanded: $showingRules) {
@@ -140,6 +144,19 @@ struct ContentView: View {
                     }
                     Button("当前使用的配置") {
                         showingPreset = true
+                    }
+                    Button {
+                        editingKind = .baidu
+                        showingEditor = true
+                    } label: {
+                        HStack {
+                            Text("编辑百度配置（baidu-svpn.json）")
+                            Spacer()
+                            if controller.isActive && profile.kind == .baidu {
+                                Image(systemName: "checkmark.circle.fill")
+                                    .foregroundStyle(.green)
+                            }
+                        }
                     }
                     Button("域名直连名单") {
                         showingDirectAllowlist = true
@@ -264,6 +281,7 @@ struct ContentView: View {
 
                 gatewaySection(.pan, isExpanded: $showingPanGateway, rows: $panRows)
                 gatewaySection(.fraud, isExpanded: $showingFraudGateway, rows: $fraudRows)
+                gatewaySection(.baidu, isExpanded: $showingBaiduGateway, rows: $baiduRows)
 
                 DisclosureGroup(isExpanded: $showingScope) {
                     Toggle("全部站点走免流网关", isOn: Binding(
@@ -515,21 +533,32 @@ struct ContentView: View {
                               ? Color.green
                               : Color.secondary.opacity(0.35))
                         .frame(width: 9, height: 9)
-                    Text(kind == .pan ? "云盘直连" : "反诈直连")
+                    Text(kind == .pan ? "云盘直连" : (kind == .fraud ? "反诈直连" : "百度直连"))
                         .font(.headline)
                     if controller.isBusy && profile.kind == kind {
                         ProgressView()
                             .scaleEffect(0.6)
                     }
                 }
-                Text(kind == .pan
-                     ? "配置 svpn.json · 后缀 hydownload.pan.wo.cn · 云盘官方 + 五个联通网关"
-                     : "配置 fraud-svpn.json · 后缀 \(fraudVariant == 0 ? fraudSuffixA : fraudSuffixB) · 五个联通网关")
+                Text(tunnelSubtitle(kind))
                     .font(.caption2)
                     .foregroundStyle(.secondary)
             }
         }
         .disabled(controller.isBusy)
+    }
+
+    /// 三条隧道的副标题：配置文件名 + 免流身份 + 出口数量，避免三行看起来一样。
+    private func tunnelSubtitle(_ kind: ProxyProfileKind) -> String {
+        let gatewayCount = ConfigStore.loadGateway(profileOf(kind))?.servers.count ?? 0
+        switch kind {
+        case .pan:
+            return "配置 svpn.json · 后缀 hydownload.pan.wo.cn · \(gatewayCount) 个网关"
+        case .fraud:
+            return "配置 fraud-svpn.json · 后缀 \(fraudVariant == 0 ? fraudSuffixA : fraudSuffixB) · \(gatewayCount) 个网关"
+        case .baidu:
+            return "配置 baidu-svpn.json · 请求头 Host 153.3.236.22:443 + X-T5-Auth · \(gatewayCount) 个出口"
+        }
     }
 
     /// 打开哪条隧道就用哪套方案：先把方案落盘，扩展启动时才读得到对应配置与出口。
@@ -559,7 +588,7 @@ struct ContentView: View {
 
     /// v59：开隧道前先跑一遍这套方案的「刷新全部延迟」，把最低延迟的网关设为优先。
     private func pickFastestGateway(_ kind: ProxyProfileKind) async {
-        let rows = kind == .pan ? panRows : fraudRows
+        let rows = gatewayRows(kind)
         let endpoints = rows.compactMap { $0.endpoint }
         guard !endpoints.isEmpty else { return }
         gatewaySaveNote = "开隧道前先测这套出口的延迟（\(endpoints.count) 个）…"
@@ -587,8 +616,28 @@ struct ContentView: View {
         }
         if kind == .pan {
             panRows = sortedRowsByLatency(panRows)
-        } else {
+        } else if kind == .fraud {
             fraudRows = sortedRowsByLatency(fraudRows)
+        } else {
+            baiduRows = sortedRowsByLatency(baiduRows)
+        }
+    }
+
+    /// 当前方案的网关行（编辑、测延迟都从这里取）。
+    private func gatewayRows(_ kind: ProxyProfileKind) -> [GatewayRow] {
+        switch kind {
+        case .pan: return panRows
+        case .fraud: return fraudRows
+        case .baidu: return baiduRows
+        }
+    }
+
+    /// 方案在界面上的短名（“云盘/反诈/百度”）。
+    private func shortName(_ kind: ProxyProfileKind) -> String {
+        switch kind {
+        case .pan: return "云盘"
+        case .fraud: return "反诈"
+        case .baidu: return "百度"
         }
     }
 
@@ -672,10 +721,10 @@ struct ContentView: View {
     }
 
     private func removeGateway(_ kind: ProxyProfileKind, _ row: GatewayRow) {
-        if kind == .pan {
-            panRows.removeAll { $0.id == row.id }
-        } else {
-            fraudRows.removeAll { $0.id == row.id }
+        switch kind {
+        case .pan: panRows.removeAll { $0.id == row.id }
+        case .fraud: fraudRows.removeAll { $0.id == row.id }
+        case .baidu: baiduRows.removeAll { $0.id == row.id }
         }
     }
 
@@ -687,7 +736,7 @@ struct ContentView: View {
         if let error = controller.setPreferredGateway(endpoint, for: profileOf(kind)) {
             gatewaySaveNote = error
         } else {
-            gatewaySaveNote = "已把「\(endpoint.name)」设为\(kind == .pan ? "云盘" : "反诈")的优先网关，重连隧道后生效"
+            gatewaySaveNote = "已把「\(endpoint.name)」设为\(shortName(kind))的优先网关，重连隧道后生效"
         }
     }
 
@@ -724,7 +773,7 @@ struct ContentView: View {
         if let error = controller.saveGatewayServers(servers, for: profileOf(kind)) {
             gatewaySaveNote = error
         } else {
-            gatewaySaveNote = "已保存 \(servers.count) 个\(kind == .pan ? "云盘" : "反诈")网关，重连隧道后生效"
+            gatewaySaveNote = "已保存 \(servers.count) 个\(shortName(kind))网关，重连隧道后生效"
         }
     }
 
@@ -738,7 +787,7 @@ struct ContentView: View {
                     isExpanded.wrappedValue.toggle()
                 } label: {
                     HStack(spacing: 6) {
-                        Text("免流出口（\(kind == .pan ? "云盘直连" : "反诈直连")）")
+                        Text("免流出口（\(kind == .pan ? "云盘直连" : (kind == .fraud ? "反诈直连" : "百度直连"))）")
                             .foregroundStyle(.primary)
                         Spacer()
                     }
@@ -862,7 +911,7 @@ struct ContentView: View {
                     .font(.caption2)
                     .foregroundStyle(.secondary)
             }
-            Text("\(kind == .pan ? "云盘" : "反诈")这套出口按顺序尝试，连不上自动换下一个，走完一圈才回退直连。改完点「保存网关列表」，重连隧道后生效。")
+            Text("\(shortName(kind))这套出口按顺序尝试，连不上自动换下一个，走完一圈才回退直连。改完点「保存网关列表」，重连隧道后生效。")
                 .font(.caption2)
                 .foregroundStyle(.secondary)
             }
@@ -1053,12 +1102,18 @@ struct PresetConfigView: View {
 
     private var summary: String {
         let gatewayCount = ConfigStore.loadGateway(profile)?.servers.count ?? 0
-        let suffix = profile.kind == .pan ? "hydownload.pan.wo.cn" : profile.fraudSuffix
+        let identity: String
+        switch profile.kind {
+        case .pan: identity = "hydownload.pan.wo.cn（@后缀）"
+        case .fraud: identity = "\(profile.fraudSuffix)（@后缀）"
+        case .baidu: identity = "Host 153.3.236.22:443 + X-T5-Auth（请求头）"
+        }
         return [
             "方案：\(profile.title)",
             "配置文件：\(profile.kind.configFileName)",
-            "白名单后缀：\(suffix)",
-            "网关：\(gatewayCount) 个"
+            "免流身份：\(identity)",
+            "网关：\(gatewayCount) 个",
+            "直连名单：\(DirectAllowlist.domains(for: profile.kind).count) 条（本方案专用）"
         ].joined(separator: "\n")
     }
 
@@ -1194,16 +1249,32 @@ struct BillingAlertLogView: View {
 }
 
 /// v79：域名直连名单编辑器。
+/// v88：名单按方案分三份（云盘 / 反诈 / 百度），顶部切换看哪一份；隧道只用当前方案那一份。
 /// 名单存 App Group UserDefaults，扩展侧 2 秒刷新一次，改完不用重连隧道。
 struct DirectAllowlistView: View {
     @Environment(\.dismiss) private var dismiss
-    @State private var rows: [String] = DirectAllowlist.rawDomains()
+    @State private var kind: ProxyProfileKind = ProfileStore.load().kind
+    @State private var rows: [String] = DirectAllowlist.rawDomains(for: ProfileStore.load().kind)
     @State private var input = ""
     @State private var hint: String?
 
     var body: some View {
         NavigationStack {
             List {
+                Section {
+                    Picker("方案", selection: Binding(get: { kind }, set: { switchKind($0) })) {
+                        Text("云盘").tag(ProxyProfileKind.pan)
+                        Text("反诈").tag(ProxyProfileKind.fraud)
+                        Text("百度").tag(ProxyProfileKind.baidu)
+                    }
+                    .pickerStyle(.segmented)
+                    Text("三份名单互不影响：隧道启动时只按当前方案那一份判断直连，日志采集也只写进当前方案那一份。")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                } header: {
+                    Text("按方案分开")
+                }
+
                 Section {
                     if rows.isEmpty {
                         Text("名单是空的：所有域名都会先试网关")
@@ -1214,7 +1285,7 @@ struct DirectAllowlistView: View {
                         HStack {
                             Text(domain).font(.callout.monospaced())
                             Spacer()
-                            Text(DirectAllowlist.matches(domain, in: [domain]) ? "后缀匹配" : "")
+                            Text("后缀匹配")
                                 .font(.caption2)
                                 .foregroundStyle(.secondary)
                         }
@@ -1224,7 +1295,7 @@ struct DirectAllowlistView: View {
                         save()
                     }
                 } header: {
-                    Text("当前名单（\(rows.count) 条）")
+                    Text("\(kind.title)名单（\(rows.count) 条）")
                 } footer: {
                     Text("命中后一律直连，不再先试免流网关。按后缀匹配：填 bcebos.com 同时覆盖 x.bcebos.com；写成 *.example.com 或 .example.com 也认。")
                 }
@@ -1249,17 +1320,17 @@ struct DirectAllowlistView: View {
 
                 Section {
                     Button("从日志自动补充（网关 403 的域名）") {
-                        let added = DirectAllowlist.autoHarvest(from: ProxyLog.recentLines(limit: 4000))
-                        rows = DirectAllowlist.rawDomains()
+                        let added = DirectAllowlist.autoHarvest(from: ProxyLog.recentLines(limit: 4000), for: kind)
+                        rows = DirectAllowlist.rawDomains(for: kind)
                         hint = added.isEmpty
                             ? "日志里没有新的 403 域名（已有的都在名单里）"
-                            : "已补充 \(added.count) 条：" + added.joined(separator: "、")
+                            : "已补充 \(added.count) 条到\(kind.title)：" + added.joined(separator: "、")
                     }
                     Toggle("连接时自动补充", isOn: Binding(
                         get: { DirectAllowlist.autoHarvestEnabled },
                         set: { DirectAllowlist.autoHarvestEnabled = $0 }))
                 } footer: {
-                    Text("只认日志里 GATEWAY403 标记的目标：网关对某些域名一律回 403（如 *.bcebos.com），加进来只是省掉白等，流量仍会计费。手动添加随时可用。")
+                    Text("只认日志里 GATEWAY403 标记的目标：网关对某些域名一律回 403（如 *.bcebos.com），加进来只是省掉白等，流量仍会计费。采集结果按当前方案归档，不会串到另一份名单。")
                 }
             }
             .navigationTitle("域名直连名单")
@@ -1267,9 +1338,12 @@ struct DirectAllowlistView: View {
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
                     Button("恢复默认") {
-                        DirectAllowlist.reset()
-                        rows = DirectAllowlist.rawDomains()
-                        hint = "已恢复默认：" + DirectAllowlist.builtInDefaults.joined(separator: "、")
+                        DirectAllowlist.reset(for: kind)
+                        rows = DirectAllowlist.rawDomains(for: kind)
+                        let defaults = DirectAllowlist.builtInDefaults(for: kind)
+                        hint = defaults.isEmpty
+                            ? "\(kind.title)没有预置名单（留空即可，靠日志采集或手动添加）"
+                            : "已恢复默认：" + defaults.joined(separator: "、")
                     }
                 }
                 ToolbarItem(placement: .topBarTrailing) {
@@ -1277,6 +1351,14 @@ struct DirectAllowlistView: View {
                 }
             }
         }
+    }
+
+    private func switchKind(_ next: ProxyProfileKind) {
+        guard next != kind else { return }
+        kind = next
+        rows = DirectAllowlist.rawDomains(for: next)
+        hint = nil
+        input = ""
     }
 
     private func add() {
@@ -1296,7 +1378,7 @@ struct DirectAllowlistView: View {
     }
 
     private func save() {
-        DirectAllowlist.save(rows)
-        rows = DirectAllowlist.rawDomains()
+        DirectAllowlist.save(rows, for: kind)
+        rows = DirectAllowlist.rawDomains(for: kind)
     }
 }

@@ -6,21 +6,40 @@ import Foundation
 /// `*.bcebos.com` / `*.baidubce.com` 走网关恒 403、`*.queniuak.com` 走网关仍被 DPI 计费，
 /// 每个域名都要白等一轮网关超时（`GatewayPortPolicy.probeTimeout`）才回退直连。
 ///
-/// 存放：App Group 的 UserDefaults（键 `direct.allowlist`），与 `us.dropQUIC` 同一套机制——
+/// v88：名单拆成**按方案的三份**（云盘 / 反诈 / 百度）。不同方案的免流出口、DPI 判定都不一样，
+/// 「哪个域名必不免」也各不相同；隧道启动后只用当前方案那一份，自动采集也只写进那一份。
+/// 云盘沿用旧键 `direct.allowlist`（v79–v87 存的名单不会丢），反诈/百度各用自己的键。
+///
+/// 存放：App Group 的 UserDefaults，与 `us.dropQUIC` 同一套机制——
 /// 扩展侧 2 秒刷新一次，App 里改完不用重连隧道，最迟 2 秒后新连接就按新名单走。
 public enum DirectAllowlist {
 
-    /// UserDefaults 键。App 与扩展都读同一个 suite。
-    public static let storageKey = "direct.allowlist"
+    /// v79–v87 的旧键。云盘方案继续用它，老用户不必迁移。
+    public static let legacyStorageKey = "direct.allowlist"
 
-    /// 首次使用时的预置项：网关侧实测必失败的两个域名族。
-    /// 只在键不存在时用；用户清空后不会再被塞回来。
-    public static let builtInDefaults = ["bcebos.com", "baidubce.com"]
+    /// 每个方案自己的 UserDefaults 键。App 与扩展都读同一个 suite。
+    public static func storageKey(for kind: ProxyProfileKind) -> String {
+        switch kind {
+        case .pan: return legacyStorageKey
+        case .fraud: return "direct.allowlist.fraud"
+        case .baidu: return "direct.allowlist.baidu"
+        }
+    }
 
-    /// 扩展侧 2 秒缓存，避免每个连接都读一次 UserDefaults。
+    /// 首次使用时的预置项：网关侧实测必失败的两个域名族（云盘方案）。
+    /// 只在键不存在时用；用户清空后不会再被塞回来。反诈/百度不预置，等日志采集或手动加。
+    public static func builtInDefaults(for kind: ProxyProfileKind) -> [String] {
+        switch kind {
+        case .pan: return ["bcebos.com", "baidubce.com"]
+        case .fraud: return []
+        case .baidu: return []
+        }
+    }
+
+    /// 扩展侧 2 秒缓存，避免每个连接都读一次 UserDefaults（按方案分开缓存）。
     private static let lock = NSLock()
-    private static var cached: [String]?
-    private static var cachedAt = Date.distantFuture
+    private static var cached: [ProxyProfileKind: [String]] = [:]
+    private static var cachedAt: [ProxyProfileKind: Date] = [:]
     private static let cacheInterval: TimeInterval = 2
 
     private static var store: UserDefaults? {
@@ -28,42 +47,44 @@ public enum DirectAllowlist {
     }
 
     /// 用户存着的原始条目（未归一化），用于界面回显。
-    public static func rawDomains() -> [String] {
-        guard let store else { return builtInDefaults }
-        guard let list = store.stringArray(forKey: storageKey) else { return builtInDefaults }
+    public static func rawDomains(for kind: ProxyProfileKind) -> [String] {
+        guard let store else { return builtInDefaults(for: kind) }
+        guard let list = store.stringArray(forKey: storageKey(for: kind)) else {
+            return builtInDefaults(for: kind)
+        }
         return list
     }
 
     /// 归一化后的名单：去掉 `*.`/`.`/空白、转小写、去重、剔除空项。
-    public static func domains() -> [String] {
+    public static func domains(for kind: ProxyProfileKind) -> [String] {
         lock.lock()
-        if let cached, Date() < cachedAt {
+        if let value = cached[kind], let expiry = cachedAt[kind], Date() < expiry {
             lock.unlock()
-            return cached
+            return value
         }
         lock.unlock()
 
-        let normalized = normalizeAll(rawDomains())
+        let normalized = normalizeAll(rawDomains(for: kind))
         lock.lock()
-        cached = normalized
-        cachedAt = Date().addingTimeInterval(cacheInterval)
+        cached[kind] = normalized
+        cachedAt[kind] = Date().addingTimeInterval(cacheInterval)
         lock.unlock()
         return normalized
     }
 
-    /// 保存：写盘并立刻让本进程的缓存失效（另一侧最多 2 秒后跟上）。
-    public static func save(_ list: [String]) {
+    /// 保存：写盘并立刻让本进程缓存失效（另一侧最多 2 秒后跟上）。
+    public static func save(_ list: [String], for kind: ProxyProfileKind) {
         let normalized = normalizeAll(list)
-        store?.set(normalized, forKey: storageKey)
+        store?.set(normalized, forKey: storageKey(for: kind))
         lock.lock()
-        cached = normalized
-        cachedAt = Date().addingTimeInterval(cacheInterval)
+        cached[kind] = normalized
+        cachedAt[kind] = Date().addingTimeInterval(cacheInterval)
         lock.unlock()
     }
 
-    /// 恢复预置名单。
-    public static func reset() {
-        save(builtInDefaults)
+    /// 恢复该方案的预置名单。
+    public static func reset(for kind: ProxyProfileKind) {
+        save(builtInDefaults(for: kind), for: kind)
     }
 
     /// 单条输入归一化：`*.Example.com` / `.example.com` / ` example.com ` 都变成 `example.com`。
@@ -103,10 +124,10 @@ public enum DirectAllowlist {
         set { UserDefaults.standard.set(newValue, forKey: autoKey) }
     }
 
-    /// 从日志里挑出「网关返回 403」的目标域名。
+    /// 从日志里挑出「网关返回 403」的目标域名，只针对传入的那份名单做去重判断。
     /// 归并规则：同一注册域出现 ≥2 个不同子域时收成注册域（`*.bcebos.com` 这种全家 403 的情况）；
     /// 只出现过一次 403 时按精确域名记，避免误伤同域下本来能免流的子域。
-    public static func harvest(from lines: [String]) -> [String] {
+    public static func harvest(from lines: [String], for kind: ProxyProfileKind) -> [String] {
         var hosts = Set<String>()
         for line in lines {
             guard let range = line.range(of: "GATEWAY403 host=") else { continue }
@@ -124,19 +145,19 @@ public enum DirectAllowlist {
             if subs.count >= 2 { candidates.append(domain) } else { candidates.append(contentsOf: subs) }
         }
 
-        let existing = domains()
+        let existing = domains(for: kind)
         let fresh = candidates.filter { candidate in
             !existing.contains { $0 == candidate || candidate.hasSuffix("." + $0) }
         }
         return Array(Set(fresh)).sorted()
     }
 
-    /// 采集并落盘，返回真正新增的条目。
+    /// 采集并落盘到「当前方案」那一份，返回真正新增的条目。
     @discardableResult
-    public static func autoHarvest(from lines: [String]) -> [String] {
-        let fresh = harvest(from: lines)
+    public static func autoHarvest(from lines: [String], for kind: ProxyProfileKind) -> [String] {
+        let fresh = harvest(from: lines, for: kind)
         guard !fresh.isEmpty else { return [] }
-        save(domains() + fresh)
+        save(domains(for: kind) + fresh, for: kind)
         return fresh
     }
 
@@ -163,9 +184,9 @@ public enum DirectAllowlist {
         return lastTwo
     }
 
-    /// 目标域名是否命中名单（后缀匹配：`bcebos.com` 命中 `x.bcebos.com` 与 `bcebos.com`）。
-    public static func matches(_ host: String) -> Bool {
-        matches(host, in: domains())
+    /// 目标域名是否命中指定方案的名单（后缀匹配：`bcebos.com` 命中 `x.bcebos.com` 与 `bcebos.com`）。
+    public static func matches(_ host: String, for kind: ProxyProfileKind) -> Bool {
+        matches(host, in: domains(for: kind))
     }
 
     /// 纯函数版本：规则引擎与测试不需要读 UserDefaults，直接把名单传进来。

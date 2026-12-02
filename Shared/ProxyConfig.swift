@@ -107,20 +107,33 @@ public struct GatewayPolicy: Codable, Equatable {
     public var suffixHosts: [String]?
     /// true 表示不发送默认的 `Host:` 头（对应 `del_host: true`）。
     public var delHost: Bool
+    /// v88：不用 `@` 后缀的方案（百度直连）靠固定请求头携带免流身份，例如
+    /// `Host: 153.3.236.22:443` + `X-T5-Auth: 683556433`（对应 Mihomo 配置里的 `headers:`）。
+    /// 每行原样写进 CONNECT 握手；为空则维持 `@后缀` 那一套。
+    public var identityHeaders: [String]?
     public var servers: [GatewayEndpoint]
     /// v52：用户在 App 里手动点「用这个」指定的优先网关（存 host）。为空就按上次成功的顺序。
     public var preferredHost: String?
 
     public init(name: String, note: String, pathHost: String, delHost: Bool,
+                identityHeaders: [String]? = nil,
                 suffixHosts: [String]? = nil, servers: [GatewayEndpoint],
                 preferredHost: String? = nil) {
         self.name = name
         self.note = note
         self.pathHost = pathHost
         self.delHost = delHost
+        self.identityHeaders = identityHeaders
         self.suffixHosts = suffixHosts
         self.servers = servers
         self.preferredHost = preferredHost
+    }
+
+    /// 握手日志里的身份描述：有固定头就写第一行头，否则写 `@后缀`。
+    public var identityText: String {
+        if let first = identityHeaders?.first, !first.isEmpty { return first }
+        let suffix = activeSuffix
+        return suffix.isEmpty ? "无免流标识" : "@" + suffix
     }
 
     /// 把「手动指定的优先网关」提到最前，其余保持原顺序。代理路径与用户态栈都用它。
@@ -186,17 +199,54 @@ public struct GatewayPolicy: Codable, Equatable {
     public static func fraudDirect(variant: Int) -> GatewayPolicy {
         variant == 1 ? .fraudDirectB : .fraudDirectA
     }
+
+    /// v88：百度直连（Mihomo X v1.9.82 `data/proxies/百度直连.yaml` 原样）。
+    /// 与云盘/反诈的区别在于**不用 `@` 后缀**：免流身份由固定请求头承担
+    /// （`Host: 153.3.236.22:443` + `X-T5-Auth: 683556433`），DPI 认这两行。
+    /// 出口是百度 CDN 的 17 个入口（电信/联通/移动骨干 + 两个百度域名）。
+    public static let baiduDirect = GatewayPolicy(
+        name: "百度直连",
+        note: "百度直连 · 免流身份走请求头（Host 153.3.236.22:443 + X-T5-Auth）",
+        pathHost: "",
+        delHost: true,
+        identityHeaders: ["Host: 153.3.236.22:443", "X-T5-Auth: 683556433"],
+        servers: baiduGateways
+    )
+
+    /// 百度直连的 17 个出口，名称与顺序照 Mihomo 配置。
+    public static let baiduGateways: [GatewayEndpoint] = [
+        GatewayEndpoint(name: "南京电信A", host: "180.101.50.208"),
+        GatewayEndpoint(name: "南京电信B", host: "180.101.50.249"),
+        GatewayEndpoint(name: "北京电信A", host: "220.181.7.1"),
+        GatewayEndpoint(name: "北京电信B", host: "220.181.33.174"),
+        GatewayEndpoint(name: "北京电信C", host: "220.181.111.189"),
+        GatewayEndpoint(name: "广州电信A", host: "14.215.182.75"),
+        GatewayEndpoint(name: "保定联通A", host: "110.242.70.68"),
+        GatewayEndpoint(name: "保定联通C", host: "110.242.70.69"),
+        GatewayEndpoint(name: "南京联通A", host: "153.3.237.117"),
+        GatewayEndpoint(name: "苏州联通A", host: "157.0.146.158"),
+        GatewayEndpoint(name: "南京移动A", host: "36.155.169.188"),
+        GatewayEndpoint(name: "广州移动A", host: "183.240.98.84"),
+        GatewayEndpoint(name: "百度域名A", host: "cloudnproxy.n.shifen.com"),
+        GatewayEndpoint(name: "百度域名B", host: "cloudnproxy.baidu.com"),
+        GatewayEndpoint(name: "北京电信D", host: "39.156.69.198"),
+        GatewayEndpoint(name: "北京联通D", host: "39.156.69.198"),
+        GatewayEndpoint(name: "北京移动D", host: "39.156.69.198")
+    ]
 }
 
-/// 两套免流方案：联通云盘 / 反诈直连。各自一份网关配置，互不覆盖。
+/// 三套免流方案：联通云盘 / 反诈直连 / 百度直连。各自一份网关配置与 svpn 配置，互不覆盖。
 public enum ProxyProfileKind: String, Codable, CaseIterable {
     case pan = "pan"
     case fraud = "fraud"
+    /// v88：百度直连（免流身份走请求头，不是 `@` 后缀）。
+    case baidu = "baidu"
 
     public var title: String {
         switch self {
         case .pan: return "联通云盘"
         case .fraud: return "反诈直连"
+        case .baidu: return "百度直连"
         }
     }
 
@@ -205,6 +255,7 @@ public enum ProxyProfileKind: String, Codable, CaseIterable {
         switch self {
         case .pan: return TunnelConstants.gatewayFileName   // cloudpan-direct.json
         case .fraud: return "fraud-direct.json"
+        case .baidu: return "baidu-direct.json"
         }
     }
 
@@ -213,6 +264,7 @@ public enum ProxyProfileKind: String, Codable, CaseIterable {
         switch self {
         case .pan: return TunnelConstants.configFileName     // svpn.json
         case .fraud: return "fraud-svpn.json"
+        case .baidu: return "baidu-svpn.json"
         }
     }
 }
@@ -284,6 +336,7 @@ public struct ProxyProfile: Codable, Equatable {
         case .fraud:
             return .fraudDirect(suffix: fraudSuffix,
                                    name: "反诈直连\(fraudVariant == 1 ? "B" : "A")")
+        case .baidu: return .baiduDirect
         }
     }
 }
@@ -327,8 +380,150 @@ public enum ProfileYAML {
         switch profile.kind {
         case .pan: return cloudPan
         case .fraud: return profile.fraudVariant == 1 ? fraudB : fraudA
+        case .baidu: return baidu
         }
     }
+
+    /// v88：百度直连原文。注意它**没有 `path:`/`del_host:`**，免流身份写在 `headers:` 里。
+    public static let baidu = """
+proxies:
+  - name: 南京电信A
+    server: 180.101.50.208
+    type: http
+    port: 443
+    headers:
+      Host: 153.3.236.22:443
+      X-T5-Auth: 683556433
+    udp: false
+  - name: 南京电信B
+    server: 180.101.50.249
+    type: http
+    port: 443
+    headers:
+      Host: 153.3.236.22:443
+      X-T5-Auth: 683556433
+    udp: false
+  - name: 北京电信A
+    server: 220.181.7.1
+    type: http
+    port: 443
+    headers:
+      Host: 153.3.236.22:443
+      X-T5-Auth: 683556433
+    udp: false
+  - name: 北京电信B
+    server: 220.181.33.174
+    type: http
+    port: 443
+    headers:
+      Host: 153.3.236.22:443
+      X-T5-Auth: 683556433
+    udp: false
+  - name: 北京电信C
+    server: 220.181.111.189
+    type: http
+    port: 443
+    headers:
+      Host: 153.3.236.22:443
+      X-T5-Auth: 683556433
+    udp: false
+  - name: 广州电信A
+    server: 14.215.182.75
+    type: http
+    port: 443
+    headers:
+      Host: 153.3.236.22:443
+      X-T5-Auth: 683556433
+    udp: false
+  - name: 保定联通A
+    server: 110.242.70.68
+    type: http
+    port: 443
+    headers:
+      Host: 153.3.236.22:443
+      X-T5-Auth: 683556433
+    udp: false
+  - name: 保定联通C
+    server: 110.242.70.69
+    type: http
+    port: 443
+    headers:
+      Host: 153.3.236.22:443
+      X-T5-Auth: 683556433
+    udp: false
+  - name: 南京联通A
+    server: 153.3.237.117
+    type: http
+    port: 443
+    headers:
+      Host: 153.3.236.22:443
+      X-T5-Auth: 683556433
+    udp: false
+  - name: 苏州联通A
+    server: 157.0.146.158
+    type: http
+    port: 443
+    headers:
+      Host: 153.3.236.22:443
+      X-T5-Auth: 683556433
+    udp: false
+  - name: 南京移动A
+    server: 36.155.169.188
+    type: http
+    port: 443
+    headers:
+      Host: 153.3.236.22:443
+      X-T5-Auth: 683556433
+    udp: false
+  - name: 广州移动A
+    server: 183.240.98.84
+    type: http
+    port: 443
+    headers:
+      Host: 153.3.236.22:443
+      X-T5-Auth: 683556433
+    udp: false
+  - name: 百度域名A
+    server: cloudnproxy.n.shifen.com
+    type: http
+    port: 443
+    headers:
+      Host: 153.3.236.22:443
+      X-T5-Auth: 683556433
+    udp: false
+  - name: 百度域名B
+    server: cloudnproxy.baidu.com
+    type: http
+    port: 443
+    headers:
+      Host: 153.3.236.22:443
+      X-T5-Auth: 683556433
+    udp: false
+  - name: 北京电信D
+    server: 39.156.69.198
+    type: http
+    port: 443
+    headers:
+      Host: 153.3.236.22:443
+      X-T5-Auth: 683556433
+    udp: false
+  - name: 北京联通D
+    server: 39.156.69.198
+    type: http
+    port: 443
+    headers:
+      Host: 153.3.236.22:443
+      X-T5-Auth: 683556433
+    udp: false
+  - name: 北京移动D
+    server: 39.156.69.198
+    type: http
+    port: 443
+    headers:
+      Host: 153.3.236.22:443
+      X-T5-Auth: 683556433
+    udp: false
+"""
 
     public static let cloudPan = """
 proxies:
@@ -461,14 +656,21 @@ public enum GatewayHandshake {
     /// 旧实现只发 `CONNECT host:port`，能上网但没有任何免流标识 —— 那是「走网关却一分不免」的根因。
     public static func connectRequest(host: String, port: Int,
                                       suffix: String? = nil,
-                                      delHost: Bool = true) -> Data {
+                                      delHost: Bool = true,
+                                      identityHeaders: [String]? = nil) -> Data {
         let authority = "\(host):\(port)"
         var line = "CONNECT " + authority
-        if let suffix, !suffix.isEmpty {
+        if let identityHeaders, !identityHeaders.isEmpty {
+            // v88：百度直连形态——CONNECT 行不带 `@后缀`，身份靠下面的固定请求头。
+        } else if let suffix, !suffix.isEmpty {
             line += "@" + suffix
         }
         line += " HTTP/1.1\r\n"
-        if !delHost {
+        if let identityHeaders, !identityHeaders.isEmpty {
+            for header in identityHeaders where !header.isEmpty {
+                line += header.hasSuffix("\r\n") ? header : header + "\r\n"
+            }
+        } else if !delHost {
             line += "Host: \(authority)\r\n"     // 网关见非空 Host 会 403，默认不写
         }
         line += "\r\n"
@@ -605,12 +807,19 @@ public struct ProxyConfig: Codable, Equatable {
     public var note: String
     public var api: API
     public var core: Core
+    /// v88：显式点名「哪些主机才改写」。
+    ///
+    /// 云盘/反诈是从模板里的 `@后缀` 反推 `matchHosts`，而百度直连的免流身份写在请求头里、
+    /// 模板里没有后缀，反推不出要改写哪些站点 —— 这类方案直接给出名单（百度系域名）。
+    public var matchHostsOverride: [String]?
 
-    public init(name: String, note: String, api: API, core: Core) {
+    public init(name: String, note: String, api: API, core: Core,
+                matchHostsOverride: [String]? = nil) {
         self.name = name
         self.note = note
         self.api = api
         self.core = core
+        self.matchHostsOverride = matchHostsOverride
     }
 }
 
@@ -650,6 +859,32 @@ public extension ProxyConfig {
         return config
     }
 
+    /// v88：百度直连的默认配置。
+    ///
+    /// 与云盘/反诈的差别：
+    /// - 模板里没有 `@后缀`，免流身份是 `Host: 153.3.236.22:443` + `X-T5-Auth: 683556433`；
+    /// - 改写目标固定到百度这个入口 IP（与 Host 头一致），`forward = false`；
+    /// - `matchHostsOverride` 直接点名百度系域名 —— 没有后缀就反推不出要改写谁，
+    ///   不点名的话整机流量都会被改写，那是「开隧道就断网」的老坑。
+    static func baidu() -> ProxyConfig {
+        var config = ProxyConfig.fallback
+        config.name = "百度直连"
+        config.note = "百度直连 · 免流身份走请求头（Host 153.3.236.22:443 + X-T5-Auth）"
+        config.core.http.ip = ""
+        config.core.https.ip = "153.3.236.22"
+        config.core.https.forward = false
+        config.core.https.del = "Host,X-Online-Host"
+        config.core.https.first = "[M] [H] [V]\r\nHost: 153.3.236.22:443\r\nX-T5-Auth: 683556433\r\n"
+        config.matchHostsOverride = baiduMatchHosts
+        return config
+    }
+
+    /// 百度直连点名的域名族（只会改写这些站点，其余照旧直连）。
+    static let baiduMatchHosts = [
+        "baidu.com", "baidubce.com", "bcebos.com", "bdstatic.com",
+        "bdimg.com", "shifen.com", "nuomi.com", "baidupcs.com"
+    ]
+
     /// 把逗号分隔的请求头名拆成集合，忽略空白与空项。
     static func headerNames(from list: String) -> Set<String> {
         let names = list
@@ -681,6 +916,12 @@ public extension ProxyConfig {
             guard !Self.isValidIPv4(value) else { return }
             guard !hosts.contains(where: { $0.caseInsensitiveCompare(value) == .orderedSame }) else { return }
             hosts.append(value.lowercased())
+        }
+
+        // v88：显式名单优先（百度直连靠请求头标识，模板里没有后缀可反推）。
+        if let override = matchHostsOverride, !override.isEmpty {
+            for value in override { add(value) }
+            return hosts
         }
 
         add(Self.whitelistHost(inTemplate: core.https.first))

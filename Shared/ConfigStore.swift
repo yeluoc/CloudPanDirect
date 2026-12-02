@@ -119,8 +119,8 @@ public enum ConfigStore {
         if let url = configURL(profile), let config = load(from: url), config.validationIssues().isEmpty {
             return config
         }
-        // 反诈没存过自己的配置时，用按它后缀现造的那份，别拿云盘的 svpn.json 顶。
-        if profile.kind == .fraud {
+        // 反诈/百度没存过自己的配置时，用按它自己的方案现造的那份，别拿云盘的 svpn.json 顶。
+        if profile.kind != .pan {
             return defaultConfig(for: profile)
         }
         if let url = bundle.url(forResource: "svpn", withExtension: "json"),
@@ -152,6 +152,8 @@ public enum ConfigStore {
         policy.note = template.note
         policy.suffixHosts = template.suffixHosts
         policy.delHost = template.delHost
+        // v88：百度直连的免流身份是固定请求头，也必须以方案模板为准（老存档里没有这一项）。
+        policy.identityHeaders = template.identityHeaders
         return policy
     }
 
@@ -184,11 +186,12 @@ public enum ConfigStore {
         }
     }
 
-    /// 当前方案在没有自定义文件时的默认配置（反诈按它的后缀现造）。
+    /// 当前方案在没有自定义文件时的默认配置（反诈按它的后缀现造，百度按请求头形态现造）。
     public static func defaultConfig(for profile: ProxyProfile) -> ProxyConfig {
         switch profile.kind {
         case .pan: return .fallback
         case .fraud: return .fraud(suffix: profile.fraudSuffix)
+        case .baidu: return .baidu()
         }
     }
 
@@ -197,7 +200,7 @@ public enum ConfigStore {
         if let url = configURL(profile), let text = try? String(contentsOf: url, encoding: .utf8) {
             return text
         }
-        if profile.kind == .fraud {
+        if profile.kind != .pan {
             let encoder = JSONEncoder()
             encoder.outputFormatting = [.prettyPrinted, .withoutEscapingSlashes]
             if let data = try? encoder.encode(defaultConfig(for: profile)),

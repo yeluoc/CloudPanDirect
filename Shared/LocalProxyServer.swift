@@ -57,6 +57,8 @@ public final class LocalProxyServer {
     /// 代理范围选「全部网页流量」时置 true：任何 CONNECT 都先走网关（整机出口），
     /// 不再只对 `svpn.json` 点名的域名生效。失败仍会回退直连。
     private let gatewayForAll: Bool
+    /// v88：当前方案，决定读哪一份域名直连名单（云盘/反诈/百度各一份）。
+    private let allowlistKind: ProxyProfileKind
     private let selector: GatewaySelector?
     private let queue = DispatchQueue(label: "com.zaka.baidudirect.proxy.listener")
     private var listeners: [NWListener] = []
@@ -73,10 +75,12 @@ public final class LocalProxyServer {
         queue.async { [weak self] in self?.activeGatewayName = name }
     }
 
-    public init(config: ProxyConfig, gateway: GatewayPolicy? = nil, gatewayForAll: Bool = false) {
+    public init(config: ProxyConfig, gateway: GatewayPolicy? = nil, gatewayForAll: Bool = false,
+                allowlistKind: ProxyProfileKind = .pan) {
         self.config = config
         self.gateway = gateway
         self.gatewayForAll = gatewayForAll
+        self.allowlistKind = allowlistKind
         self.selector = gateway.map { GatewaySelector(servers: $0.orderedServers) }
         // v84：总容量 = 每网关条数（App 内可调）× 网关数；扩展侧 2 秒内跟随新设置。
         GatewaySlot.shared.configure(hosts: max(1, gateway?.servers.count ?? 1))
@@ -467,7 +471,7 @@ final class ProxySession {
                                         isConnect: isConnect,
                                         config: config,
                                         gateway: gateway,
-                                        directAllowlist: DirectAllowlist.domains())
+                                        directAllowlist: DirectAllowlist.domains(for: allowlistKind))
         ruleMatchedGateway = decision.mode == .gateway
         // v79：直连名单命中，出口标签写清楚原因（SESSION 行里看得到）。
         if decision.allowlisted { exitReason = "直连名单" }
@@ -497,7 +501,7 @@ final class ProxySession {
         let gatewayPort = GatewayPortPolicy.allowsGateway(destination.port)
             && GatewayHostPolicy.canUseGateway(destination.host)
             && !DirectHostPolicy.isDirectOnly(destination.host)
-            && !DirectAllowlist.matches(destination.host)
+            && !DirectAllowlist.matches(destination.host, for: allowlistKind)
             && !GatewaySkipCache.shared.isSkipped(host: destination.host, port: destination.port)
         if decision.mode == .passthrough, isConnect, gatewayForAll, let gateway, gatewayPort {
             decision = RoutingDecision(upstreamHost: destination.host,
@@ -647,12 +651,14 @@ final class ProxySession {
         guard let upstream else { return }
         // 目标必须是真实站点（写死白名单域名会把所有站点拽到云盘 CDN，v26 的「全局没网」）。
         // v41：在真实目标后面拼「@白名单域名」，squid 只取前缀正常转发，DPI 读后缀判定免流。
+        // v88：百度直连不用后缀，身份在固定请求头（Host 153.3.236.22:443 + X-T5-Auth），两者由策略决定。
         let suffix = gateway.activeSuffix
         let request = GatewayHandshake.connectRequest(host: realHost,
                                                       port: realPort,
                                                       suffix: suffix,
-                                                      delHost: gateway.delHost)
-        ProxyLog.info("网关握手：\(endpoint.name) ← CONNECT \(realHost):\(realPort)@\(suffix)")
+                                                      delHost: gateway.delHost,
+                                                      identityHeaders: gateway.identityHeaders)
+        ProxyLog.info("网关握手：\(endpoint.name) ← CONNECT \(realHost):\(realPort)（\(gateway.identityText)）")
 
         upstream.send(content: request, completion: .contentProcessed { [weak self] error in
             guard let self, !self.isClosed else { return }

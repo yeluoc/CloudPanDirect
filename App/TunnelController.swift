@@ -278,10 +278,11 @@ final class TunnelController: ObservableObject {
     }
     @Published private(set) var billingAlert: String?
     /// v81：日志里已知的「网关必 403」域名会自动补进直连名单，界面显示当前条数。
-    @Published private(set) var allowlistCount = DirectAllowlist.domains().count
+    /// v88：按当前方案（云盘/反诈/百度）各有一份名单，这里显示的是当前方案那一份。
+    @Published private(set) var allowlistCount = DirectAllowlist.domains(for: ProfileStore.load().kind).count
     private var lastAutoHarvest = Date.distantPast
 
-    /// v81：把 GATEWAY403 的目标域名自动补进直连名单，60 秒最多一次。
+    /// v81：把 GATEWAY403 的目标域名自动补进**当前方案**的直连名单，60 秒最多一次。
     private func maybeAutoHarvestAllowlist() {
         guard DirectAllowlist.autoHarvestEnabled else { return }
         let now = Date()
@@ -289,11 +290,13 @@ final class TunnelController: ObservableObject {
         lastAutoHarvest = now
         // v86（代码评审 MAJOR）：原来这行在主线程读 2000 行日志 + 解析，采样循环每秒都在跑，
         // 日志一长就卡 UI。读文件与域名归并放后台，回主线程只更新计数与写日志。
+        let kind = ProfileStore.load().kind
         Task.detached(priority: .utility) {
-            let added = DirectAllowlist.autoHarvest(from: ProxyLog.recentLines(limit: 2000))
+            let added = DirectAllowlist.autoHarvest(from: ProxyLog.recentLines(limit: 2000), for: kind)
             guard !added.isEmpty else { return }
             await MainActor.run {
-                ProxyLog.info("直连名单自动补充：+\(added.count) → \(added.joined(separator: "、"))")
+                ProxyLog.info("\(kind.title)直连名单自动补充：+\(added.count) → \(added.joined(separator: "、"))")
+                self.allowlistCount = DirectAllowlist.domains(for: kind).count
             }
         }
     }
@@ -507,7 +510,8 @@ final class TunnelController: ObservableObject {
         let policy = ConfigStore.loadGateway() ?? .cloudPanDirect
         gatewayLatency[trimmed] = -1
         let endpoint = GatewayEndpoint(name: trimmed, host: trimmed, port: port)
-        let result = await probe(endpoint: endpoint, pathHost: policy.pathHost, port: port, delHost: policy.delHost)
+        let result = await probe(endpoint: endpoint, pathHost: policy.pathHost, port: port,
+                                 delHost: policy.delHost, identityHeaders: policy.identityHeaders)
         gatewayLatency[trimmed] = result.reachable ? result.milliseconds : -2
     }
 
@@ -541,7 +545,8 @@ final class TunnelController: ObservableObject {
     private func probe(endpoint: GatewayEndpoint,
                        pathHost: String,
                        port: Int,
-                       delHost: Bool) async -> GatewayProbeResult {
+                       delHost: Bool,
+                       identityHeaders: [String]? = nil) async -> GatewayProbeResult {
         let started = Date()
         let queue = DispatchQueue(label: "com.zaka.baidudirect.probe.\(endpoint.host)")
         let outcome: (reachable: Bool, status: Int?, detail: String) = await withCheckedContinuation { (cont: CheckedContinuation<(reachable: Bool, status: Int?, detail: String), Never>) in
@@ -563,7 +568,8 @@ final class TunnelController: ObservableObject {
             connection.stateUpdateHandler = { state in
                 switch state {
                 case .ready:
-                    let request = GatewayHandshake.connectRequest(host: pathHost, port: port, delHost: delHost)
+                    let request = GatewayHandshake.connectRequest(host: pathHost, port: port, delHost: delHost,
+                                                                  identityHeaders: identityHeaders)
                     connection.send(content: request, completion: .contentProcessed { error in
                         if let error {
                             finish(false, nil, "握手发送失败：\(error.localizedDescription)")

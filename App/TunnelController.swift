@@ -643,23 +643,19 @@ final class TunnelController: ObservableObject {
     }
 
     /// 把扩展里的流量计量清零（只清计数，不动隧道）。
-    /// 「一键清除缓存」：清日志、清计数、清曲线、删临时导出文件。
-    /// v64：启动隧道后的自动清理。只清「本次会话」的东西——日志、流量计数、速率曲线——
+    /// v64：启动隧道后的自动清理。只清「本次会话」的东西 —— 日志、流量计数 ——
     /// 不动当前 IP（启动流程里紧接着就要查），也不删临时目录（用户可能正在导出文件）。
     func autoClearOnStart() async {
         ProxyLog.clearFile()
         await resetTraffic()
         resetTrafficCounters()
-        liveGatewayBytes = 0
-        liveDirectBytes = 0
     }
 
+    /// 「一键清除缓存」：清日志、清计数、删临时导出文件。
     func clearCache() async {
         ProxyLog.clearFile()
         await resetTraffic()
         resetTrafficCounters()
-        liveGatewayBytes = 0
-        liveDirectBytes = 0
         currentIP = nil
         currentIPNote = nil
         Self.clearTemporaryFiles()

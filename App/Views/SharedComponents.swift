@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 
 /// v90：共用模型与桥接组件（网关行、导出文件壳、系统分享面板）。
 

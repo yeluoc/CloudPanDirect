@@ -12,6 +12,9 @@ struct ContentView: View {
     /// 导出的诊断文件（非空时弹系统分享面板）。
     @State private var exportFile: ExportFile?
     @State private var exportStatus: String?
+    /// v88：生效规则摘要按「当前方案」缓存一份，切换方案/展开面板/改完配置时刷新，
+/// 不再每次 body 重算两遍（原来 label 与内容各算一次 summaryLines，等于每帧解析两次 matchHosts）。
+    @State private var ruleLines: [String] = []
     /// 顶部日志默认折叠，需要时才展开。
     @State private var showingTrafficLog = false
     /// v45：各分区默认收起。
@@ -106,14 +109,19 @@ struct ContentView: View {
                 }
 
                 DisclosureGroup(isExpanded: $showingRules) {
-                    ForEach(RuleEngine.summaryLines(config: controller.config), id: \.self) { line in
+                    ForEach(ruleLines, id: \.self) { line in
                         Text(line)
                             .font(.callout)
                             .textSelection(.enabled)
                     }
                 } label: {
-                    Text("生效规则（\(RuleEngine.summaryLines(config: controller.config).count) 条）")
+                    Text("生效规则（\(ruleLines.count) 条）")
                 }
+                .onChange(of: showingRules) { expanded in
+                    if expanded { refreshRules() }
+                }
+                .onChange(of: profile.kind) { _ in refreshRules() }
+                .onAppear { refreshRules() }
 
                 Section("配置") {
                     Button {
@@ -142,9 +150,6 @@ struct ContentView: View {
                             }
                         }
                     }
-                    Button("当前使用的配置") {
-                        showingPreset = true
-                    }
                     Button {
                         editingKind = .baidu
                         showingEditor = true
@@ -157,6 +162,9 @@ struct ContentView: View {
                                     .foregroundStyle(.green)
                             }
                         }
+                    }
+                    Button("当前使用的配置") {
+                        showingPreset = true
                     }
                     Button("域名直连名单") {
                         showingDirectAllowlist = true
@@ -440,6 +448,8 @@ struct ContentView: View {
                         let result = controller.saveConfigText(text, for: profileOf(editingKind))
                         switch result {
                         case .success:
+                            // v88：改完配置立即重建「生效规则」，否则面板还停在启动隧道时的旧规则。
+                            refreshRules()
                             return nil
                         case .failure(let error):
                             return error.errorDescription ?? "保存失败"
@@ -506,10 +516,18 @@ struct ContentView: View {
         trafficLines = Array(out.suffix(15).reversed())
     }
 
-    // MARK: - 双方案：隧道开关 / 网关编辑
+    // MARK: - 三方案：隧道开关 / 网关编辑
 
     private func profileOf(_ kind: ProxyProfileKind) -> ProxyProfile {
         ProxyProfile(kind: kind, fraudVariant: fraudVariant)
+    }
+
+    /// v88：按「当前方案」取配置与网关，重建生效规则摘要。
+    /// 切方案、展开面板、改完配置/后缀/网关都会调它 —— 面板因此会跟着变，不再一直显示启动隧道时的旧规则。
+    private func refreshRules() {
+        let current = profile
+        ruleLines = RuleEngine.summaryLines(config: ConfigStore.load(profile: current),
+                                            gateway: ConfigStore.loadGateway(current))
     }
 
     /// 一条隧道开关：打开哪条，扩展就用哪套配置与出口。
@@ -550,7 +568,7 @@ struct ContentView: View {
 
     /// 三条隧道的副标题：配置文件名 + 免流身份 + 出口数量，避免三行看起来一样。
     private func tunnelSubtitle(_ kind: ProxyProfileKind) -> String {
-        let gatewayCount = ConfigStore.loadGateway(profileOf(kind))?.servers.count ?? 0
+        let gatewayCount = gatewayRows(kind).count
         switch kind {
         case .pan:
             return "配置 svpn.json · 后缀 hydownload.pan.wo.cn · \(gatewayCount) 个网关"
@@ -595,7 +613,7 @@ struct ContentView: View {
         await withTaskGroup(of: Void.self) { group in
             for endpoint in endpoints {
                 group.addTask { [controller] in
-                    await controller.measureGateway(host: endpoint.host, port: endpoint.port)
+                    await controller.measureGateway(host: endpoint.host, port: endpoint.port, kind: kind)
                 }
             }
         }
@@ -687,6 +705,7 @@ struct ContentView: View {
         var notes: [String] = []
         if a != oldA, let error = controller.syncFraudSuffix(from: oldA, to: a) { notes.append(error) }
         if b != oldB, let error = controller.syncFraudSuffix(from: oldB, to: b) { notes.append(error) }
+        refreshRules()
         gatewaySaveNote = notes.isEmpty
             ? "反诈后缀已更新，反诈配置里跟着改了（回上面「当前使用的配置」可见）；重连反诈隧道后生效"
             : notes.joined(separator: "；")
@@ -708,6 +727,7 @@ struct ContentView: View {
         if oldSuffix != newSuffix, let error = controller.syncFraudSuffix(from: oldSuffix, to: newSuffix) {
             gatewaySaveNote = "后缀同步失败：\(error)"
         }
+        refreshRules()
         if controller.isActive && profile.kind == .fraud {
             gatewaySaveNote = "已切到 \(variant == 0 ? "A" : "B")，正在重启反诈隧道（间隔 2 秒）…"
             Task {
@@ -774,6 +794,7 @@ struct ContentView: View {
             gatewaySaveNote = error
         } else {
             gatewaySaveNote = "已保存 \(servers.count) 个\(shortName(kind))网关，重连隧道后生效"
+            refreshRules()
         }
     }
 
@@ -796,7 +817,7 @@ struct ContentView: View {
                 if isExpanded.wrappedValue {
                     Button("刷新全部延迟") {
                         Task {
-                            await controller.measureAllGateways(rows.wrappedValue.compactMap { $0.endpoint })
+                            await controller.measureAllGateways(rows.wrappedValue.compactMap { $0.endpoint }, kind: kind)
                             rows.wrappedValue = sortedRowsByLatency(rows.wrappedValue)
                         }
                     }
@@ -847,7 +868,7 @@ struct ContentView: View {
                             .font(.system(.caption2, design: .monospaced))
                             .foregroundStyle(gatewayLatencyColor(row))
                         Button("测延迟") {
-                            Task { await controller.measureGateway(host: row.host, port: Int(row.port) ?? 443) }
+                            Task { await controller.measureGateway(host: row.host, port: Int(row.port) ?? 443, kind: kind) }
                         }
                         .font(.caption2)
                         .buttonStyle(.borderless)

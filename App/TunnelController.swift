@@ -277,9 +277,8 @@ final class TunnelController: ObservableObject {
         }
     }
     @Published private(set) var billingAlert: String?
-    /// v81：日志里已知的「网关必 403」域名会自动补进直连名单，界面显示当前条数。
-    /// v88：按当前方案（云盘/反诈/百度）各有一份名单，这里显示的是当前方案那一份。
-    @Published private(set) var allowlistCount = DirectAllowlist.domains(for: ProfileStore.load().kind).count
+    /// v81：日志里已知的「网关必 403」域名会自动补进直连名单。
+    /// v88：按当前方案（云盘/反诈/百度）各有一份名单；v89 删掉没人显示的 `allowlistCount` 状态。
     private var lastAutoHarvest = Date.distantPast
 
     /// v81：把 GATEWAY403 的目标域名自动补进**当前方案**的直连名单，60 秒最多一次。
@@ -296,7 +295,6 @@ final class TunnelController: ObservableObject {
             guard !added.isEmpty else { return }
             await MainActor.run {
                 ProxyLog.info("\(kind.title)直连名单自动补充：+\(added.count) → \(added.joined(separator: "、"))")
-                self.allowlistCount = DirectAllowlist.domains(for: kind).count
             }
         }
     }
@@ -504,10 +502,17 @@ final class TunnelController: ObservableObject {
     }
 
     /// 单个网关测延迟：TCP 连上 + CONNECT 握手完成的时间，不经隧道。
-    func measureGateway(host: String, port: Int) async {
+    ///
+    /// v88：必须带「是哪个方案的网关」——握手身份随方案变（云盘/反诈是 `@后缀`，百度是固定请求头），
+    /// 原来一律按当前方案取策略，展开反诈/百度列表测延迟时用的其实是当前方案的握手报文，数字没意义。
+    func measureGateway(host: String, port: Int, kind: ProxyProfileKind = .pan) async {
         let trimmed = host.trimmingCharacters(in: .whitespaces)
         guard !trimmed.isEmpty, (1...65535).contains(port) else { return }
-        let policy = ConfigStore.loadGateway() ?? .cloudPanDirect
+        // 用「已保存的后缀/A-B 变体」构造该方案，别拿默认后缀顶——否则反诈测延迟用的是 A 的默认后缀。
+        let saved = ProfileStore.load()
+        let probeProfile = ProxyProfile(kind: kind, fraudVariant: saved.fraudVariant,
+                                        fraudSuffixA: saved.fraudSuffixA, fraudSuffixB: saved.fraudSuffixB)
+        let policy = ConfigStore.loadGateway(probeProfile) ?? probeProfile.defaultPolicy
         gatewayLatency[trimmed] = -1
         let endpoint = GatewayEndpoint(name: trimmed, host: trimmed, port: port)
         let result = await probe(endpoint: endpoint, pathHost: policy.pathHost, port: port,
@@ -516,9 +521,9 @@ final class TunnelController: ObservableObject {
     }
 
     /// 列表里的网关依次测一遍（串行，免得并发抢同一条蜂窝链路把数字测飘）。
-    func measureAllGateways(_ endpoints: [GatewayEndpoint]) async {
+    func measureAllGateways(_ endpoints: [GatewayEndpoint], kind: ProxyProfileKind = .pan) async {
         for endpoint in endpoints {
-            await measureGateway(host: endpoint.host, port: endpoint.port)
+            await measureGateway(host: endpoint.host, port: endpoint.port, kind: kind)
         }
     }
 

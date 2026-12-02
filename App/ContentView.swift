@@ -123,7 +123,7 @@ struct ContentView: View {
             .sheet(isPresented: $showingBillingLogs) { BillingAlertLogView() }
             .sheet(isPresented: $showingDirectAllowlist) { DirectAllowlistView() }
             .sheet(isPresented: $showingExits) {
-                panel("免流出口", isPresented: $showingExits) { exitsCard }
+                panel("网关", isPresented: $showingExits) { exitsCard }
             }
             .sheet(isPresented: $showingConfigSheet) {
                 panel("配置", isPresented: $showingConfigSheet) { configCard }
@@ -353,7 +353,7 @@ struct ContentView: View {
     // MARK: - 各功能区
 
     private var exitsCard: some View {
-        CardContainer(palette: palette, title: "免流出口") {
+        CardContainer(palette: palette, title: "网关") {
             gatewaySection(.pan, isExpanded: $showingPanGateway, rows: $panRows)
             Divider().overlay(palette.stroke)
             gatewaySection(.fraud, isExpanded: $showingFraudGateway, rows: $fraudRows)
@@ -920,7 +920,7 @@ struct ContentView: View {
                     isExpanded.wrappedValue.toggle()
                 } label: {
                     HStack(spacing: 6) {
-                        Text("免流出口（\(kind == .pan ? "云盘直连" : (kind == .fraud ? "反诈直连" : "百度直连"))）")
+                        Text("网关（\(kind == .pan ? "云盘直连" : (kind == .fraud ? "反诈直连" : "百度直连"))）")
                             .foregroundStyle(.primary)
                         Spacer()
                     }

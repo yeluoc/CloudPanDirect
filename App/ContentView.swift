@@ -73,15 +73,16 @@ struct ContentView: View {
                 VStack(alignment: .leading, spacing: 12) {
                     header
                     schemePicker
-                    SchemeCard(kind: profile.kind,
+                    SchemeCard(ipText: controller.currentIP ?? "读取中…",
                                isActive: controller.isActive,
-                               ipText: controller.currentIP ?? "读取中…",
+                               appearanceIcon: appearance.iconName,
                                gatewayBytes: controller.liveGatewayBytes,
                                directBytes: controller.liveDirectBytes,
                                slotUsed: controller.diagnostics?.gatewaySlotUsed ?? 0,
                                slotLimit: controller.diagnostics?.gatewaySlotLimit ?? 0,
                                slotOverflow: controller.diagnostics?.gatewaySlotOverflow ?? 0,
-                               palette: palette)
+                               palette: palette,
+                               onToggleAppearance: { cycleAppearance() })
                     routingGroup
                     entriesGroup
                 }
@@ -241,57 +242,16 @@ struct ContentView: View {
         }
     }
 
-    private var primaryGatewayHost: String {
-        if let host = controller.preferredGatewayHost, !host.isEmpty { return host }
-        return activePolicy?.servers.first?.host ?? "—"
-    }
-
-    private var exitCount: Int { activePolicy?.servers.count ?? 0 }
-
-    /// v94：优先用扩展回报的「当前实际在用网关 IP」，没有就退回首选网关。
-    private var currentGatewayIP: String {
-        if let host = controller.diagnostics?.activeGatewayHost, !host.isEmpty { return host }
-        return primaryGatewayHost
-    }
-
     // MARK: - 顶部
 
-    private var headerSubtitle: String {
-        let scheme = shortName(profile.kind)
-        let state = controller.isActive ? "已连接" : "未连接"
-        return "\(scheme) · \(state) · 代理 \(TunnelConstants.listenHost):\(TunnelConstants.listenPort)"
-    }
-
+    /// v96：标题只留「直连免流」并居中；「云盘 · 未连接 · 代理 …」那行与右上角状态/外观都删了，
+    /// 状态与深浅色切换收进方案卡右上角。
     private var header: some View {
-        HStack(alignment: .top, spacing: 10) {
-            VStack(alignment: .leading, spacing: 3) {
-                Text("免流隧道")
-                    .font(.system(size: 25, weight: .bold))
-                    .foregroundStyle(palette.text)
-                Text(headerSubtitle)
-                    .font(.caption)
-                    .foregroundStyle(palette.subText)
-            }
-            Spacer(minLength: 6)
-            VStack(alignment: .trailing, spacing: 8) {
-                Text(controller.isActive ? "运行中" : "待机")
-                    .font(.caption2.weight(.semibold))
-                    .foregroundStyle(controller.isActive ? palette.accent : palette.subText)
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 5)
-                    .background(Capsule().fill(controller.isActive ? palette.accentSoft : palette.subText.opacity(0.10)))
-                Button { cycleAppearance() } label: {
-                    Image(systemName: appearance.iconName)
-                        .font(.system(size: 13, weight: .semibold))
-                        .foregroundStyle(palette.subText)
-                        .frame(width: 30, height: 30)
-                        .background(Circle().fill(palette.card))
-                        .overlay(Circle().stroke(palette.stroke, lineWidth: 1))
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("切换外观（当前 \(appearance.title)）")
-            }
-        }
+        Text("直连免流")
+            .font(.system(size: 25, weight: .bold))
+            .foregroundStyle(palette.text)
+            .frame(maxWidth: .infinity, alignment: .center)
+            .padding(.top, 2)
     }
 
     /// v92：点一次换一种外观（只有深色 / 浅色，默认深色）。
@@ -574,9 +534,10 @@ struct ContentView: View {
             if let exportStatus {
                 Text(exportStatus).font(.caption2).foregroundStyle(palette.subText)
             }
+            // v98：按用户要求改成绿色，和「自检」这类可点动作区分开。
             Button("一键清除缓存") { Task { await clearCache() } }
-                .font(.caption)
-                .foregroundStyle(palette.subText)
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(palette.accent)
         }
     }
 
@@ -737,10 +698,13 @@ struct ContentView: View {
             }
             .min(by: { $0.ms < $1.ms })
         if let best, let endpoint = best.row.endpoint {
-            if let error = controller.setPreferredGateway(endpoint, for: profileOf(kind)) {
+            switch controller.setPreferredGateway(endpoint, for: profileOf(kind)) {
+            case .persisted:
+                gatewaySaveNote = "已按最快网关 \(best.row.host)（\(best.ms)ms）开始，并已写盘"
+            case .memoryOnly:
+                gatewaySaveNote = "已按最快网关 \(best.row.host)（\(best.ms)ms）开始（App Group 不可写，本次运行有效）"
+            case .failed(let error):
                 gatewaySaveNote = "最快是 \(best.row.host)（\(best.ms)ms），写入失败：\(error)"
-            } else {
-                gatewaySaveNote = "已按最快网关 \(best.row.host)（\(best.ms)ms）开始 · \(controller.gatewayPersistNote)"
             }
         } else {
             gatewaySaveNote = "这套出口这次都没测通（或全超时），按原来的网关开隧道…"
@@ -859,15 +823,29 @@ struct ContentView: View {
         }
     }
 
+    /// v96：一键换回内置预设的网关列表（只改界面里的 rows，点「保存网关列表」才落盘 / 生效）。
+    private func restoreDefaultGateways(_ kind: ProxyProfileKind) {
+        let restored = GatewayRow.rows(from: profileOf(kind).defaultPolicy)
+        switch kind {
+        case .pan: panRows = restored
+        case .fraud: fraudRows = restored
+        case .baidu: baiduRows = restored
+        }
+        gatewaySaveNote = "已恢复自带的 \(restored.count) 个网关，点「保存网关列表」生效"
+    }
+
     private func useGateway(_ kind: ProxyProfileKind, _ row: GatewayRow) {
         guard let endpoint = row.endpoint else {
             gatewaySaveNote = "地址或端口不合法，先改好再用"
             return
         }
-        if let error = controller.setPreferredGateway(endpoint, for: profileOf(kind)) {
-            gatewaySaveNote = error
-        } else {
+        switch controller.setPreferredGateway(endpoint, for: profileOf(kind)) {
+        case .persisted:
             gatewaySaveNote = "已把「\(endpoint.name)」设为\(shortName(kind))的优先网关，重连隧道后生效"
+        case .memoryOnly:
+            gatewaySaveNote = "已把「\(endpoint.name)」设为优先网关（App Group 不可写，本次运行有效）"
+        case .failed(let error):
+            gatewaySaveNote = error
         }
     }
 
@@ -1047,6 +1025,11 @@ struct ContentView: View {
                 .font(.caption)
                 .buttonStyle(.borderless)
                 Spacer()
+                Button("恢复自带默认") {
+                    restoreDefaultGateways(kind)
+                }
+                .font(.caption)
+                .buttonStyle(.borderless)
                 Button("保存网关列表") {
                     saveGatewayRows(kind, rows.wrappedValue)
                 }
@@ -1125,11 +1108,8 @@ struct ContentView: View {
 
 }
 
-/// v57：启动隧道后自检不通过时的弹窗文案 —— 先说是什么问题，再说怎么办。
 struct ContentView_Previews: PreviewProvider {
     static var previews: some View {
         ContentView()
     }
 }
-
-/// 可编辑的网关行（TextField 直接绑在它上面，点保存才写盘）。

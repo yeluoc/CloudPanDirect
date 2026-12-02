@@ -40,7 +40,8 @@ final class TunnelController: ObservableObject {
     private var manager: NETunnelProviderManager?
     private var statusObserver: NSObjectProtocol?
     /// v95：本次要用的出口（测完延迟挑最低那条），随 providerConfiguration 下发，不依赖落盘。
-    private var pendingGatewayHost: String?
+    /// v96：按方案分开存，切方案时只清自己那份，不会把 A 的出口带到 B。
+    private var pendingGatewayHosts: [ProxyProfileKind: String] = [:]
     /// v95：App Group 写不进去时（自签 / 巨魔）的内存兜底，本次运行照常生效。
     private var memoryGateway: [ProxyProfileKind: GatewayPolicy] = [:]
     /// v95：每条网关最近一次探测的 HTTP 状态码（403 这类），网关列表里显示标记。
@@ -456,12 +457,21 @@ final class TunnelController: ObservableObject {
     }
 
     /// 把某个网关设成优先：写进 `cloudpan-direct.json` 的 `preferredHost`，隧道下次启动按它排第一。
-    func setPreferredGateway(_ endpoint: GatewayEndpoint, for profile: ProxyProfile = ProfileStore.load()) -> String? {
+    /// v96：结果分三态，界面能如实告诉用户「已写盘 / 只本次生效 / 失败」。
+    enum GatewayApplyOutcome: Equatable {
+        case persisted
+        case memoryOnly
+        case failed(String)
+    }
+
+    func setPreferredGateway(_ endpoint: GatewayEndpoint, for profile: ProxyProfile = ProfileStore.load()) -> GatewayApplyOutcome {
         var policy = effectiveGatewayPolicy(profile) ?? profile.defaultPolicy
         policy.preferredHost = endpoint.host
-        pendingGatewayHost = endpoint.host
+        pendingGatewayHosts[profile.kind] = endpoint.host
+        memoryGateway[profile.kind] = policy
         if ProfileStore.load().kind == profile.kind { preferredGatewayHost = endpoint.host }
-        return writeGatewayPolicy(policy, for: profile)
+        guard ConfigStore.containerURL() != nil else { return .memoryOnly }
+        return ConfigStore.saveGateway(policy, for: profile) ? .persisted : .failed("写入失败：磁盘不可写")
     }
 
     /// 改了反诈白名单后缀后，把已存的反诈配置里的旧后缀一起换掉（配置里跟着体现）。
@@ -501,10 +511,9 @@ final class TunnelController: ObservableObject {
         let result = await probe(endpoint: endpoint, pathHost: policy.pathHost, port: port,
                                  delHost: policy.delHost, identityHeaders: policy.identityHeaders)
         gatewayLatency[trimmed] = result.reachable ? result.milliseconds : -2
-        if let status = result.status {
+        // v96：只在拿到有效状态码时覆盖；探测失败（拿不到状态）不清掉上次的 403 标记。
+        if let status = result.status, status > 0 {
             gatewayStatus[trimmed] = status
-        } else {
-            gatewayStatus.removeValue(forKey: trimmed)
         }
     }
 
@@ -536,24 +545,33 @@ final class TunnelController: ObservableObject {
 
     /// v95：本次下发给扩展的出口：用户刚选的 > 策略里存的。
     private var preferredHostForProvider: String? {
-        if let pending = pendingGatewayHost, !pending.isEmpty { return pending }
+        if let pending = pendingGatewayHosts[ProfileStore.load().kind], !pending.isEmpty { return pending }
         return effectiveGatewayPolicy()?.preferredHost
     }
 
     /// v95：把生效的网关策略编码成 JSON 下发；编码失败就回空串，扩展退回 App Group。
+    /// v96：同一份策略不重复编码 —— key 由出口列表 / 优先项 / 身份头 / 后缀拼成，变了自己失效。
+    private var gatewayJSONCache: (key: String, text: String)?
+
     private func gatewayJSONText() -> String {
         guard var policy = effectiveGatewayPolicy() else { return "" }
         if let host = preferredHostForProvider, !host.isEmpty { policy.preferredHost = host }
+        let key = policy.servers.map { "\($0.host):\($0.port)" }.joined(separator: ",")
+            + "|" + (policy.preferredHost ?? "")
+            + "|" + (policy.identityHeaders?.joined(separator: ";") ?? "")
+            + "|" + policy.pathHost
+        if let cache = gatewayJSONCache, cache.key == key { return cache.text }
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.withoutEscapingSlashes]
         guard let data = try? encoder.encode(policy),
               let text = String(data: data, encoding: .utf8) else { return "" }
+        gatewayJSONCache = (key, text)
         return text
     }
 
     /// 切换方案后刷新「优先网关」显示（网关列表由界面自己重读）。
     func reloadGatewayPolicy() {
-        pendingGatewayHost = nil
+        pendingGatewayHosts.removeValue(forKey: ProfileStore.load().kind)
         preferredGatewayHost = effectiveGatewayPolicy()?.preferredHost
     }
 
@@ -563,9 +581,6 @@ final class TunnelController: ObservableObject {
         ConfigStore.containerURL() != nil
     }
 
-    var logLineCount: Int {
-        ProxyLog.recentLines(limit: 3000).count
-    }
 
     private func probe(endpoint: GatewayEndpoint,
                        pathHost: String,
@@ -703,16 +718,27 @@ final class TunnelController: ObservableObject {
         clearLocalCounters()
         currentIP = nil
         currentIPNote = nil
-        Self.clearTemporaryFiles()
+        // v98（评审 MAJOR）：删文件不在主线程做，避免 tmp 里文件多时界面卡一下。
+        await Task.detached(priority: .utility) { Self.clearTemporaryFiles() }.value
     }
 
-    private static func clearTemporaryFiles() {
+    /// v98（评审 MAJOR）：只删自己导出的文件（诊断 txt、配置 json）。
+    /// 原来整个 tmp 目录清空 —— 会把系统/其它组件放在 tmp 的东西一起删掉，误伤面太大。
+    nonisolated private static func clearTemporaryFiles() {
         let manager = FileManager.default
         let dir = manager.temporaryDirectory
         guard let items = try? manager.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil) else { return }
-        for item in items {
+        for item in items where isOwnTemporaryFile(item) {
             try? manager.removeItem(at: item)
         }
+    }
+
+    nonisolated private static func isOwnTemporaryFile(_ url: URL) -> Bool {
+        let name = url.lastPathComponent
+        return name.hasPrefix("CloudPanDirect诊断-")
+            || name.hasPrefix("svpn")        // svpn.json / fraud-svpn.json / baidu-svpn.json
+            || name.hasPrefix("fraud-svpn")
+            || name.hasPrefix("baidu-svpn")
     }
 
     /// 自动查出口 IP：问一次外部服务，看这条隧道真正的出口 IP。
@@ -754,15 +780,9 @@ final class TunnelController: ObservableObject {
 
     func resetTraffic() async {
         guard let session = manager?.connection as? NETunnelProviderSession else { return }
-        _ = try? await withCheckedThrowingContinuation { (cont: CheckedContinuation<Data?, Error>) in
-            do {
-                try session.sendProviderMessage(Data("resetTraffic".utf8)) { data in
-                    cont.resume(returning: data)
-                }
-            } catch {
-                cont.resume(throwing: error)
-            }
-        }
+        // v98（评审 MAJOR）：加 2 秒超时。原来扩展不回包时 continuation 永不 resume，
+        // 启动自动清理与「一键清除缓存」会一直挂着（和 v85 修的 providerMessage 同类问题）。
+        _ = await providerMessage(session, "resetTraffic", timeout: 2)
         clearLocalCounters()
         await refreshDiagnostics()
     }
@@ -1019,8 +1039,6 @@ struct TunnelDiagnostics: Decodable {
     let gatewayServers: [String]?
     let activeGateway: String?
     let proxyAddressMode: String?
-    /// 是否因为「系统没采纳代理」自动回退过路由。
-    let autoReverted: Bool?
     /// 隧道内收到的、发往 80/443 的 TCP SYN 数量（正常应为 0）。
     let webSynLeaked: Int?
     /// 隧道内收到的 UDP 包数：腾讯视频离线下载、QUIC、语音都在这类。
@@ -1040,13 +1058,10 @@ struct TunnelDiagnostics: Decodable {
     let trafficDirect: Int?
     let trafficProxyGw: Int?
     let trafficStackGw: Int?
-    let trafficSince: String?
     /// 扩展自身出网自检结果。
     let extProbe: String?
     /// 扩展侧网关探测：白名单域名 vs 真实目标 的 CONNECT 状态。
     let gatewayProbe: String?
-    /// 「云盘直连.apk」里 svpn.json 指的那条出口（220.181.7.1:443）探测结果。
-    let apkExitProbe: String?
     /// v94：当前实际在用网关的 IP（首页「网关」行的副标题用），拿不到时回退首选网关。
     let activeGatewayHost: String?
     /// 网关并发占用（软上限，超发仍放行）。
@@ -1089,11 +1104,6 @@ struct TunnelDiagnostics: Decodable {
         return name.isEmpty ? "尚未建立隧道" : name
     }
 
-    var trafficDirectText: String { TrafficFormat.bytes(trafficDirect ?? 0) }
-    var trafficBreakdownText: String {
-        let since = trafficSince.map { "（自 \($0) 起）" } ?? ""
-        return "代理路径 \(TrafficFormat.bytes(trafficProxyGw ?? 0)) · 用户态栈 \(TrafficFormat.bytes(trafficStackGw ?? 0))\(since)"
-    }
 
     var addressModeText: String {
         ProxyAddressMode(rawValue: proxyAddressMode ?? "")?.displayName ?? "未知"
@@ -1123,7 +1133,6 @@ struct TunnelDiagnostics: Decodable {
             gatewayServers: nil,
             activeGateway: nil,
             proxyAddressMode: nil,
-            autoReverted: nil,
             webSynLeaked: nil,
             udpPackets: nil,
             usTcp: nil,
@@ -1138,10 +1147,8 @@ struct TunnelDiagnostics: Decodable {
             trafficDirect: nil,
             trafficProxyGw: nil,
             trafficStackGw: nil,
-            trafficSince: nil,
             extProbe: nil,
             gatewayProbe: nil,
-            apkExitProbe: nil,
             activeGatewayHost: nil,
             gatewaySlot: nil,
             gatewaySlotUsed: nil,

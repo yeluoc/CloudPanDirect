@@ -53,8 +53,6 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     private var extProbeText = "未测"
     /// 扩展侧网关探测：白名单域名 vs 真实目标 的裸 CONNECT 状态。
     private var gatewayProbeText = "未测"
-    /// 「云盘直连.apk」里 svpn.json 指的那条出口（明文 squid 220.181.7.1:443）探测结果。
-    private var apkExitProbeText = "未测"
     private var watchdogTimer: DispatchSourceTimer?
 
     /// 启动阶段的看门狗：到点无论如何先让隧道就绪，避免扩展被系统判超时。
@@ -147,9 +145,6 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                 DispatchQueue.global().asyncAfter(deadline: .now() + 6) {
                     self.probeGatewaySides()
                 }
-                DispatchQueue.global().asyncAfter(deadline: .now() + 8) {
-                    self.probeApkExit()
-                }
                 self.logReady(proxyReady: ok)
                 finish.call(nil)
             }
@@ -188,9 +183,6 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             return
         }
         let traffic = TrafficMeter.shared
-        let sinceFormatter = DateFormatter()
-        sinceFormatter.dateFormat = "HH:mm:ss"
-        let sinceText = sinceFormatter.string(from: traffic.startedAt)
         let slot = GatewaySlot.shared.snapshot()
         let payload: [String: Any] = [
             "running": true,
@@ -200,13 +192,11 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             "name": activeConfig.name,
             "note": activeConfig.note,
             "packetCount": packetCount,
-            "proxyConnections": proxyServer?.connectionCount ?? 0,
+            "proxyConnections": proxyServer?.connectionCountSnapshot ?? 0,
             "settingsApplied": settingsApplied,
             "fullTunnel": routingEnabled,
-            "autoReverted": autoReverted,
             "extProbe": extProbeText,
             "gatewayProbe": gatewayProbeText,
-            "apkExitProbe": apkExitProbeText,
             "gatewaySlot": proxyServer?.gatewaySlotText ?? "未就绪",
             "gatewaySlotUsed": slot.count,
             "gatewaySlotLimit": slot.capacity,
@@ -226,7 +216,6 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             "trafficDirect": traffic.directBytes,
             "trafficProxyGw": traffic.proxyGateway,
             "trafficStackGw": traffic.stackGateway,
-            "trafficSince": sinceText,
             "scope": scope.rawValue,
             "matchHosts": activeConfig.matchHosts,
             "boundHosts": proxyServer?.boundHosts ?? [],
@@ -433,80 +422,6 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     /// 扩展侧探测：同一网关分别对「白名单域名」和「真实目标」发裸 CONNECT，
     /// 用来判定网关到底肯不肯承载非云盘流量。
     /// 必须在扩展里测：隧道接管默认路由后，App 进程的裸 TCP 会被隧道吞掉，测不出来。
-    /// APK 里 `assets/svpn.json` 指定的出口：明文 squid 代理 `220.181.7.1:443`，
-    /// https 侧首行末尾注入 `@hydownload.pan.wo.cn` 并删掉 Host / X-Online-Host；
-    /// http 侧再加 `Host: 153.3.236.22` 与 `X-T5-Auth: 683556433`。
-    /// 这里把这几种形态各发一遍，看联通网内到底认哪一种。
-    private func probeApkExit() {
-        let host = "220.181.7.1"
-        let cases: [(String, String)] = [
-            ("GET pan+Host", "GET http://hydownload.pan.wo.cn/ HTTP/1.1\r\nHost: hydownload.pan.wo.cn\r\nConnection: close\r\nUser-Agent: probe\r\n\r\n"),
-            ("GET baidu@pan", "GET http://www.baidu.com/@hydownload.pan.wo.cn HTTP/1.1\r\nConnection: close\r\nUser-Agent: probe\r\n\r\n"),
-            ("GET baidu+T5", "GET http://www.baidu.com/ HTTP/1.1\r\nHost: 153.3.236.22\r\nX-T5-Auth: 683556433\r\nConnection: close\r\nUser-Agent: probe\r\n\r\n"),
-            ("CONNECT pan", "CONNECT hydownload.pan.wo.cn:443 HTTP/1.1\r\n\r\n"),
-            ("免流形态", "CONNECT www.baidu.com:443@hydownload.pan.wo.cn HTTP/1.1\r\n\r\n")
-        ]
-        let lock = NSLock()
-        var results = [String](repeating: "", count: cases.count)
-        var done = 0
-        for (index, item) in cases.enumerated() {
-            probeRaw(host: host, port: 443, payload: item.1) { code in
-                lock.lock()
-                results[index] = "\(item.0) \(code)"
-                done += 1
-                let finished = done == cases.count
-                let text = results.filter { !$0.isEmpty }.joined(separator: " · ")
-                lock.unlock()
-                if finished {
-                    self.apkExitProbeText = text
-                    ProxyLog.info("PROBE APK 出口：\(text)")
-                }
-            }
-        }
-    }
-
-    /// 裸 TCP 发一段明文，回第一行状态码（解析不出就回「非HTTP」，连不上回原因）。
-    private func probeRaw(host: String, port: UInt16, payload: String, done: @escaping (String) -> Void) {
-        guard let nwPort = NWEndpoint.Port(rawValue: port) else {
-            done("端口非法")
-            return
-        }
-        let once = OnceFlag()
-        let parameters = NWParameters.tcp
-        parameters.allowLocalEndpointReuse = true
-        let connection = NWConnection(host: NWEndpoint.Host(host), port: nwPort, using: parameters)
-        let finish: (String) -> Void = { text in
-            once.run {
-                connection.cancel()
-                done(text)
-            }
-        }
-        DispatchQueue.global().asyncAfter(deadline: .now() + 6) { finish("超时") }
-        connection.stateUpdateHandler = { state in
-            switch state {
-            case .ready:
-                connection.send(content: Data(payload.utf8), completion: .contentProcessed { error in
-                    if error != nil {
-                        finish("发送失败")
-                        return
-                    }
-                    connection.receive(minimumIncompleteLength: 1, maximumLength: 4096) { data, _, isComplete, _ in
-                        if let data, let status = GatewayHandshake.statusCode(in: data) {
-                            finish("\(status)")
-                        } else {
-                            finish(isComplete ? "断开" : "非HTTP")
-                        }
-                    }
-                })
-            case .failed:
-                finish("连不上")
-            default:
-                break
-            }
-        }
-        connection.start(queue: DispatchQueue.global())
-    }
-
     private func probeGatewaySides() {
         guard let policy = gatewayPolicy, let endpoint = policy.servers.first else {
             gatewayProbeText = "未启用网关"
@@ -618,7 +533,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
 
     private func checkLeak(force: Bool = false) {
         guard routingEnabled, !autoReverted else { return }
-        let connections = proxyServer?.connectionCount ?? 0
+        let connections = proxyServer?.connectionCountSnapshot ?? 0
         // 旧判据要求「代理 0 连接」，结果接管后 3 条连接进来了、32 个网页 SYN 还是落进隧道，
         // 判据永远不成立，手机就一直是「半通半死」。改成看比例：泄漏显著多于代理连接就认输。
         // v26：只有「代理一条连接都没收到」时才认输。原来的判据是「泄漏数 > max(2, 连接数×3)」，

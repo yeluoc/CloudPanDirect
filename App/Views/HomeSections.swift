@@ -1,29 +1,18 @@
 import SwiftUI
 
-/// v95：方案卡 —— 把「当前 IP」和「免流 / 计费 / 网关并发」都收进这一张卡。
-///
-/// 按用户要求删掉了「免流身份」那一行和下面的三个标签：身份在 CONNECT 时自动拼，日常看它没意义；
-/// 参数（网关数 / 首选 / 配置名）在「网关」「配置」里都有，不必在首页重复。
-/// 现在卡片就三行：标题（带运行状态点）→ IP → 三栏指标。
+/// v96：方案卡 —— 只剩两行：第一行左边当前 IP（与下面「免流」左对齐）、右上角运行状态与外观按钮；
+/// 第二行是三栏指标。标题「云盘直连」与状态圆点在用户要求下删掉，避免和顶部标题重复。
 struct SchemeCard: View {
-    let kind: ProxyProfileKind
-    let isActive: Bool
-    /// 当前出口 IP（右上角挪到第二行，颜色：值用 accent、标签用 onSchemeSub）。
     let ipText: String
+    let isActive: Bool
+    let appearanceIcon: String
     let gatewayBytes: Int
     let directBytes: Int
     let slotUsed: Int
     let slotLimit: Int
     let slotOverflow: Int
     let palette: AppPalette
-
-    private var title: String {
-        switch kind {
-        case .pan: return "云盘直连"
-        case .fraud: return "反诈直连"
-        case .baidu: return "百度直连"
-        }
-    }
+    let onToggleAppearance: () -> Void
 
     private var slotValue: String {
         slotLimit > 0 ? "\(slotUsed)/\(slotLimit)" : "—"
@@ -42,36 +31,48 @@ struct SchemeCard: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 9) {
-            HStack(spacing: 8) {
-                Circle()
-                    .fill(isActive ? palette.accent : palette.onSchemeSub.opacity(0.45))
-                    .frame(width: 8, height: 8)
-                Text(title)
-                    .font(.system(size: 17, weight: .bold))
-                    .foregroundStyle(palette.onSchemeText)
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(alignment: .center, spacing: 8) {
+                // 与三栏里的文字保持同样的 12pt 内边距，「IP」才会和「免流」对齐。
+                HStack(alignment: .firstTextBaseline, spacing: 6) {
+                    Text("IP")
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(palette.onSchemeSub)
+                    Text(ipText)
+                        .font(.system(size: 13, weight: .semibold, design: .monospaced))
+                        .foregroundStyle(palette.accent)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.7)
+                        .textSelection(.enabled)
+                }
+                .padding(.horizontal, 12)
+
                 Spacer(minLength: 6)
+
+                HStack(spacing: 8) {
+                    Text(isActive ? "运行中" : "待机")
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .foregroundStyle(isActive ? palette.accent : palette.onSchemeSub)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4)
+                        .background(Capsule().fill(isActive ? palette.accentSoft : palette.onSchemeSub.opacity(0.12)))
+                    Button(action: onToggleAppearance) {
+                        Image(systemName: appearanceIcon)
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundStyle(palette.onSchemeSub)
+                            .frame(width: 26, height: 26)
+                            .background(Circle().fill(palette.onSchemeSub.opacity(0.14)))
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("切换深浅色")
+                }
             }
 
-            HStack(alignment: .firstTextBaseline, spacing: 6) {
-                Text("IP")
-                    .font(.system(size: 10.5))
-                    .foregroundStyle(palette.onSchemeSub)
-                Text(ipText)
-                    .font(.system(size: 13, weight: .semibold, design: .monospaced))
-                    .foregroundStyle(palette.accent)
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.7)
-                    .textSelection(.enabled)
-                Spacer(minLength: 0)
-            }
-
-            HStack(alignment: .top, spacing: 0) {
+            // v97：按用户要求去掉三栏之间的竖线，「超发 N 次」直接跟在数值后面同行显示。
+            HStack(alignment: .top, spacing: 8) {
                 metric("免流", TrafficFormat.bytes(gatewayBytes), palette.accent, "")
-                metricDivider
                 metric("计费", TrafficFormat.bytes(directBytes), palette.warn, "")
-                metricDivider
-                metric("网关并发", slotValue, slotColor, slotFootnote)
+                metric("网关并发", slotValue, slotColor, slotFootnote, hugContent: true)
             }
         }
         .padding(15)
@@ -89,34 +90,34 @@ struct SchemeCard: View {
         )
     }
 
-    private func metric(_ title: String, _ value: String, _ color: Color, _ footnote: String) -> some View {
+    private func metric(_ title: String, _ value: String, _ color: Color, _ footnote: String,
+                        hugContent: Bool = false) -> some View {
         VStack(alignment: .leading, spacing: 4) {
             Text(title)
                 .font(.system(size: 10.5))
                 .foregroundStyle(palette.onSchemeSub)
-            Text(value)
-                .font(.system(size: 18, weight: .bold, design: .rounded))
-                .foregroundStyle(color)
-                .lineLimit(1)
-                .minimumScaleFactor(0.62)
-            // 固定高度占位：有没有「超发 N 次」都不改变卡片高度。
-            Text(footnote)
-                .font(.system(size: 9.5, weight: .medium))
-                .foregroundStyle(palette.warn)
-                .lineLimit(1)
-                .frame(height: 12, alignment: .leading)
-                .opacity(footnote.isEmpty ? 0 : 1)
+            // 固定行高：有没有「超发 N 次」都不改变卡片高度，三栏也一直对齐。
+            HStack(alignment: .firstTextBaseline, spacing: 4) {
+                Text(value)
+                    .font(.system(size: 18, weight: .bold, design: .rounded))
+                    .foregroundStyle(color)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.62)
+                if !footnote.isEmpty {
+                    Text(footnote)
+                        .font(.system(size: 9, weight: .medium))
+                        .foregroundStyle(palette.warn)
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
+                }
+            }
+            .frame(height: 22, alignment: .leading)
         }
         .padding(.horizontal, 12)
-        .frame(maxWidth: .infinity, alignment: .leading)
+        .frame(maxWidth: hugContent ? nil : .infinity, alignment: .leading)
+        .fixedSize(horizontal: hugContent, vertical: false)
     }
 
-    private var metricDivider: some View {
-        Rectangle()
-            .fill(palette.onSchemeSub.opacity(0.25))
-            .frame(width: 1)
-            .padding(.vertical, 2)
-    }
 }
 
 /// v92：首页分组卡 —— 一组入口行，行间一条细线，整组一张圆角卡。

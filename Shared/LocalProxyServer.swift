@@ -1,21 +1,6 @@
 import Foundation
 import Network
 
-public enum ProxyServerError: LocalizedError {
-    case invalidPort
-    case listenerFailed
-
-    public var errorDescription: String? {
-        switch self {
-        case .invalidPort:
-            return "本地代理端口不合法"
-        case .listenerFailed:
-            return "本地代理监听启动失败"
-        }
-    }
-}
-
-
 /// 免流网关选择器：记住上一个可用的网关，下次优先用它，失败再顺次换。
 final class GatewaySelector {
     private let servers: [GatewayEndpoint]
@@ -65,6 +50,9 @@ public final class LocalProxyServer {
     private var sessions: [UUID: ProxySession] = [:]
     /// 已接受的客户端连接数，用于诊断展示。
     private(set) var connectionCount = 0
+    /// v98（评审 MAJOR）：诊断线程读计数走这里。原来直接读 `connectionCount`，
+    /// 而它在 accept 里不在同一个串行队列上自增，属于跨线程读写同一变量。
+    var connectionCountSnapshot: Int { queue.sync { connectionCount } }
     /// 已成功绑定的监听地址。
     private(set) var boundHosts: [String] = []
     /// 最近一次握手成功的网关名 / 网关 IP（v95：IP 单独记，同名网关也不会对错）。
@@ -209,8 +197,10 @@ public final class LocalProxyServer {
             },
             allowlistKind: allowlistKind
         )
-        connectionCount += 1
-        queue.async { self.sessions[session.id] = session }
+        queue.async {
+            self.connectionCount += 1
+            self.sessions[session.id] = session
+        }
         session.start()
     }
 }

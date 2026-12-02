@@ -235,7 +235,3 @@ struct BillingAlertLogView: View {
             }
     }
 }
-
-/// v79：域名直连名单编辑器。
-/// v88：名单按方案分三份（云盘 / 反诈 / 百度），顶部切换看哪一份；隧道只用当前方案那一份。
-/// 名单存 App Group UserDefaults，扩展侧 2 秒刷新一次，改完不用重连隧道。

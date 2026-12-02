@@ -8,13 +8,6 @@ enum AppearanceMode: String {
     case dark
     case light
 
-    var title: String {
-        switch self {
-        case .dark: return "深色"
-        case .light: return "浅色"
-        }
-    }
-
     /// 顶部切换按钮上的图标（显示的是「当前」外观）。
     var iconName: String {
         switch self {

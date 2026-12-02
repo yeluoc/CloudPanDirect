@@ -52,6 +52,16 @@ struct ContentView: View {
     @State private var gatewaySaveNote: String?
     /// v57：启动隧道后自检不通过时的提示。
     @State private var selfCheckAlert: String?
+    /// v90：外观（跟随系统/浅色/深色），存 UserDefaults，改完立即生效。
+    @AppStorage(AppearancePreference.key) private var appearanceRaw = AppearanceMode.system.rawValue
+    /// v90：当前方案的网关策略缓存 —— 避免每次 body 重绘都去读一次 App Group 的 JSON。
+    @State private var activePolicy: GatewayPolicy? = ConfigStore.loadGateway()
+    @Environment(\.colorScheme) private var colorScheme
+
+    private var palette: AppPalette { AppPalette.resolve(colorScheme) }
+    private var appearance: AppearanceMode {
+        AppearanceMode(rawValue: appearanceRaw) ?? .system
+    }
 
     var body: some View {
         NavigationStack {
@@ -102,11 +112,29 @@ struct ContentView: View {
                         .buttonStyle(.borderless)
                     }
                 }
-                Section("状态") {
-                    tunnelRow(.pan)
-                    tunnelRow(.fraud)
-                    tunnelRow(.baidu)
+                Section {
+                    Picker("方案", selection: Binding(get: { profile.kind }, set: { selectScheme($0) })) {
+                        Text("云盘").tag(ProxyProfileKind.pan)
+                        Text("反诈").tag(ProxyProfileKind.fraud)
+                        Text("百度").tag(ProxyProfileKind.baidu)
+                    }
+                    .pickerStyle(.segmented)
+
+                    SchemeCard(kind: profile.kind,
+                               policy: activePolicy,
+                               isActive: controller.isActive,
+                               isBusy: controller.isBusy,
+                               preferredGateway: controller.preferredGatewayHost,
+                               palette: palette) { toggleScheme() }
+
+                    TrafficRingCard(gatewayRate: controller.gatewayRateNow,
+                                    directRate: controller.directRateNow,
+                                    gatewayBytes: controller.liveGatewayBytes,
+                                    directBytes: controller.liveDirectBytes,
+                                    series: controller.trafficSeries,
+                                    palette: palette)
                 }
+                .listRowBackground(Color.clear)
 
                 DisclosureGroup(isExpanded: $showingRules) {
                     ForEach(ruleLines, id: \.self) { line in
@@ -122,6 +150,13 @@ struct ContentView: View {
                 }
                 .onChange(of: profile.kind) { _ in refreshRules() }
                 .onAppear { refreshRules() }
+
+                Section("外观") {
+                    AppearancePicker(mode: Binding(get: { appearance }, set: { appearanceRaw = $0.rawValue }))
+                    Text("深色/浅色只影响界面配色，隧道与免流行为完全不变。选「跟随系统」就跟着 iOS 的深色模式走。")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
 
                 Section("配置") {
                     Button {
@@ -431,6 +466,8 @@ struct ContentView: View {
                         .foregroundStyle(.secondary)
                 }
             }
+            .scrollContentBackground(.hidden)
+            .background(palette.background)
             .navigationTitle("联通直连")
             .navigationBarTitleDisplayMode(.inline)
             .scrollDismissesKeyboard(.immediately)
@@ -497,6 +534,7 @@ struct ContentView: View {
             .task {
                 await controller.fetchCurrentIP()
             }
+            .preferredColorScheme(appearance.colorScheme)
         }
     }
 
@@ -526,56 +564,36 @@ struct ContentView: View {
     /// 切方案、展开面板、改完配置/后缀/网关都会调它 —— 面板因此会跟着变，不再一直显示启动隧道时的旧规则。
     private func refreshRules() {
         let current = profile
-        ruleLines = RuleEngine.summaryLines(config: ConfigStore.load(profile: current),
-                                            gateway: ConfigStore.loadGateway(current))
+        let policy = ConfigStore.loadGateway(current)
+        activePolicy = policy
+        ruleLines = RuleEngine.summaryLines(config: ConfigStore.load(profile: current), gateway: policy)
     }
 
-    /// 一条隧道开关：打开哪条，扩展就用哪套配置与出口。
-    private func tunnelRow(_ kind: ProxyProfileKind) -> some View {
-        Toggle(isOn: Binding(
-            get: { controller.isActive && profile.kind == kind },
-            set: { newValue in
-                Task {
-                    if newValue {
-                        await enableTunnel(kind)
-                    } else {
-                        controller.stop()
-                    }
-                }
-            }
-        )) {
-            VStack(alignment: .leading, spacing: 2) {
-                HStack(spacing: 8) {
-                    Circle()
-                        .fill(controller.isActive && profile.kind == kind
-                              ? Color.green
-                              : Color.secondary.opacity(0.35))
-                        .frame(width: 9, height: 9)
-                    Text(kind == .pan ? "云盘直连" : (kind == .fraud ? "反诈直连" : "百度直连"))
-                        .font(.headline)
-                    if controller.isBusy && profile.kind == kind {
-                        ProgressView()
-                            .scaleEffect(0.6)
-                    }
-                }
-                Text(tunnelSubtitle(kind))
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
-            }
+    /// v90：方案卡上的启停按钮（等价于原来那条 Toggle）。
+    private func toggleScheme() {
+        if controller.isActive {
+            controller.stop()
+        } else {
+            Task { await enableTunnel(profile.kind) }
         }
-        .disabled(controller.isBusy)
     }
 
-    /// 三条隧道的副标题：配置文件名 + 免流身份 + 出口数量，避免三行看起来一样。
-    private func tunnelSubtitle(_ kind: ProxyProfileKind) -> String {
-        let gatewayCount = gatewayRows(kind).count
-        switch kind {
-        case .pan:
-            return "配置 svpn.json · 后缀 hydownload.pan.wo.cn · \(gatewayCount) 个网关"
-        case .fraud:
-            return "配置 fraud-svpn.json · 后缀 \(fraudVariant == 0 ? fraudSuffixA : fraudSuffixB) · \(gatewayCount) 个网关"
-        case .baidu:
-            return "配置 baidu-svpn.json · 请求头 Host 153.3.236.22:443 + X-T5-Auth · \(gatewayCount) 个出口"
+    /// v90：顶部方案分段切换。没开隧道时只换方案；已开隧道则切过去并重启（间隔 0.6 秒）。
+    private func selectScheme(_ kind: ProxyProfileKind) {
+        guard kind != profile.kind else { return }
+        var next = profile
+        next.kind = kind
+        ProfileStore.save(next)
+        profile = next
+        refreshRules()
+        controller.reloadConfig()
+        controller.reloadGatewayPolicy()
+        guard controller.isActive else { return }
+        gatewaySaveNote = "已切到\(shortName(kind))，正在重启隧道（间隔 0.6 秒）…"
+        Task {
+            controller.stop()
+            try? await Task.sleep(nanoseconds: 600_000_000)
+            await controller.start()
         }
     }
 
@@ -995,81 +1013,6 @@ struct ContentView: View {
 }
 
 /// v57：启动隧道后自检不通过时的弹窗文案 —— 先说是什么问题，再说怎么办。
-enum SelfCheckAdvice {
-    static func text(for result: String) -> String {
-        if result.contains("用户态栈接管") {
-            return "系统代理没被系统采纳，但请求已被隧道内的用户态栈接管，照样走网关、照样免流，效果一样，可以忽略这条提示。\n\n想消掉它：到「设置 → 通用 → VPN 与设备管理」确认本 App 的 VPN 配置已允许，然后断开、重开一次隧道。"
-        }
-        if result.contains("只以 IP 包进了隧道") {
-            return "请求只以 IP 包进了隧道、没建成 TCP，说明这条流量是 UDP/QUIC。这类不过联通网关，不免流。\n\n怎么办：用普通 HTTPS 网页再试（App 的 HTTP/3、视频的 QUIC 免不了流，只能走 HTTP/2）。"
-        }
-        if result.contains("这次没观察到新连接") {
-            // v82：自检已改成一次性会话，不再输出「完全绕过了隧道」那种结论；
-            // 这里按系统代理状态分两档给建议：已设置=采样时差，未设置=代理没被收下。
-            if result.contains("系统代理：未设置") {
-                return "请求成功了，但隧道没接管这条流量：系统代理显示「未设置」，说明 App 下发的代理配置没有被系统收下。\n\n怎么办：①到「设置 → 通用 → VPN 与设备管理」允许本 App 的 VPN 配置；②关掉再打开「代理范围」里的「接管默认路由」；③断开重开隧道后重试。"
-            }
-            return "请求成功了，但这次没观察到新连接：系统代理已设置，多数是采样时差，免流不受影响。\n\n想确认：等 3 秒再点一次自检，或直接看「连接明细」里有没有 SESSION 行。"
-        }
-        if result.contains("请求失败") {
-            return "请求失败，隧道没连上外网。\n\n怎么办：①确认当前是联通流量、不是 WiFi；②展开「免流出口」点「刷新全部延迟」，换一个延迟低的网关；③断开重开隧道再试。"
-        }
-        return "自检没有读到「系统代理已生效」。\n\n怎么办：断开重开隧道；仍不行就点「导出诊断日志」发回来。"
-    }
-}
-
-/// 直接编辑与 `svpn.json` 同构的配置文本，保存前会做结构与取值校验。
-struct ConfigEditorView: View {
-
-    let title: String
-    let initialText: String
-    let onSave: (String) -> String?
-
-    @Environment(\.dismiss) private var dismiss
-    @State private var text: String = ""
-    @State private var errorText: String?
-
-    var body: some View {
-        NavigationStack {
-            VStack(alignment: .leading, spacing: 12) {
-                if let errorText {
-                    Text(errorText)
-                        .font(.footnote)
-                        .foregroundStyle(.red)
-                }
-                TextEditor(text: $text)
-                    .font(.system(.footnote, design: .monospaced))
-                    .autocorrectionDisabled()
-                    .textInputAutocapitalization(.never)
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 8)
-                            .stroke(Color.secondary.opacity(0.3))
-                    )
-            }
-            .padding()
-            .navigationTitle(title)
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button("取消") { dismiss() }
-                }
-                ToolbarItem(placement: .confirmationAction) {
-                    Button("保存") {
-                        if let message = onSave(text) {
-                            errorText = message
-                        } else {
-                            dismiss()
-                        }
-                    }
-                }
-            }
-            .onAppear {
-                if text.isEmpty { text = initialText }
-            }
-        }
-    }
-}
-
 struct ContentView_Previews: PreviewProvider {
     static var previews: some View {
         ContentView()
@@ -1077,329 +1020,3 @@ struct ContentView_Previews: PreviewProvider {
 }
 
 /// 可编辑的网关行（TextField 直接绑在它上面，点保存才写盘）。
-struct GatewayRow: Identifiable {
-    let id = UUID()
-    var name: String
-    var host: String
-    var port: String
-
-    static func rows(from policy: GatewayPolicy) -> [GatewayRow] {
-        policy.servers.map { GatewayRow(name: $0.name, host: $0.host, port: String($0.port)) }
-    }
-
-    var endpoint: GatewayEndpoint? {
-        let trimmed = host.trimmingCharacters(in: .whitespaces)
-        guard !trimmed.isEmpty, let value = Int(port.trimmingCharacters(in: .whitespaces)),
-              (1...65535).contains(value) else { return nil }
-        return GatewayEndpoint(name: name.trimmingCharacters(in: .whitespaces).isEmpty ? trimmed : name, host: trimmed, port: value)
-    }
-}
-
-/// 待分享的导出文件（URL 本身不满足 Identifiable，套一层给 `.sheet(item:)` 用）。
-struct ExportFile: Identifiable {
-    let id = UUID()
-    let url: URL
-}
-
-/// 系统分享面板：AirDrop / 存储到「文件」/ 微信 都能把导出文件发出去。
-struct ShareSheet: UIViewControllerRepresentable {
-    let items: [Any]
-
-    func makeUIViewController(context: Context) -> UIActivityViewController {
-        UIActivityViewController(activityItems: items, applicationActivities: nil)
-    }
-
-    func updateUIViewController(_ uiViewController: UIActivityViewController, context: Context) {}
-}
-
-/// 内置免流配置原文（Mihomo X v1.9.82 `data/proxies/*.yaml`）：只读展示，可导出。
-struct PresetConfigView: View {
-    let profile: ProxyProfile
-
-    @Environment(\.dismiss) private var dismiss
-    @State private var exportFile: ExportFile?
-
-    private var text: String { ConfigStore.rawJSON(for: profile) }
-
-    private var summary: String {
-        let gatewayCount = ConfigStore.loadGateway(profile)?.servers.count ?? 0
-        let identity: String
-        switch profile.kind {
-        case .pan: identity = "hydownload.pan.wo.cn（@后缀）"
-        case .fraud: identity = "\(profile.fraudSuffix)（@后缀）"
-        case .baidu: identity = "Host 153.3.236.22:443 + X-T5-Auth（请求头）"
-        }
-        return [
-            "方案：\(profile.title)",
-            "配置文件：\(profile.kind.configFileName)",
-            "免流身份：\(identity)",
-            "网关：\(gatewayCount) 个",
-            "直连名单：\(DirectAllowlist.domains(for: profile.kind).count) 条（本方案专用）"
-        ].joined(separator: "\n")
-    }
-
-    var body: some View {
-        NavigationStack {
-            ScrollView {
-                VStack(alignment: .leading, spacing: 10) {
-                    Text(summary)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                    Text(text)
-                        .font(.system(.caption, design: .monospaced))
-                        .textSelection(.enabled)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                }
-                .padding()
-            }
-            .navigationTitle("当前使用的配置")
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button("关闭") { dismiss() }
-                }
-                ToolbarItem(placement: .confirmationAction) {
-                    Button("导出") {
-                        let url = FileManager.default.temporaryDirectory
-                            .appendingPathComponent("\(profile.kind.configFileName)")
-                        try? text.write(to: url, atomically: true, encoding: .utf8)
-                        exportFile = ExportFile(url: url)
-                    }
-                }
-            }
-            .sheet(item: $exportFile) { file in
-                ShareSheet(items: [file.url])
-            }
-        }
-    }
-}
-
-
-/// v66：App 内直接看当前日志，不用先导出。
-struct LiveLogView: View {
-
-    @Environment(\.dismiss) private var dismiss
-    @State private var text = ""
-
-    var body: some View {
-        NavigationStack {
-            ScrollView {
-                Text(text.isEmpty ? "日志还是空的（隧道还没产生流量）。" : text)
-                    .font(.caption.monospaced())
-                    .textSelection(.enabled)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding()
-            }
-            .navigationTitle("当前日志")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .topBarLeading) {
-                    Button("刷新") { load() }
-                }
-                ToolbarItem(placement: .topBarTrailing) {
-                    Button("完成") { dismiss() }
-                }
-            }
-            .refreshable { load() }
-            .onAppear { load() }
-        }
-    }
-
-    private func load() {
-        text = ProxyLog.recentLines(limit: 800).joined(separator: "\n")
-    }
-}
-
-/// v77：计费异常日志查看器。日志落在 App Group 的 `billing-alerts/`，不随启动清日志消失。
-struct BillingAlertLogView: View {
-    struct LogFile: Identifiable {
-        let id: String
-        let text: String
-    }
-
-    @Environment(\.dismiss) private var dismiss
-    @State private var files: [LogFile] = []
-
-    var body: some View {
-        NavigationStack {
-            List {
-                if files.isEmpty {
-                    Text("还没有计费异常日志")
-                        .foregroundStyle(.secondary)
-                }
-                ForEach(files) { file in
-                    NavigationLink(file.id) {
-                        ScrollView {
-                            Text(file.text)
-                                .font(.caption.monospaced())
-                                .textSelection(.enabled)
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                                .padding()
-                        }
-                        .navigationTitle(file.id)
-                        .navigationBarTitleDisplayMode(.inline)
-                    }
-                }
-            }
-            .navigationTitle("计费异常日志")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .topBarTrailing) {
-                    Button("完成") { dismiss() }
-                }
-            }
-            .refreshable { load() }
-            .onAppear { load() }
-        }
-    }
-
-    private func load() {
-        guard let base = ConfigStore.containerURL() else { return }
-        let dir = base.appendingPathComponent("billing-alerts", isDirectory: true)
-        let urls = (try? FileManager.default.contentsOfDirectory(
-            at: dir,
-            includingPropertiesForKeys: [.contentModificationDateKey])) ?? []
-        files = urls
-            .filter { $0.pathExtension == "txt" }
-            .sorted { $0.lastPathComponent > $1.lastPathComponent }
-            .compactMap { url in
-                guard let text = try? String(contentsOf: url, encoding: .utf8) else { return nil }
-                return LogFile(id: url.lastPathComponent, text: text)
-            }
-    }
-}
-
-/// v79：域名直连名单编辑器。
-/// v88：名单按方案分三份（云盘 / 反诈 / 百度），顶部切换看哪一份；隧道只用当前方案那一份。
-/// 名单存 App Group UserDefaults，扩展侧 2 秒刷新一次，改完不用重连隧道。
-struct DirectAllowlistView: View {
-    @Environment(\.dismiss) private var dismiss
-    @State private var kind: ProxyProfileKind = ProfileStore.load().kind
-    @State private var rows: [String] = DirectAllowlist.rawDomains(for: ProfileStore.load().kind)
-    @State private var input = ""
-    @State private var hint: String?
-
-    var body: some View {
-        NavigationStack {
-            List {
-                Section {
-                    Picker("方案", selection: Binding(get: { kind }, set: { switchKind($0) })) {
-                        Text("云盘").tag(ProxyProfileKind.pan)
-                        Text("反诈").tag(ProxyProfileKind.fraud)
-                        Text("百度").tag(ProxyProfileKind.baidu)
-                    }
-                    .pickerStyle(.segmented)
-                    Text("三份名单互不影响：隧道启动时只按当前方案那一份判断直连，日志采集也只写进当前方案那一份。")
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                } header: {
-                    Text("按方案分开")
-                }
-
-                Section {
-                    if rows.isEmpty {
-                        Text("名单是空的：所有域名都会先试网关")
-                            .font(.callout)
-                            .foregroundStyle(.secondary)
-                    }
-                    ForEach(rows, id: \.self) { domain in
-                        HStack {
-                            Text(domain).font(.callout.monospaced())
-                            Spacer()
-                            Text("后缀匹配")
-                                .font(.caption2)
-                                .foregroundStyle(.secondary)
-                        }
-                    }
-                    .onDelete { indexSet in
-                        rows.remove(atOffsets: indexSet)
-                        save()
-                    }
-                } header: {
-                    Text("\(kind.title)名单（\(rows.count) 条）")
-                } footer: {
-                    Text("命中后一律直连，不再先试免流网关。按后缀匹配：填 bcebos.com 同时覆盖 x.bcebos.com；写成 *.example.com 或 .example.com 也认。")
-                }
-
-                Section {
-                    HStack {
-                        TextField("example.com", text: $input)
-                            .textInputAutocapitalization(.never)
-                            .autocorrectionDisabled()
-                            .onSubmit { add() }
-                        Button("添加") { add() }
-                            .disabled(input.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                    }
-                    if let hint {
-                        Text(hint)
-                            .font(.caption2)
-                            .foregroundStyle(.red)
-                    }
-                } footer: {
-                    Text("保存后 2 秒内生效，扩展侧自动刷新，不用重连隧道。左滑可删除。")
-                }
-
-                Section {
-                    Button("从日志自动补充（网关 403 的域名）") {
-                        let added = DirectAllowlist.autoHarvest(from: ProxyLog.recentLines(limit: 4000), for: kind)
-                        rows = DirectAllowlist.rawDomains(for: kind)
-                        hint = added.isEmpty
-                            ? "日志里没有新的 403 域名（已有的都在名单里）"
-                            : "已补充 \(added.count) 条到\(kind.title)：" + added.joined(separator: "、")
-                    }
-                    Toggle("连接时自动补充", isOn: Binding(
-                        get: { DirectAllowlist.autoHarvestEnabled },
-                        set: { DirectAllowlist.autoHarvestEnabled = $0 }))
-                } footer: {
-                    Text("只认日志里 GATEWAY403 标记的目标：网关对某些域名一律回 403（如 *.bcebos.com），加进来只是省掉白等，流量仍会计费。采集结果按当前方案归档，不会串到另一份名单。")
-                }
-            }
-            .navigationTitle("域名直连名单")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .topBarLeading) {
-                    Button("恢复默认") {
-                        DirectAllowlist.reset(for: kind)
-                        rows = DirectAllowlist.rawDomains(for: kind)
-                        let defaults = DirectAllowlist.builtInDefaults(for: kind)
-                        hint = defaults.isEmpty
-                            ? "\(kind.title)没有预置名单（留空即可，靠日志采集或手动添加）"
-                            : "已恢复默认：" + defaults.joined(separator: "、")
-                    }
-                }
-                ToolbarItem(placement: .topBarTrailing) {
-                    Button("完成") { dismiss() }
-                }
-            }
-        }
-    }
-
-    private func switchKind(_ next: ProxyProfileKind) {
-        guard next != kind else { return }
-        kind = next
-        rows = DirectAllowlist.rawDomains(for: next)
-        hint = nil
-        input = ""
-    }
-
-    private func add() {
-        guard let value = DirectAllowlist.normalize(input) else {
-            hint = "认不出来：只填域名，比如 bcebos.com，别带端口或路径"
-            return
-        }
-        if rows.contains(value) {
-            hint = "\(value) 已经在名单里了"
-            input = ""
-            return
-        }
-        rows.append(value)
-        input = ""
-        hint = nil
-        save()
-    }
-
-    private func save() {
-        DirectAllowlist.save(rows, for: kind)
-        rows = DirectAllowlist.rawDomains(for: kind)
-    }
-}

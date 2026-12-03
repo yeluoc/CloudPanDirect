@@ -704,16 +704,14 @@ struct ContentView: View {
         let endpoints = rows.compactMap { $0.endpoint }
         guard !endpoints.isEmpty else { return }
         gatewaySaveNote = "开隧道前先测这套出口的延迟（\(endpoints.count) 个）…"
-        await withTaskGroup(of: Void.self) { group in
-            for endpoint in endpoints {
-                group.addTask { [controller] in
-                    await controller.measureGateway(host: endpoint.host, port: endpoint.port, kind: kind)
-                }
-            }
+        // v100（评审 MAJOR）：改成串行。`measureAllGateways` 的注释写明「串行，免得并发抢同一条
+        // 蜂窝链路把数字测飘」，这里原来是 TaskGroup 并发，6 条网关一起探测会测歪，选出的「最快」不可信。
+        for endpoint in endpoints {
+            await controller.measureGateway(host: endpoint.host, port: endpoint.port, kind: kind)
         }
         let best = rows
             .compactMap { row -> (row: GatewayRow, ms: Int)? in
-                guard let ms = controller.gatewayLatency[row.host], ms >= 0 else { return nil }
+                guard let ms = controller.gatewayLatency[row.key], ms >= 0 else { return nil }
                 return (row, ms)
             }
             .min(by: { $0.ms < $1.ms })
@@ -871,7 +869,7 @@ struct ContentView: View {
 
     private func gatewayLatencyText(_ kind: ProxyProfileKind, _ row: GatewayRow) -> String {
         let star = isCurrentGateway(kind, row) ? "★ " : ""
-        guard let value = controller.gatewayLatency[row.host] else { return star + "延迟 未测" }
+        guard let value = controller.gatewayLatency[row.key] else { return star + "延迟 未测" }
         switch value {
         case -1: return star + "延迟 测中…"
         case -2: return star + "延迟 不通"
@@ -880,7 +878,7 @@ struct ContentView: View {
     }
 
     private func gatewayLatencyColor(_ row: GatewayRow) -> Color {
-        guard let value = controller.gatewayLatency[row.host] else { return Color.secondary }
+        guard let value = controller.gatewayLatency[row.key] else { return Color.secondary }
         if value == -2 { return Color.red }
         if value >= 0 { return value <= 200 ? Color.green : Color.orange }
         return Color.secondary
@@ -960,7 +958,7 @@ struct ContentView: View {
                             .keyboardType(.numberPad)
                             .frame(width: 48)
                         // v95：网关探测到 403 就给个红标，一眼看出这条出口被网关拒了。
-                        if controller.gatewayStatus[row.host] == 403 {
+                        if controller.gatewayStatus[row.key] == 403 {
                             Text("403")
                                 .font(.system(size: 9, weight: .bold))
                                 .foregroundStyle(.white)
@@ -1087,12 +1085,12 @@ struct ContentView: View {
 
     /// v57：点「刷新本卡延迟」后按延迟从小到大排（测中/不通/未测排在后面）。
     private func sortedRowsByLatency(_ rows: [GatewayRow]) -> [GatewayRow] {
-        func rank(_ host: String) -> Int {
-            guard let value = controller.gatewayLatency[host] else { return 99_000 }
+        func rank(_ row: GatewayRow) -> Int {
+            guard let value = controller.gatewayLatency[row.key] else { return 99_000 }
             if value >= 0 { return value }
             return value == -1 ? 90_000 : 95_000
         }
-        return rows.sorted { rank($0.host) < rank($1.host) }
+        return rows.sorted { rank($0) < rank($1) }
     }
 
     /// 一键清除缓存：日志、流量计数、临时导出文件。

@@ -488,8 +488,9 @@ final class TunnelController: ObservableObject {
         pendingGatewayHosts[target.kind] = endpoint.host
         memoryGateway[target.kind] = policy
         if activeProfile.kind == target.kind { preferredGatewayHost = endpoint.host }
-        guard ConfigStore.containerURL() != nil else { return .memoryOnly }
-        return ConfigStore.saveGateway(policy, for: target) ? .persisted : .failed("写入失败：磁盘不可写")
+        guard ConfigStore.isContainerWritable() else { return .memoryOnly }
+        // 探针通过也可能被后续写失败（空间/权限变更），如实报「只本次生效」而不是假成功。
+        return ConfigStore.saveGateway(policy, for: target) ? .persisted : .memoryOnly
     }
 
     /// 改了反诈白名单后缀后，把已存的反诈配置里的旧后缀一起换掉（配置里跟着体现）。
@@ -524,14 +525,17 @@ final class TunnelController: ObservableObject {
         let probeProfile = ProxyProfile(kind: kind, fraudVariant: saved.fraudVariant,
                                         fraudSuffixA: saved.fraudSuffixA, fraudSuffixB: saved.fraudSuffixB)
         let policy = ConfigStore.loadGateway(probeProfile) ?? probeProfile.defaultPolicy
-        gatewayLatency[trimmed] = -1
+        // v100（评审 MAJOR）：延迟与 403 按「host:port」记。原来只用 host，
+        // 同一 IP 两个端口的两条网关会互相覆盖 —— 测的是一条、显示的是另一条。
+        let key = "\(trimmed):\(port)"
+        gatewayLatency[key] = -1
         let endpoint = GatewayEndpoint(name: trimmed, host: trimmed, port: port)
         let result = await probe(endpoint: endpoint, pathHost: policy.pathHost, port: port,
                                  delHost: policy.delHost, identityHeaders: policy.identityHeaders)
-        gatewayLatency[trimmed] = result.reachable ? result.milliseconds : -2
+        gatewayLatency[key] = result.reachable ? result.milliseconds : -2
         // v96：只在拿到有效状态码时覆盖；探测失败（拿不到状态）不清掉上次的 403 标记。
         if let status = result.status, status > 0 {
-            gatewayStatus[trimmed] = status
+            gatewayStatus[key] = status
         }
     }
 
@@ -545,7 +549,7 @@ final class TunnelController: ObservableObject {
     private func writeGatewayPolicy(_ policy: GatewayPolicy, for profile: ProxyProfile) -> String? {
         // v95：先记进内存，本次运行一定能用上；App Group 可写再落盘。
         memoryGateway[profile.kind] = policy
-        guard ConfigStore.containerURL() != nil else { return nil }
+        guard ConfigStore.isContainerWritable() else { return nil }
         return ConfigStore.saveGateway(policy, for: profile) ? nil : "写入失败：磁盘不可写"
     }
 
@@ -612,7 +616,7 @@ final class TunnelController: ObservableObject {
     /// App Group 是否可用：免费 Apple ID 自签时这一项通常是「否」，
     /// 连带 `proxy.log` 写不进也读不到，扩展日志永远是空的。
     var appGroupAvailable: Bool {
-        ConfigStore.containerURL() != nil
+        ConfigStore.isContainerWritable()
     }
 
 

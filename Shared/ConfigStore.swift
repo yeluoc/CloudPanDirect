@@ -73,6 +73,33 @@ public enum ConfigStore {
         return resolved
     }
 
+    /// v100（评审 MAJOR）：`containerURL() != nil` 不代表能写 —— 巨魔留下的回退目录在普通签名下也存在，
+    /// 但写进去会失败，界面却报「已写盘」。这里真写一个探针文件判定，结果缓存 60 秒。
+    private static var cachedWritable: Bool?
+    private static var cachedWritableAt = Date.distantPast
+
+    public static func isContainerWritable() -> Bool {
+        containerURLLock.lock()
+        if Date() < cachedWritableAt, let value = cachedWritable {
+            containerURLLock.unlock()
+            return value
+        }
+        containerURLLock.unlock()
+
+        var writable = false
+        if let dir = containerURL() {
+            let probe = dir.appendingPathComponent(".write-probe")
+            writable = (try? Data("ok".utf8).write(to: probe, options: .atomic)) != nil
+            try? FileManager.default.removeItem(at: probe)
+        }
+
+        containerURLLock.lock()
+        cachedWritable = writable
+        cachedWritableAt = Date().addingTimeInterval(60)
+        containerURLLock.unlock()
+        return writable
+    }
+
     /// v80：伪签名安装（TrollStore / 自签）拿不到 App Group 容器时的回退目录。
     /// 巨魔环境下 App 与扩展都带 platform-application 权限，`/var/mobile/Library/Preferences` 两边都能读写，
     /// 配置、网关、日志因此仍能共享；普通签名环境没有这个权限，创建失败就返回 nil，行为与原来完全一致。
@@ -274,7 +301,9 @@ public enum ProxyLog {
     /// 以前扩展就一行日志都不留，App 里「查看当前日志」「代理日志」永远是空的。
     /// 现在无论文件能不能写，日志都先进内存；App 侧再用 providerMessage 的 "log" 命令向扩展要。
     private static var memoryLines: [String] = []
-    private static let memoryLimit = 800
+    /// v100：800 → 2000。直连名单自动收录要读最近 2000 行，原来内存只留 800 行，
+    /// App Group 不可写时那一步等于只看到了 40% 的样本。
+    private static let memoryLimit = 2000
 
     public static func info(_ message: String) {
         logger.info("\(message, privacy: .public)")

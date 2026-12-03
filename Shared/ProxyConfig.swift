@@ -12,8 +12,10 @@ public enum TunnelConstants {
     public static let listenPort: UInt16 = 7078
     /// 配置文件名，沿用 Android 侧的命名，方便直接复制原文件。
     public static let configFileName = "svpn.json"
-    /// 通过 providerConfiguration 传给扩展的键。
-    public static let providerConfigKey = "configFileName"
+    /// v99：当前方案（ProxyProfile）JSON 全文。App Group 写不进去时，扩展靠它知道该用哪套配置、
+    /// 哪份网关、哪一份直连名单；否则 `ProfileStore.load()` 会静默退回云盘默认值，
+    /// 反诈 / 百度就都按云盘跑了（v99 修的就是这一条）。
+    public static let profileTextKey = "profileText"
     /// 代理范围（v5）："matched" 只代理规则域名，"all" 代理全部网页流量。
     public static let proxyScopeKey = "proxyScope"
     /// v4 的旧键：是否接管默认路由。仅作向后兼容读取，v5 起永不接管路由。
@@ -346,18 +348,36 @@ public struct ProxyProfile: Codable, Equatable {
     }
 }
 
+/// v99：App 自己的 UserDefaults 备份。App Group 不可写时（自签 / 巨魔 / 换签名重装），
+/// `ProfileStore` 那份写不进去，重启 App 就会退回云盘——把方案同时存进 App 沙箱，
+/// 重启后仍能恢复上次选的方案；扩展靠 providerConfiguration 里的 profileText，不读这里。
+public enum ProfilePreference {
+    private static let key = "profile.current"
+
+    public static func save(_ profile: ProxyProfile) {
+        guard let data = try? JSONEncoder().encode(profile) else { return }
+        UserDefaults.standard.set(data, forKey: key)
+    }
+
+    public static func load() -> ProxyProfile? {
+        guard let data = UserDefaults.standard.data(forKey: key),
+              let profile = try? JSONDecoder().decode(ProxyProfile.self, from: data) else { return nil }
+        return profile
+    }
+}
+
 /// 当前生效的方案存在 App Group：扩展每次 startTunnel 读一次，决定用哪套网关与后缀。
 public enum ProfileStore {
     private static let fileName = "active-profile.json"
 
     public static func load() -> ProxyProfile {
         purgeLegacyFiles()
-        guard let url = ConfigStore.containerURL()?.appendingPathComponent(fileName),
-              let data = try? Data(contentsOf: url),
-              let profile = try? JSONDecoder().decode(ProxyProfile.self, from: data) else {
-            return ProxyProfile()
+        if let url = ConfigStore.containerURL()?.appendingPathComponent(fileName),
+           let data = try? Data(contentsOf: url),
+           let profile = try? JSONDecoder().decode(ProxyProfile.self, from: data) {
+            return profile
         }
-        return profile
+        return ProfilePreference.load() ?? ProxyProfile()
     }
 
     /// v61：手厅方案下线，删掉它遗留的两份文件（网关列表 + svpn 配置）。
@@ -371,6 +391,8 @@ public enum ProfileStore {
 
     @discardableResult
     public static func save(_ profile: ProxyProfile) -> Bool {
+        // v99：先写 App 自己的 UserDefaults（一定可写），App Group 失败也不至于重启回云盘。
+        ProfilePreference.save(profile)
         guard let url = ConfigStore.containerURL()?.appendingPathComponent(fileName) else { return false }
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]

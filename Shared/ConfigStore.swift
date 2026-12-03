@@ -270,6 +270,12 @@ public enum ProxyLog {
     private static let maxBytes = 512 * 1024
     private static let fileName = "proxy.log"
 
+    /// v99：内存里的环形日志。App Group 拿不到（自签 / 巨魔）时文件根本写不进去，
+    /// 以前扩展就一行日志都不留，App 里「查看当前日志」「代理日志」永远是空的。
+    /// 现在无论文件能不能写，日志都先进内存；App 侧再用 providerMessage 的 "log" 命令向扩展要。
+    private static var memoryLines: [String] = []
+    private static let memoryLimit = 800
+
     public static func info(_ message: String) {
         logger.info("\(message, privacy: .public)")
         append("I", message)
@@ -288,32 +294,40 @@ public enum ProxyLog {
         ConfigStore.containerURL()?.appendingPathComponent(fileName)
     }
 
-    /// 读最近若干条日志，供 App 诊断区展示。
+    /// 读最近若干条日志，供 App 诊断区展示。文件读不到（App Group 不可用）时回内存缓冲。
     public static func recentLines(limit: Int = 40) -> [String] {
-        guard let url = fileURL(), let text = try? String(contentsOf: url, encoding: .utf8) else { return [] }
-        let lines = text.components(separatedBy: "\n").filter { !$0.isEmpty }
-        return Array(lines.suffix(max(1, limit)))
+        if let url = fileURL(), let text = try? String(contentsOf: url, encoding: .utf8) {
+            let lines = text.components(separatedBy: "\n").filter { !$0.isEmpty }
+            if !lines.isEmpty { return Array(lines.suffix(max(1, limit))) }
+        }
+        return queue.sync { Array(memoryLines.suffix(max(1, limit))) }
     }
 
     /// 日志全文，供「导出诊断日志」整份带走。
     public static func fullText() -> String {
-        guard let url = fileURL(), let text = try? String(contentsOf: url, encoding: .utf8) else { return "" }
-        return text
+        if let url = fileURL(), let text = try? String(contentsOf: url, encoding: .utf8), !text.isEmpty {
+            return text
+        }
+        return queue.sync { memoryLines.joined(separator: "\n") }
     }
 
     public static func clearFile() {
-        guard let url = fileURL() else { return }
-        try? Data().write(to: url, options: .atomic)
+        if let url = fileURL() {
+            try? Data().write(to: url, options: .atomic)
+        }
+        queue.async { memoryLines.removeAll() }
     }
 
     private static func append(_ level: String, _ message: String) {
+        // 一条日志一行：消息里的换行折成「⏎」，否则导出后按行解析会断。
+        let flat = message
+            .replacingOccurrences(of: "\r\n", with: " ⏎ ")
+            .replacingOccurrences(of: "\n", with: " ⏎ ")
+        let line = "\(timestamp()) \(level) \(flat)"
         queue.async {
+            memoryLines.append(line)
+            if memoryLines.count > memoryLimit { memoryLines.removeFirst(memoryLines.count - memoryLimit) }
             guard let url = fileURL() else { return }
-            // 一条日志一行：消息里的换行折成「⏎」，否则导出后按行解析会断。
-            let flat = message
-                .replacingOccurrences(of: "\r\n", with: " ⏎ ")
-                .replacingOccurrences(of: "\n", with: " ⏎ ")
-            let line = "\(timestamp()) \(level) \(flat)\n"
             let manager = FileManager.default
             if !manager.fileExists(atPath: url.path) {
                 manager.createFile(atPath: url.path, contents: nil)
@@ -322,7 +336,7 @@ public enum ProxyLog {
             defer { try? handle.close() }
             do {
                 try handle.seekToEnd()
-                try handle.write(contentsOf: Data(line.utf8))
+                try handle.write(contentsOf: Data((line + "\n").utf8))
                 let size = try handle.offset()
                 if size > UInt64(maxBytes) { trim(url) }
             } catch {

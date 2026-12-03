@@ -93,7 +93,7 @@ struct ContentView: View {
             .background(palette.background.ignoresSafeArea())
             .navigationBarHidden(true)
             .safeAreaInset(edge: .bottom, spacing: 0) { actionBar }
-            .sheet(isPresented: $showingLiveLog) { LiveLogView() }
+            .sheet(isPresented: $showingLiveLog) { LiveLogView { await controller.recentLogLines(limit: 800) } }
             .sheet(isPresented: $showingPreset) { PresetConfigView(profile: profile) }
             .sheet(isPresented: $showingEditor) {
                 ConfigEditorView(
@@ -147,7 +147,8 @@ struct ContentView: View {
                 var tick = 0
                 while !Task.isCancelled {
                     tick += 1
-                    if tick % 3 == 1 { refreshTrafficLog() }
+                    // v99：只有展开着才拉日志，避免每 6 秒向扩展要 800 行。
+                    if tick % 3 == 1, showingTrafficLog { await refreshTrafficLog() }
                     if tick % 3 == 0 { await controller.refreshDiagnostics() }
                     try? await Task.sleep(nanoseconds: 2_000_000_000)
                 }
@@ -568,27 +569,31 @@ struct ContentView: View {
 
     private var logCard: some View {
         CardContainer(palette: palette, title: controller.scope == .all ? "全局代理日志" : "代理日志") {
-            HStack {
-                Text(showingTrafficLog ? "最近 \(trafficLines.count) 条" : "收起")
-                    .font(.caption2)
-                    .foregroundStyle(palette.subText)
-                Spacer()
-                Button("刷新") { refreshTrafficLog() }
+            HStack(spacing: 14) {
+                // v99：刷新 / 清空放左边，展开箭头单独靠右并放大点击区，避免点「清空」误触展开。
+                Button("刷新") { Task { await refreshTrafficLog() } }
                     .font(.caption2)
                     .buttonStyle(.borderless)
                 Button("清空") {
                     ProxyLog.clearFile()
                     controller.refreshSystemProxy()
-                    refreshTrafficLog()
+                    Task { await refreshTrafficLog() }
                 }
                 .font(.caption2)
                 .buttonStyle(.borderless)
+                Text(showingTrafficLog ? "最近 \(trafficLines.count) 条 · 收起" : "最近 \(trafficLines.count) 条 · 展开")
+                    .font(.caption2)
+                    .foregroundStyle(palette.subText)
+                Spacer(minLength: 8)
                 Button { showingTrafficLog.toggle() } label: {
                     Image(systemName: showingTrafficLog ? "chevron.up" : "chevron.down")
-                        .font(.caption2)
+                        .font(.system(size: 12, weight: .semibold))
                         .foregroundStyle(palette.subText)
+                        .frame(width: 34, height: 30)
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.borderless)
+                .accessibilityLabel(showingTrafficLog ? "收起代理日志" : "展开代理日志")
             }
             if showingTrafficLog {
                 if trafficLines.isEmpty {
@@ -609,9 +614,10 @@ struct ContentView: View {
         }
     }
 
-    /// 从 App Group 的 proxy.log 里挑出 TRAFFIC 行，转成「时间 目标 → 出口」。
-    private func refreshTrafficLog() {
-        let lines = ProxyLog.recentLines(limit: 300)
+    /// 从日志里挑出 TRAFFIC 行，转成「时间 目标 → 出口」。
+    /// v99：日志来源改成 controller.recentLogLines —— 扩展日志优先，App Group 不可写时也能拿到。
+    private func refreshTrafficLog() async {
+        let lines = await controller.recentLogLines(limit: 800)
         var out: [String] = []
         for line in lines where line.contains(" TRAFFIC ") {
             let parts = line.split(separator: " ", maxSplits: 2, omittingEmptySubsequences: true)
@@ -659,7 +665,7 @@ struct ContentView: View {
         }
         var next = profile
         next.kind = kind
-        ProfileStore.save(next)
+        controller.setActiveProfile(next)
         profile = next
         refreshRules()
         controller.reloadConfig()
@@ -675,7 +681,7 @@ struct ContentView: View {
         var next = profile
         next.kind = kind
         next.fraudVariant = fraudVariant
-        ProfileStore.save(next)
+        controller.setActiveProfile(next)
         profile = next
         controller.reloadConfig()
         controller.reloadGatewayPolicy()
@@ -788,7 +794,7 @@ struct ContentView: View {
         next.fraudVariant = fraudVariant
         next.fraudSuffixA = a
         next.fraudSuffixB = b
-        ProfileStore.save(next)
+        controller.setActiveProfile(next)
         profile = next
 
         var notes: [String] = []
@@ -807,7 +813,7 @@ struct ContentView: View {
         fraudVariant = variant
         var next = profile
         next.fraudVariant = variant
-        ProfileStore.save(next)
+        controller.setActiveProfile(next)
         profile = next
         fraudRows = GatewayRow.rows(from: ConfigStore.loadGateway(next) ?? next.defaultPolicy)
         controller.reloadGatewayPolicy()
@@ -1092,7 +1098,7 @@ struct ContentView: View {
     /// 一键清除缓存：日志、流量计数、临时导出文件。
     private func clearCache() async {
         await controller.clearCache()
-        refreshTrafficLog()
+        await refreshTrafficLog()
         exportFile = nil
         exportStatus = "已清除：代理日志、流量计数、临时导出文件"
         // v93：清完弹一下，不然只在页脚留一行字很容易看不出到底清没清。

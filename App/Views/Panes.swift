@@ -141,16 +141,18 @@ struct PresetConfigView: View {
 
 
 /// v66：App 内直接看当前日志，不用先导出。
+/// v99：日志改由外部注入的异步源取（扩展日志优先），App Group 不可写时不再是一片空白。
 
 struct LiveLogView: View {
 
+    let load: @MainActor () async -> [String]
     @Environment(\.dismiss) private var dismiss
     @State private var text = ""
 
     var body: some View {
         NavigationStack {
             ScrollView {
-                Text(text.isEmpty ? "日志还是空的（隧道还没产生流量）。" : text)
+                Text(text.isEmpty ? "日志还是空的（隧道还没产生流量，或扩展还没回话）。" : text)
                     .font(.caption.monospaced())
                     .textSelection(.enabled)
                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -160,19 +162,20 @@ struct LiveLogView: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
-                    Button("刷新") { load() }
+                    Button("刷新") { Task { await refresh() } }
                 }
                 ToolbarItem(placement: .topBarTrailing) {
                     Button("完成") { dismiss() }
                 }
             }
-            .refreshable { load() }
-            .onAppear { load() }
+            .refreshable { await refresh() }
+            .task { await refresh() }
         }
     }
 
-    private func load() {
-        text = ProxyLog.recentLines(limit: 800).joined(separator: "\n")
+    @MainActor
+    private func refresh() async {
+        text = (await load()).joined(separator: "\n")
     }
 }
 

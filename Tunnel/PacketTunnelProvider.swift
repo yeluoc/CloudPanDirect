@@ -85,7 +85,10 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         scope = scopeFromProvider
         routingEnabled = routingFromProvider
         // v88：记住当前方案——直连名单按方案分三份，代理路径与用户态栈都要读对那一份。
-        let profile = ProfileStore.load()
+        // v99：优先用 App 随 providerConfiguration 下发的方案。App Group 写不进去时
+        // （自签 / 巨魔 / 重装换签名），`ProfileStore.load()` 会静默退回云盘默认值，
+        // 反诈与百度就都按云盘配置和云盘网关跑——这正是「切了方案没变」的根因。
+        let profile = inlineProfile() ?? ProfileStore.load()
         allowlistKind = profile.kind
         // v95：App Group 写不进去时，网关列表与「本次要用哪条出口」都由 App 随 providerConfiguration 下发。
         gatewayPolicy = gatewayEnabledFromProvider
@@ -170,6 +173,13 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             return
         }
         // 图表用：只回 4 个计数 + 起始时间，1 秒一次也不会拖慢扩展。
+        // v99：扩展日志。App Group 不可写时日志文件在扩展侧写不出来 / App 读不到，
+        // 这条命令是「查看当前日志」与「代理日志」唯一还能看到扩展动作的通道。
+        if let text = String(data: messageData, encoding: .utf8), text == "log" {
+            let lines = ProxyLog.recentLines(limit: 800)
+            completionHandler?(try? JSONSerialization.data(withJSONObject: lines))
+            return
+        }
         if let text = String(data: messageData, encoding: .utf8), text == "traffic" {
             let meter = TrafficMeter.shared
             let payload: [String: Any] = [
@@ -405,6 +415,17 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         }
         ProxyLog.info("配置来源：App 下发（内联）")
         return config
+    }
+
+    /// v99：App 下发的当前方案（kind + 反诈 A/B 变体与后缀）。
+    private func inlineProfile() -> ProxyProfile? {
+        guard let dictionary = (protocolConfiguration as? NETunnelProviderProtocol)?.providerConfiguration,
+              let text = dictionary[TunnelConstants.profileTextKey] as? String,
+              let data = text.data(using: .utf8),
+              let profile = try? JSONDecoder().decode(ProxyProfile.self, from: data) else {
+            return nil
+        }
+        return profile
     }
 
     private var gatewayEnabledFromProvider: Bool {

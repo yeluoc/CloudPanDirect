@@ -11,6 +11,9 @@ final class TunnelController: ObservableObject {
 
     @Published private(set) var status: NEVPNStatus = .invalid
     @Published private(set) var config: ProxyConfig
+    /// v99：界面当前方案的权威副本。App Group 写不进去时 `ProfileStore.load()` 会退回云盘默认值，
+    /// 全 App 再拿它判断「现在用哪套方案」就会把反诈/百度也当成云盘 —— 这里不再依赖落盘结果。
+    private(set) var activeProfile: ProxyProfile
     @Published private(set) var isBusy = false
     @Published var errorMessage: String?
     @Published private(set) var diagnostics: TunnelDiagnostics?
@@ -51,7 +54,8 @@ final class TunnelController: ObservableObject {
     private var managerTask: Task<NETunnelProviderManager, Error>?
 
     init() {
-        config = ConfigStore.load()
+        activeProfile = ProfileStore.load()
+        config = ConfigStore.load(profile: activeProfile)
         gatewayEnabled = GatewayPreference.enabled
         proxyAddressMode = ProxyAddressModePreference.current
         statusObserver = NotificationCenter.default.addObserver(
@@ -131,16 +135,26 @@ final class TunnelController: ObservableObject {
 
     /// 保存配置文本；成功后同步刷新界面上的规则摘要。
     @discardableResult
-    func saveConfigText(_ text: String, for profile: ProxyProfile = ProfileStore.load()) -> Result<ProxyConfig, ConfigError> {
-        let result = ConfigStore.saveRawJSON(text, for: profile)
-        if case .success(let updated) = result, ProfileStore.load().kind == profile.kind {
+    func saveConfigText(_ text: String, for profile: ProxyProfile? = nil) -> Result<ProxyConfig, ConfigError> {
+        let target = profile ?? activeProfile
+        let result = ConfigStore.saveRawJSON(text, for: target)
+        if case .success(let updated) = result, activeProfile.kind == target.kind {
             config = updated
         }
         return result
     }
 
     func reloadConfig() {
-        config = ConfigStore.load()
+        config = ConfigStore.load(profile: activeProfile)
+    }
+
+    /// v99：切方案唯一入口。内存镜像先更新，再尽量落盘；落盘失败也不影响本次运行。
+    func setActiveProfile(_ profile: ProxyProfile) {
+        activeProfile = profile
+        if !ProfileStore.save(profile) {
+            ProxyLog.info("当前方案未写盘（App Group 不可用），改为随 providerConfiguration 下发：\(profile.kind.title)")
+        }
+        reloadConfig()
     }
 
     func refreshStatus() {
@@ -230,12 +244,14 @@ final class TunnelController: ObservableObject {
 
     private func providerConfiguration(scope: ProxyScope) -> [String: Any] {
         [
-            TunnelConstants.providerConfigKey: TunnelConstants.configFileName,
+            // v99：方案本身一起下发。原来只下发配置与网关，扩展要靠 App Group 里的 active-profile.json
+            // 才知道是哪套方案；写不进去时它就按云盘跑，反诈/百度全串成云盘。
+            TunnelConstants.profileTextKey: profileJSONText(activeProfile),
             // v80：配置全文一起带进去。正常签名环境扩展仍读 App Group，读不到才用这份。
-            TunnelConstants.configTextKey: ConfigStore.rawJSON(),
+            TunnelConstants.configTextKey: ConfigStore.rawJSON(for: activeProfile),
             // v95：网关列表和本次选中的出口一起下发 —— App Group 不可写时，改网关 / 选最快出口仍然生效。
-            TunnelConstants.gatewayTextKey: gatewayJSONText(),
-            TunnelConstants.preferredGatewayHostKey: preferredHostForProvider ?? "",
+            TunnelConstants.gatewayTextKey: gatewayJSONText(activeProfile.kind),
+            TunnelConstants.preferredGatewayHostKey: preferredHostForProvider(activeProfile.kind) ?? "",
             TunnelConstants.proxyScopeKey: scope.rawValue,
             TunnelConstants.proxyAddressModeKey: proxyAddressMode.rawValue,
             TunnelConstants.gatewayEnabledKey: gatewayEnabled,
@@ -275,7 +291,7 @@ final class TunnelController: ObservableObject {
         lastAutoHarvest = now
         // v86（代码评审 MAJOR）：原来这行在主线程读 2000 行日志 + 解析，采样循环每秒都在跑，
         // 日志一长就卡 UI。读文件与域名归并放后台，回主线程只更新计数与写日志。
-        let kind = ProfileStore.load().kind
+        let kind = activeProfile.kind
         Task.detached(priority: .utility) {
             let added = DirectAllowlist.autoHarvest(from: ProxyLog.recentLines(limit: 2000), for: kind)
             guard !added.isEmpty else { return }
@@ -449,11 +465,12 @@ final class TunnelController: ObservableObject {
 
     /// 把编辑后的网关列表写回 App Group（`cloudpan-direct.json`），隧道下次启动时读取。
     /// 返回 nil 表示保存成功，否则是给人看的错误文案。
-    func saveGatewayServers(_ servers: [GatewayEndpoint], for profile: ProxyProfile = ProfileStore.load()) -> String? {
+    func saveGatewayServers(_ servers: [GatewayEndpoint], for profile: ProxyProfile? = nil) -> String? {
+        let target = profile ?? activeProfile
         guard !servers.isEmpty else { return "至少要留一个网关" }
-        var policy = effectiveGatewayPolicy(profile) ?? profile.defaultPolicy
+        var policy = effectiveGatewayPolicy(target) ?? target.defaultPolicy
         policy.servers = servers
-        return writeGatewayPolicy(policy, for: profile)
+        return writeGatewayPolicy(policy, for: target)
     }
 
     /// 把某个网关设成优先：写进 `cloudpan-direct.json` 的 `preferredHost`，隧道下次启动按它排第一。
@@ -464,20 +481,21 @@ final class TunnelController: ObservableObject {
         case failed(String)
     }
 
-    func setPreferredGateway(_ endpoint: GatewayEndpoint, for profile: ProxyProfile = ProfileStore.load()) -> GatewayApplyOutcome {
-        var policy = effectiveGatewayPolicy(profile) ?? profile.defaultPolicy
+    func setPreferredGateway(_ endpoint: GatewayEndpoint, for profile: ProxyProfile? = nil) -> GatewayApplyOutcome {
+        let target = profile ?? activeProfile
+        var policy = effectiveGatewayPolicy(target) ?? target.defaultPolicy
         policy.preferredHost = endpoint.host
-        pendingGatewayHosts[profile.kind] = endpoint.host
-        memoryGateway[profile.kind] = policy
-        if ProfileStore.load().kind == profile.kind { preferredGatewayHost = endpoint.host }
+        pendingGatewayHosts[target.kind] = endpoint.host
+        memoryGateway[target.kind] = policy
+        if activeProfile.kind == target.kind { preferredGatewayHost = endpoint.host }
         guard ConfigStore.containerURL() != nil else { return .memoryOnly }
-        return ConfigStore.saveGateway(policy, for: profile) ? .persisted : .failed("写入失败：磁盘不可写")
+        return ConfigStore.saveGateway(policy, for: target) ? .persisted : .failed("写入失败：磁盘不可写")
     }
 
     /// 改了反诈白名单后缀后，把已存的反诈配置里的旧后缀一起换掉（配置里跟着体现）。
     func syncFraudSuffix(from old: String, to new: String) -> String? {
         guard !old.isEmpty, !new.isEmpty, old != new else { return nil }
-        let current = ProfileStore.load()
+        let current = activeProfile
         let profile = ProxyProfile(kind: .fraud,
                                    fraudVariant: current.fraudVariant,
                                    fraudSuffixA: current.fraudSuffixA,
@@ -501,8 +519,8 @@ final class TunnelController: ObservableObject {
     func measureGateway(host: String, port: Int, kind: ProxyProfileKind = .pan) async {
         let trimmed = host.trimmingCharacters(in: .whitespaces)
         guard !trimmed.isEmpty, (1...65535).contains(port) else { return }
-        // 用「已保存的后缀/A-B 变体」构造该方案，别拿默认后缀顶——否则反诈测延迟用的是 A 的默认后缀。
-        let saved = ProfileStore.load()
+        // 用「当前方案的后缀/A-B 变体」构造，别拿默认后缀顶——否则反诈测延迟用的是 A 的默认后缀。
+        let saved = activeProfile
         let probeProfile = ProxyProfile(kind: kind, fraudVariant: saved.fraudVariant,
                                         fraudSuffixA: saved.fraudSuffixA, fraudSuffixB: saved.fraudSuffixB)
         let policy = ConfigStore.loadGateway(probeProfile) ?? probeProfile.defaultPolicy
@@ -539,27 +557,42 @@ final class TunnelController: ObservableObject {
     }
 
     /// v95：当前应生效的网关策略（内存优先，其次 App Group，最后内置预设）。
-    func effectiveGatewayPolicy(_ profile: ProxyProfile = ProfileStore.load()) -> GatewayPolicy? {
-        memoryGateway[profile.kind] ?? ConfigStore.loadGateway(profile)
+    func effectiveGatewayPolicy(_ profile: ProxyProfile? = nil) -> GatewayPolicy? {
+        let target = profile ?? activeProfile
+        return memoryGateway[target.kind] ?? ConfigStore.loadGateway(target)
     }
 
     /// v95：本次下发给扩展的出口：用户刚选的 > 策略里存的。
-    private var preferredHostForProvider: String? {
-        if let pending = pendingGatewayHosts[ProfileStore.load().kind], !pending.isEmpty { return pending }
-        return effectiveGatewayPolicy()?.preferredHost
+    /// v99：按「界面当前方案」取，不再读 ProfileStore —— App Group 不可写时那里永远是云盘。
+    private func preferredHostForProvider(_ kind: ProxyProfileKind) -> String? {
+        if let pending = pendingGatewayHosts[kind], !pending.isEmpty { return pending }
+        return effectiveGatewayPolicy(profile(for: kind))?.preferredHost
+    }
+
+    /// 以当前方案为底、只换 kind（反诈的 A/B 后缀等字段要保留）。
+    private func profile(for kind: ProxyProfileKind) -> ProxyProfile {
+        var copy = activeProfile
+        copy.kind = kind
+        return copy
     }
 
     /// v95：把生效的网关策略编码成 JSON 下发；编码失败就回空串，扩展退回 App Group。
     /// v96：同一份策略不重复编码 —— key 由出口列表 / 优先项 / 身份头 / 后缀拼成，变了自己失效。
     private var gatewayJSONCache: (key: String, text: String)?
 
-    private func gatewayJSONText() -> String {
-        guard var policy = effectiveGatewayPolicy() else { return "" }
-        if let host = preferredHostForProvider, !host.isEmpty { policy.preferredHost = host }
+    /// v99：当前方案编码成 JSON，随 providerConfiguration 下发。
+    private func profileJSONText(_ profile: ProxyProfile) -> String {
+        guard let data = try? JSONEncoder().encode(profile) else { return "" }
+        return String(data: data, encoding: .utf8) ?? ""
+    }
+
+    private func gatewayJSONText(_ kind: ProxyProfileKind) -> String {
+        guard var policy = effectiveGatewayPolicy(profile(for: kind)) else { return "" }
+        if let host = preferredHostForProvider(kind), !host.isEmpty { policy.preferredHost = host }
         // v98（评审 MAJOR）：拆成几步再拼，原来 7 项字符串连加会让类型检查超时。
         let serversKey = policy.servers.map { "\($0.host):\($0.port)" }.joined(separator: ",")
         let headersKey = policy.identityHeaders?.joined(separator: ";") ?? ""
-        let key = [serversKey, policy.preferredHost ?? "", headersKey, policy.pathHost]
+        let key = [kind.rawValue, serversKey, policy.preferredHost ?? "", headersKey, policy.pathHost]
             .joined(separator: "|")
         if let cache = gatewayJSONCache, cache.key == key { return cache.text }
         let encoder = JSONEncoder()
@@ -572,7 +605,7 @@ final class TunnelController: ObservableObject {
 
     /// 切换方案后刷新「优先网关」显示（网关列表由界面自己重读）。
     func reloadGatewayPolicy() {
-        pendingGatewayHosts.removeValue(forKey: ProfileStore.load().kind)
+        pendingGatewayHosts.removeValue(forKey: activeProfile.kind)
         preferredGatewayHost = effectiveGatewayPolicy()?.preferredHost
     }
 
@@ -670,6 +703,19 @@ final class TunnelController: ObservableObject {
                 once.finish(nil)
             }
         }
+    }
+
+    /// v99：日志统一入口。先向扩展要一份（最新、且 App Group 不可写时也能拿到），
+    /// 扩展没回话再退回本地文件 / 本进程内存缓冲。
+    func recentLogLines(limit: Int = 800) async -> [String] {
+        // 隧道没连上时不问扩展：3 秒超时会拖慢调用方（日志卡刷新、查看日志）。
+        if isActive, let session = manager?.connection as? NETunnelProviderSession,
+           let data = await providerMessage(session, "log", timeout: 3),
+           let lines = try? JSONDecoder().decode([String].self, from: data),
+           !lines.isEmpty {
+            return lines
+        }
+        return ProxyLog.recentLines(limit: limit)
     }
 
     func refreshDiagnostics() async {
@@ -1106,7 +1152,6 @@ struct TunnelDiagnostics: Decodable {
     }
 
 
-    var trafficDirectText: String { TrafficFormat.bytes(trafficDirect ?? 0) }
     /// v98：`trafficSince` 已随冗余字段一起删掉，这里只留拆分字节（诊断卡「流量细项」那一行要用）。
     var trafficBreakdownText: String {
         "代理路径 \(TrafficFormat.bytes(trafficProxyGw ?? 0)) · 用户态栈 \(TrafficFormat.bytes(trafficStackGw ?? 0))"

@@ -575,9 +575,11 @@ struct ContentView: View {
                     .font(.caption2)
                     .buttonStyle(.borderless)
                 Button("清空") {
-                    ProxyLog.clearFile()
-                    controller.refreshSystemProxy()
-                    Task { await refreshTrafficLog() }
+                    // v101：走 controller.clearLog()，本地文件与扩展内存缓冲一起清。
+                    Task {
+                        await controller.clearLog()
+                        await refreshTrafficLog()
+                    }
                 }
                 .font(.caption2)
                 .buttonStyle(.borderless)

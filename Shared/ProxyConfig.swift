@@ -30,11 +30,11 @@ public enum TunnelConstants {
     /// 代理地址走法："loopback"（127.0.0.1，默认）或 "tunnel"（198.18.0.1 + 把它的 /32 纳入隧道）。
     public static let proxyAddressModeKey = "proxyAddressMode"
     /// v80：配置 JSON 全文。App 建隧道时一起塞进 providerConfiguration，
-    /// 巨魔（TrollStore）伪签名拿不到 App Group 时，扩展靠它把配置带进来。
+    /// App Group 拿不到时，扩展靠它把配置带进来。
     public static let configTextKey = "configText"
     /// v84：每条网关的并发上限（App Group UserDefaults）。总容量 = 该值 × 网关数，扩展侧 2 秒刷新。
     public static let gatewaySlotsKey = "gateway.slotsPerHost"
-    /// v95：网关策略 JSON 全文。App Group 写不进去时（自签 / 巨魔），改过的网关与选中出口靠它下发。
+    /// v95：网关策略 JSON 全文。App Group 写不进去时，改过的网关与选中出口靠它下发。
     public static let gatewayTextKey = "gatewayText"
     /// v95：本次要用哪条网关（host）。开始免流前测完延迟挑最低的那条，直接下发，不依赖落盘。
     public static let preferredGatewayHostKey = "preferredGatewayHost"
@@ -348,7 +348,7 @@ public struct ProxyProfile: Codable, Equatable {
     }
 }
 
-/// v99：App 自己的 UserDefaults 备份。App Group 不可写时（自签 / 巨魔 / 换签名重装），
+/// v99：App 自己的 UserDefaults 备份。App Group 不可写（签名未带该授权 / 重装换签名）时，
 /// `ProfileStore` 那份写不进去，重启 App 就会退回云盘——把方案同时存进 App 沙箱，
 /// 重启后仍能恢复上次选的方案；扩展靠 providerConfiguration 里的 profileText，不读这里。
 public enum ProfilePreference {

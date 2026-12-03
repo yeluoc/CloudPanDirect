@@ -72,7 +72,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         }
         DispatchQueue.main.asyncAfter(deadline: .now() + Self.startupDeadline, execute: watchdog)
 
-        // v80：App 内联下发的配置优先（巨魔 / 自签拿不到 App Group 时，这是唯一能读到配置的路径）。
+        // v80：App 内联下发的配置优先（App Group 拿不到时，这是唯一能读到配置的路径）。
         let config = inlineConfig() ?? ConfigStore.load()
         let issues = config.validationIssues()
         guard issues.isEmpty else {
@@ -86,7 +86,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         routingEnabled = routingFromProvider
         // v88：记住当前方案——直连名单按方案分三份，代理路径与用户态栈都要读对那一份。
         // v99：优先用 App 随 providerConfiguration 下发的方案。App Group 写不进去时
-        // （自签 / 巨魔 / 重装换签名），`ProfileStore.load()` 会静默退回云盘默认值，
+        // （签名未带该授权 / 重装换签名），`ProfileStore.load()` 会静默退回云盘默认值，
         // 反诈与百度就都按云盘配置和云盘网关跑——这正是「切了方案没变」的根因。
         let profile = inlineProfile() ?? ProfileStore.load()
         allowlistKind = profile.kind
@@ -175,6 +175,13 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         // 图表用：只回 4 个计数 + 起始时间，1 秒一次也不会拖慢扩展。
         // v99：扩展日志。App Group 不可写时日志文件在扩展侧写不出来 / App 读不到，
         // 这条命令是「查看当前日志」与「代理日志」唯一还能看到扩展动作的通道。
+        // v101（评审 MAJOR）：清空日志要连扩展的内存缓冲一起清。v99 起「查看当前日志」优先问扩展，
+        // 只清文件的话，界面点完「清空」立刻又把扩展里的旧日志拉回来，看着像没生效。
+        if let text = String(data: messageData, encoding: .utf8), text == "clearLog" {
+            ProxyLog.clearFile()
+            completionHandler?(Data("ok".utf8))
+            return
+        }
         if let text = String(data: messageData, encoding: .utf8), text == "log" {
             let lines = ProxyLog.recentLines(limit: 800)
             completionHandler?(try? JSONSerialization.data(withJSONObject: lines))

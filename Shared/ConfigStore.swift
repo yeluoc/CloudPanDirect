@@ -3,12 +3,12 @@ import os
 
 /// App Group，用于 App 与扩展共享配置文件。
 ///
-/// v49：自签（自己的证书 / ldid / TrollStore）之后 Team 与 App Group 都会变，写死原工程的
-/// `group.97e2c3b828256b4e.1` 会让主 App 与扩展各回各的沙盒，配置同步直接失效。
-/// 签名后按三级顺序解析，尽量让两边指到同一个容器：
+/// v101：不再为未授权的签名环境留任何回退容器 —— 拿不到 App Group 就是拿不到，
+/// 功能改由「配置与方案随隧道配置内联下发 + 日志内存兜底」承担（v99/v100 已完成）。
+/// 应用组标识按顺序解析，保证主 App 与扩展指到同一个容器：
 /// 1. 包内 `embedded.mobileprovision` 的 Entitlements（证书签一定有，组就是签名时给的那个）；
-/// 2. Info.plist 的 `CloudPanAppGroup`（自签工具改了 Info.plist 的情况）；
-/// 3. 原工程默认值（ldid / TrollStore 无描述文件时走这里）。
+/// 2. Info.plist 的 `CloudPanAppGroup`（工程里配过的情况）；
+/// 3. 原工程默认值。
 public enum AppGroup {
 
     /// 原工程（Team J5UV7P5T5C）的 App Group。
@@ -52,8 +52,9 @@ public enum ConfigStore {
     private static var cachedContainerURL: URL?
     private static var cachedContainerAt = Date.distantFuture
 
-    /// v86（代码评审 MAJOR）：`ProxyLog.fileURL()` 每条日志都会调到这里，原来每次都是一次系统调用，
-    /// 走回退分支时还要 fileExists/createDirectory。这里缓存结果：成功缓存 1 小时，失败 30 秒后重试。
+    /// v86（代码评审 MAJOR）：`ProxyLog.fileURL()` 每条日志都会调到这里，原来每次都是一次系统调用。
+    /// 这里缓存结果：成功缓存 1 小时，失败 30 秒后重试。
+    /// v101：删掉了 `/var/mobile/Library/Preferences/CloudPanDirect` 那条伪签名回退分支。
     public static func containerURL() -> URL? {
         containerURLLock.lock()
         if Date() < cachedContainerAt {
@@ -64,7 +65,7 @@ public enum ConfigStore {
         containerURLLock.unlock()
 
         let resolved = FileManager.default.containerURL(
-            forSecurityApplicationGroupIdentifier: AppGroup.identifier) ?? fallbackContainerURL()
+            forSecurityApplicationGroupIdentifier: AppGroup.identifier)
 
         containerURLLock.lock()
         cachedContainerURL = resolved
@@ -73,8 +74,8 @@ public enum ConfigStore {
         return resolved
     }
 
-    /// v100（评审 MAJOR）：`containerURL() != nil` 不代表能写 —— 巨魔留下的回退目录在普通签名下也存在，
-    /// 但写进去会失败，界面却报「已写盘」。这里真写一个探针文件判定，结果缓存 60 秒。
+    /// v100（评审 MAJOR）：`containerURL() != nil` 不代表能写（容器存在但无写权限时同样是真值），
+    /// 界面会因此假报「已写盘」。这里真写一个探针文件判定：成功缓存 1 小时，失败 60 秒后重试。
     private static var cachedWritable: Bool?
     private static var cachedWritableAt = Date.distantPast
 
@@ -95,31 +96,9 @@ public enum ConfigStore {
 
         containerURLLock.lock()
         cachedWritable = writable
-        cachedWritableAt = Date().addingTimeInterval(60)
+        cachedWritableAt = Date().addingTimeInterval(writable ? 3600 : 60)
         containerURLLock.unlock()
         return writable
-    }
-
-    /// v80：伪签名安装（TrollStore / 自签）拿不到 App Group 容器时的回退目录。
-    /// 巨魔环境下 App 与扩展都带 platform-application 权限，`/var/mobile/Library/Preferences` 两边都能读写，
-    /// 配置、网关、日志因此仍能共享；普通签名环境没有这个权限，创建失败就返回 nil，行为与原来完全一致。
-    static func fallbackContainerURL() -> URL? {
-        let url = URL(fileURLWithPath: "/var/mobile/Library/Preferences")
-            .appendingPathComponent("CloudPanDirect", isDirectory: true)
-        var isDirectory: ObjCBool = false
-        if FileManager.default.fileExists(atPath: url.path, isDirectory: &isDirectory), isDirectory.boolValue {
-            return url
-        }
-        do {
-            try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
-            return url
-        } catch {
-            return nil
-        }
-    }
-
-    public static func configURL() -> URL? {
-        configURL(ProfileStore.load())
     }
 
     /// 每个方案一份配置：云盘 `svpn.json`，反诈 `fraud-svpn.json`。
@@ -297,7 +276,7 @@ public enum ProxyLog {
     private static let maxBytes = 512 * 1024
     private static let fileName = "proxy.log"
 
-    /// v99：内存里的环形日志。App Group 拿不到（自签 / 巨魔）时文件根本写不进去，
+    /// v99：内存里的环形日志。App Group 拿不到（签名未带该授权）时文件根本写不进去，
     /// 以前扩展就一行日志都不留，App 里「查看当前日志」「代理日志」永远是空的。
     /// 现在无论文件能不能写，日志都先进内存；App 侧再用 providerMessage 的 "log" 命令向扩展要。
     private static var memoryLines: [String] = []

@@ -45,7 +45,7 @@ final class TunnelController: ObservableObject {
     /// v95：本次要用的出口（测完延迟挑最低那条），随 providerConfiguration 下发，不依赖落盘。
     /// v96：按方案分开存，切方案时只清自己那份，不会把 A 的出口带到 B。
     private var pendingGatewayHosts: [ProxyProfileKind: String] = [:]
-    /// v95：App Group 写不进去时（自签 / 巨魔）的内存兜底，本次运行照常生效。
+    /// v95：App Group 写不进去时的内存兜底，本次运行照常生效。
     private var memoryGateway: [ProxyProfileKind: GatewayPolicy] = [:]
     /// v95：每条网关最近一次探测的 HTTP 状态码（403 这类），网关列表里显示标记。
     @Published private(set) var gatewayStatus: [String: Int] = [:]
@@ -215,7 +215,7 @@ final class TunnelController: ObservableObject {
     }
 
     /// v92：读已有配置；同 bundle 有多条时留一条、其余删掉。
-    /// 重装 / 换签名（Xcode ↔ 巨魔）会留下旧条目，系统「设置 → VPN」里就会看到两个配置。
+    /// 重装 / 换签名会留下旧条目，系统「设置 → VPN」里就会看到两个配置。
     private func makeOrLoadManager() async throws -> NETunnelProviderManager {
         let managers = try await NETunnelProviderManager.loadAllFromPreferences()
         let mine = managers.filter { manager in
@@ -709,6 +709,14 @@ final class TunnelController: ObservableObject {
         }
     }
 
+    /// v101：清日志的唯一入口 —— 本地文件 + 扩展内存缓冲一起清，
+    /// 否则「清空」之后 `recentLogLines()` 又会从扩展把旧日志拉回来。
+    func clearLog() async {
+        ProxyLog.clearFile()
+        guard isActive, let session = manager?.connection as? NETunnelProviderSession else { return }
+        _ = await providerMessage(session, "clearLog", timeout: 2)
+    }
+
     /// v99：日志统一入口。先向扩展要一份（最新、且 App Group 不可写时也能拿到），
     /// 扩展没回话再退回本地文件 / 本进程内存缓冲。
     func recentLogLines(limit: Int = 800) async -> [String] {
@@ -764,7 +772,7 @@ final class TunnelController: ObservableObject {
 
     /// 「一键清除缓存」：清日志、清计数、删临时导出文件。
     func clearCache() async {
-        ProxyLog.clearFile()
+        await clearLog()
         await resetTraffic()
         clearLocalCounters()
         currentIP = nil

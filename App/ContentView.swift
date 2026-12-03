@@ -495,6 +495,7 @@ struct ContentView: View {
                         Text("隧道内 UDP 包：\(d.udpPackets ?? 0)")
                         Text("用户态栈：TCP \(d.usTcp ?? 0) / UDP \(d.usUdp ?? 0) / 丢弃 \(d.usDropped ?? 0)")
                         Text("用户态栈免流：成功 \(d.usGwTcp ?? 0) / 失败 \(d.usGwFail ?? 0) / 直连 \(d.usDirect ?? 0)")
+                        Text("UDP 积压丢弃：\(d.udpPendingDropped ?? 0)（语音卡顿时看这项）")
                         Text("扩展出网：\(d.extProbe ?? "未测")")
                         Text("已绑定监听：\(d.boundHostsText)")
                         Text("改写域名：\(d.matchHostsText)")

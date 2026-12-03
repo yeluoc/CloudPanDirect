@@ -229,6 +229,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             "usDirect": forwarder?.directTcp ?? 0,
             "usIpTunnel": forwarder?.ipTunnel ?? 0,
             "usQuicDropped": forwarder?.quicDropped ?? 0,
+            "udpPendingDropped": forwarder?.udpPendingDropped ?? 0,
             "trafficGateway": traffic.gatewayBytes,
             "trafficDirect": traffic.directBytes,
             "trafficProxyGw": traffic.proxyGateway,
@@ -1015,7 +1016,14 @@ final class USForwarder {
     private static let maxSegment = 1300
     /// v87：180 → 65 秒。原来 3 分钟才断，日志里 stack 侧仍有 18 条 ≥30 秒的空闲会话占着槽位。
     private static let tcpIdle: TimeInterval = 65
-    private static let udpIdle: TimeInterval = 60
+    /// v102：60 → 30 秒。通话结束或中继切换后，旧 UDP socket 早点回收，
+    /// 少留一批「还挂着但已经没人用」的连接，也少占文件描述符。
+    private static let udpIdle: TimeInterval = 30
+    /// v102：单条 UDP 流在 ready 之前最多攒 64 个包（原来无上限）。
+    private static let udpPendingLimit = 64
+    /// v102：UDP 流总数上限。微信语音会在一轮通话里换十几个中继地址，
+    /// 加上其它 App 的 UDP，流表能涨到几百条；超限先回收最久没活动的。
+    private static let udpFlowLimit = 256
     private static let retransmitAfter: TimeInterval = 0.35
     private static let maxRetries = 6
     /// v68：上游（网关 CONNECT 或直连）从发起到 ready 的上限。**不再一到点就 RST**：
@@ -1031,6 +1039,8 @@ final class USForwarder {
     private(set) var dropped = 0
     /// v67：被主动丢掉的 QUIC（UDP 443）包数。
     private(set) var quicDropped = 0
+    /// v102：ready 前积压超限被丢掉的 UDP 包数（语音抖动时会涨，用于判断是不是这里丢的）。
+    private(set) var udpPendingDropped = 0
     /// QUIC 丢弃开关的本地缓存，2 秒刷新一次，避免每个包都读 UserDefaults。
     private var dropQUIC = false
     private var dropQUICReadAt = Date.distantFuture
@@ -1670,12 +1680,26 @@ final class USForwarder {
             if flow.ready, let connection = flow.connection {
                 connection.send(content: Data(udp.payload), completion: .contentProcessed { _ in })
             } else {
+                // v102：ready 前最多攒 64 个。原来无上限，网络抖动 / 中继切换时能积压几百个，
+                // 一 ready 整批喷出去，语音听起来就是「先卡住、再连珠炮」。
+                if flow.pending.count >= Self.udpPendingLimit {
+                    flow.pending.removeFirst()
+                    self.udpPendingDropped += 1
+                }
                 flow.pending.append(udp.payload)
             }
             return
         }
 
         guard let port = NWEndpoint.Port(rawValue: udp.dstPort) else { dropped += 1; return }
+        if udpFlows.count >= Self.udpFlowLimit {
+            // v102：一次性回收最久未活动的一批，别让流表无限长。
+            let stalest = udpFlows.values.sorted { $0.lastActive < $1.lastActive }.prefix(32)
+            for old in stalest {
+                old.connection?.cancel()
+                udpFlows.removeValue(forKey: old.key)
+            }
+        }
         let parameters = NWParameters.udp
         parameters.allowLocalEndpointReuse = true
         let flow = USUDPFlow(key: key, clientIP: ip.src, clientPort: udp.srcPort,
@@ -1726,7 +1750,12 @@ final class USForwarder {
                                                payload: payload)
                     self.write([USIP.build(src: flow.targetIP, dst: flow.clientIP, proto: USProto.udp, payload: udpBytes)])
                 }
-                if error != nil || isComplete {
+                // v102（评审 CRITICAL）：UDP 的 `receiveMessage` 每收到**一个数据报**就回调一次，
+                // `isComplete` 只表示「这条数据报收完整了」，不代表连接结束（TCP 才需要按它断开）。
+                // 原来这里把 isComplete 也当成断连，于是每收一个上行包就 cancel 掉 socket：
+                // 微信语音 20ms 一包，全程在「建连 → 断连 → 再建连」，表现出来就是通话卡顿、
+                // 偶尔断音，且 UDP 转发数看着正常。只有真出错才断。
+                if error != nil {
                     flow.connection?.cancel()
                     flow.connection = nil
                     self.udpFlows.removeValue(forKey: flow.key)

@@ -479,6 +479,7 @@ struct ContentView: View {
                 if showingDiagDetail {
                     VStack(alignment: .leading, spacing: 4) {
                         Text("App Group：\(controller.appGroupAvailable ? "可用" : "不可用")")
+                        Text("VPN 配置：\(controller.vpnProfileCount) 条\(controller.vpnProfileCount > 1 ? "（有旧配置残留，删掉非当前那条）" : "")")
                         Text("扩展运行：\(d.running ? "是" : "否")")
                         Text("网络设置下发：\(d.settingsApplied ? "成功" : "未完成")")
                         Text("代理范围：\(d.scopeText)")

@@ -49,6 +49,8 @@ final class TunnelController: ObservableObject {
     private var memoryGateway: [ProxyProfileKind: GatewayPolicy] = [:]
     /// v95：每条网关最近一次探测的 HTTP 状态码（403 这类），网关列表里显示标记。
     @Published private(set) var gatewayStatus: [String: Int] = [:]
+    /// v103：同 bundle 的 VPN 配置条数。换签名 / 重装后常残留旧条目，界面要能看见。
+    @Published private(set) var vpnProfileCount = 0
     /// v92：同一时刻只跑一个「读配置 / 建配置」任务。原来 init 的 refresh 和用户点「开始」
     /// 可能并发进 loadOrCreateManager，两边都判「没有」，于是各建一条 —— 系统设置里就出现两个 VPN 配置。
     private var managerTask: Task<NETunnelProviderManager, Error>?
@@ -115,7 +117,19 @@ final class TunnelController: ObservableObject {
             try await manager.saveToPreferences()
             try await manager.loadFromPreferences()
             self.manager = manager
-            try manager.connection.startVPNTunnel()
+            do {
+                try manager.connection.startVPNTunnel()
+            } catch {
+                // v103（评审 MAJOR）：换签名 / 重装后系统里常残留旧 VPN 配置，选中的那条可能指向
+                // 已经不存在的扩展，startVPNTunnel 直接抛 configurationInvalid / stale。
+                // 原来是「点了开始，界面什么都不发生，诊断与日志全空」。这里删掉重建一次再启。
+                ProxyLog.error("启动隧道失败：\(error.localizedDescription)，删掉这条 VPN 配置后重建重试")
+                try? await manager.removeFromPreferences()
+                self.manager = nil
+                let rebuilt = try await loadOrCreateManager()
+                self.manager = rebuilt
+                try rebuilt.connection.startVPNTunnel()
+            }
             refreshStatus()
             // v64：每次启动隧道后自动清一次日志与流量计数，导出的诊断只含本次会话，
             // 不用再手动「一键清除缓存」。等 1.2 秒让扩展就绪，否则 resetTraffic 会打空。
@@ -155,6 +169,15 @@ final class TunnelController: ObservableObject {
             ProxyLog.info("当前方案未写盘（App Group 不可用），改为随 providerConfiguration 下发：\(profile.kind.title)")
         }
         reloadConfig()
+    }
+
+    /// v103：诊断页用 —— 系统里同 bundle 的 VPN 配置有几条。
+    private func refreshProfileCount() async {
+        let all = (try? await NETunnelProviderManager.loadAllFromPreferences()) ?? []
+        vpnProfileCount = all.filter {
+            ($0.protocolConfiguration as? NETunnelProviderProtocol)?.providerBundleIdentifier
+                == TunnelConstants.providerBundleIdentifier
+        }.count
     }
 
     func refreshStatus() {
@@ -222,7 +245,16 @@ final class TunnelController: ObservableObject {
             (manager.protocolConfiguration as? NETunnelProviderProtocol)?.providerBundleIdentifier
                 == TunnelConstants.providerBundleIdentifier
         }
-        if let existing = mine.first(where: { [.connected, .connecting, .reasserting, .disconnecting].contains($0.connection.status) })
+        // v103：优先选「本版本创建过」的条目 —— providerConfiguration 里带 profileText 的才是。
+        // 换签名 / 重装留下的旧条目没有这个键，选中它就会去启动一个不存在的扩展。
+        let fromThisBuild = mine.filter {
+            ($0.protocolConfiguration as? NETunnelProviderProtocol)?
+                .providerConfiguration?[TunnelConstants.profileTextKey] != nil
+        }
+        if let existing = fromThisBuild.first(where: { [.connected, .connecting, .reasserting, .disconnecting].contains($0.connection.status) })
+            ?? fromThisBuild.first(where: { $0.isEnabled })
+            ?? fromThisBuild.first
+            ?? mine.first(where: { [.connected, .connecting, .reasserting, .disconnecting].contains($0.connection.status) })
             ?? mine.first(where: { $0.isEnabled })
             ?? mine.first {
             return existing
@@ -731,6 +763,7 @@ final class TunnelController: ObservableObject {
     }
 
     func refreshDiagnostics() async {
+        await refreshProfileCount()
         // v85：App 被杀后重启时 manager 可能是 nil，先自己重新加载一次，不再干等。
         if manager == nil { _ = try? await loadOrCreateManager() }
         guard let manager, let session = manager.connection as? NETunnelProviderSession else {

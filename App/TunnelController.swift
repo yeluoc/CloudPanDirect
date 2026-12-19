@@ -200,9 +200,12 @@ final class TunnelController: ObservableObject {
             if restart {
                 try fresh.connection.startVPNTunnel()
                 refreshStatus()
+                await refreshDiagnostics()
                 return "已删除 \(mine.count) 条旧 VPN 配置并重建，正在重新连接；等 3 秒再看诊断"
             }
             refreshStatus()
+            // v105：重建后立刻重读一次，别让界面停在上一次的兜底数据上（看着像没修好）。
+            await refreshDiagnostics()
             return "已删除 \(mine.count) 条旧 VPN 配置并重建，回首页点「开始免流」"
         } catch {
             return "重建 VPN 配置失败：\(error.localizedDescription)"
@@ -804,7 +807,10 @@ final class TunnelController: ObservableObject {
         await refreshProfileCount()
         // v85：App 被杀后重启时 manager 可能是 nil，先自己重新加载一次，不再干等。
         if manager == nil {
-            do { _ = try await loadOrCreateManager() }
+            // v105（截图实锤）：这里原来写的是 `_ = try await loadOrCreateManager()`，
+            // 读到的 manager 直接丢了，self.manager 仍是 nil —— 于是 App 冷启动后诊断永远
+            // 「取不到 NETunnelProviderSession」，扩展明明在跑也看不到任何计数与日志。
+            do { manager = try await loadOrCreateManager() }
             catch { diagnosticsNote = "读取 VPN 配置失败：\(error.localizedDescription)" }
         }
         guard let manager, let session = manager.connection as? NETunnelProviderSession else {

@@ -171,8 +171,12 @@ final class TunnelController: ObservableObject {
         reloadConfig()
     }
 
-    /// v104：只在一次运行里自动重建一次，避免反复断网。
-    private var silentTunnelRecovered = false
+    /// v106：上一次 provider 消息失败的真实原因（超时 / 发送失败）。
+    private var lastProviderMessageError: String?
+    /// v106：自动重建节流。原来是一次性开关，用户点过手动重建后就不再自动救，
+    /// 改成 60 秒窗口：同一个问题最多每分钟重建一次，既不会反复断网，也不会一次失手就再不尝试。
+    private var lastAutoRebuildAt = Date.distantPast
+    private var canAutoRebuild: Bool { Date().timeIntervalSince(lastAutoRebuildAt) > 60 }
 
     /// v104：把本 App 的 VPN 配置全部删掉重建。换签名后旧配置会「连接成功但扩展不存在」，
     /// 只能靠这一步重置。返回给人看的文案。
@@ -194,7 +198,7 @@ final class TunnelController: ObservableObject {
                 try? await old.removeFromPreferences()
             }
             manager = nil
-            silentTunnelRecovered = true
+            lastAutoRebuildAt = Date()
             let fresh = try await loadOrCreateManager()
             manager = fresh
             if restart {
@@ -771,12 +775,17 @@ final class TunnelController: ObservableObject {
                                  _ command: String,
                                  timeout: TimeInterval) async -> Data? {
         let once = ProviderMessageOnce()
-        DispatchQueue.main.asyncAfter(deadline: .now() + timeout) { once.finish(nil) }
+        DispatchQueue.main.asyncAfter(deadline: .now() + timeout) { [weak self] in
+            // v106：把「超时」和「发送失败」分开记，诊断里能看出扩展是没回包还是根本没发出去。
+            self?.lastProviderMessageError = "\(Int(timeout)) 秒超时（扩展没有回包）"
+            once.finish(nil)
+        }
         return await withCheckedContinuation { (cont: CheckedContinuation<Data?, Never>) in
             once.arm(cont)
             do {
                 try session.sendProviderMessage(Data(command.utf8)) { data in once.finish(data) }
             } catch {
+                lastProviderMessageError = "发送失败：\(error.localizedDescription)"
                 once.finish(nil)
             }
         }
@@ -817,8 +826,8 @@ final class TunnelController: ObservableObject {
             // v104（诊断日志实锤）：状态显示「已连接」却取不到扩展会话 —— 这正是换签名后
             // 旧 VPN 配置被系统拉起、扩展根本没加载的样子（导出里全是 0、扩展运行=否）。
             // 这种状态下 startVPNTunnel 不会报错，v103 的失败重建触发不到，只能按状态兜底重建一次。
-            if !silentTunnelRecovered, status == .connected, manager?.connection.status == .connected {
-                silentTunnelRecovered = true
+            if canAutoRebuild, status == .connected, manager?.connection.status == .connected {
+                lastAutoRebuildAt = Date()
                 diagnosticsNote = "隧道显示已连接但取不到扩展会话（多为旧签名留下的配置），正在重建 VPN 配置…"
                 diagnosticsNote = await rebuildVPNConfiguration(restart: true)
                 return
@@ -834,13 +843,13 @@ final class TunnelController: ObservableObject {
         }
 
         let response = await providerMessage(session, "diag", timeout: 3)
-        if response == nil, isActive, !silentTunnelRecovered {
+        if response == nil, isActive, canAutoRebuild {
             // v104（诊断日志实锤）：升级后出现「隧道显示已连接、扩展运行=否、所有计数为 0」——
             // 换签名留下的旧 VPN 配置被系统拉起来了，但扩展进程根本没加载，消息永远不回。
             // 这种状态 startVPNTunnel 不报错，所以 v103 的失败重建触发不到；这里按「已连接但无响应」
             // 兜底重建一次（只做一次，避免反复断网）。
-            silentTunnelRecovered = true
-            diagnosticsNote = "隧道已连接但扩展 3 秒没有回应（多为旧签名留下的配置），正在重建 VPN 配置…"
+            lastAutoRebuildAt = Date()
+            diagnosticsNote = "隧道已连接但扩展没有回应（\(lastProviderMessageError ?? "未知原因")），正在重建 VPN 配置…"
             diagnosticsNote = await rebuildVPNConfiguration(restart: true)
             return
         }
@@ -855,7 +864,12 @@ final class TunnelController: ObservableObject {
                                                         log: ProxyLog.recentLines(limit: 40),
                                                         note: "扩展 3 秒没回诊断")
             }
-            diagnosticsNote = response == nil ? "扩展 3 秒没回诊断（隧道可能正在重启）" : "扩展回的诊断解析失败"
+            if let response {
+                // v106：扩展确实回了数据但解析不了 —— 与「没回」是两回事，分开报。
+                diagnosticsNote = "扩展回了 \(response.count) 字节的诊断，但解析失败"
+            } else {
+                diagnosticsNote = "扩展没有回诊断：\(lastProviderMessageError ?? "未知原因")"
+            }
         }
         refreshSystemProxy()
     }

@@ -26,6 +26,8 @@ struct ContentView: View {
     @State private var profile: ProxyProfile = ProfileStore.load()
     @State private var showingPreset = false
     @State private var showingLiveLog = false
+    /// v104：重建 VPN 配置的结果文案。
+    @State private var rebuildNote: String?
     /// v77：计费异常日志查看器。
     @State private var showingBillingLogs = false
     /// v79：域名直连名单编辑器。
@@ -555,6 +557,15 @@ struct ContentView: View {
             Button("一键清除缓存") { Task { await clearCache() } }
                 .font(.caption.weight(.semibold))
                 .foregroundStyle(palette.accent)
+            // v104：换签名后旧配置会「连接成功但扩展不存在」，给它一个手动重置入口。
+            Button("重建 VPN 配置") {
+                Task { rebuildNote = await controller.rebuildVPNConfiguration() }
+            }
+            .font(.caption.weight(.semibold))
+            .foregroundStyle(palette.warn)
+            if let rebuildNote {
+                Text(rebuildNote).font(.caption2).foregroundStyle(palette.subText)
+            }
         }
     }
 

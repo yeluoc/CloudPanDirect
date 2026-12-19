@@ -171,6 +171,44 @@ final class TunnelController: ObservableObject {
         reloadConfig()
     }
 
+    /// v104：只在一次运行里自动重建一次，避免反复断网。
+    private var silentTunnelRecovered = false
+
+    /// v104：把本 App 的 VPN 配置全部删掉重建。换签名后旧配置会「连接成功但扩展不存在」，
+    /// 只能靠这一步重置。返回给人看的文案。
+    @discardableResult
+    func rebuildVPNConfiguration(restart: Bool = false) async -> String {
+        do {
+            let all = try await NETunnelProviderManager.loadAllFromPreferences()
+            let mine = all.filter {
+                ($0.protocolConfiguration as? NETunnelProviderProtocol)?.providerBundleIdentifier
+                    == TunnelConstants.providerBundleIdentifier
+            }
+            if isActive {
+                manager?.connection.stopVPNTunnel()
+                try? await Task.sleep(nanoseconds: 800_000_000)
+            }
+            for old in mine {
+                old.isEnabled = false
+                try? await old.saveToPreferences()
+                try? await old.removeFromPreferences()
+            }
+            manager = nil
+            silentTunnelRecovered = true
+            let fresh = try await loadOrCreateManager()
+            manager = fresh
+            if restart {
+                try fresh.connection.startVPNTunnel()
+                refreshStatus()
+                return "已删除 \(mine.count) 条旧 VPN 配置并重建，正在重新连接；等 3 秒再看诊断"
+            }
+            refreshStatus()
+            return "已删除 \(mine.count) 条旧 VPN 配置并重建，回首页点「开始免流」"
+        } catch {
+            return "重建 VPN 配置失败：\(error.localizedDescription)"
+        }
+    }
+
     /// v103：诊断页用 —— 系统里同 bundle 的 VPN 配置有几条。
     private func refreshProfileCount() async {
         let all = (try? await NETunnelProviderManager.loadAllFromPreferences()) ?? []
@@ -765,8 +803,20 @@ final class TunnelController: ObservableObject {
     func refreshDiagnostics() async {
         await refreshProfileCount()
         // v85：App 被杀后重启时 manager 可能是 nil，先自己重新加载一次，不再干等。
-        if manager == nil { _ = try? await loadOrCreateManager() }
+        if manager == nil {
+            do { _ = try await loadOrCreateManager() }
+            catch { diagnosticsNote = "读取 VPN 配置失败：\(error.localizedDescription)" }
+        }
         guard let manager, let session = manager.connection as? NETunnelProviderSession else {
+            // v104（诊断日志实锤）：状态显示「已连接」却取不到扩展会话 —— 这正是换签名后
+            // 旧 VPN 配置被系统拉起、扩展根本没加载的样子（导出里全是 0、扩展运行=否）。
+            // 这种状态下 startVPNTunnel 不会报错，v103 的失败重建触发不到，只能按状态兜底重建一次。
+            if !silentTunnelRecovered, status == .connected, manager?.connection.status == .connected {
+                silentTunnelRecovered = true
+                diagnosticsNote = "隧道显示已连接但取不到扩展会话（多为旧签名留下的配置），正在重建 VPN 配置…"
+                diagnosticsNote = await rebuildVPNConfiguration(restart: true)
+                return
+            }
             if diagnostics == nil {
                 diagnostics = TunnelDiagnostics.fallback(config: config,
                                                         log: ProxyLog.recentLines(limit: 40),
@@ -778,6 +828,16 @@ final class TunnelController: ObservableObject {
         }
 
         let response = await providerMessage(session, "diag", timeout: 3)
+        if response == nil, isActive, !silentTunnelRecovered {
+            // v104（诊断日志实锤）：升级后出现「隧道显示已连接、扩展运行=否、所有计数为 0」——
+            // 换签名留下的旧 VPN 配置被系统拉起来了，但扩展进程根本没加载，消息永远不回。
+            // 这种状态 startVPNTunnel 不报错，所以 v103 的失败重建触发不到；这里按「已连接但无响应」
+            // 兜底重建一次（只做一次，避免反复断网）。
+            silentTunnelRecovered = true
+            diagnosticsNote = "隧道已连接但扩展 3 秒没有回应（多为旧签名留下的配置），正在重建 VPN 配置…"
+            diagnosticsNote = await rebuildVPNConfiguration(restart: true)
+            return
+        }
         if let response, !response.isEmpty,
            let decoded = try? JSONDecoder().decode(TunnelDiagnostics.self, from: response) {
             diagnostics = decoded

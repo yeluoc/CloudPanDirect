@@ -732,7 +732,13 @@ final class TunnelController: ObservableObject {
 
     func refreshDiagnostics() async {
         // v85：App 被杀后重启时 manager 可能是 nil，先自己重新加载一次，不再干等。
-        if manager == nil { _ = try? await loadOrCreateManager() }
+        // v107（从 v105 摘回的最小修复）：原来写 `_ = try? await loadOrCreateManager()`，
+        // 读到的 manager 直接丢了，self.manager 仍是 nil —— 于是诊断永远「取不到
+        // NETunnelProviderSession」，扩展在跑也看不到计数与日志。
+        if manager == nil {
+            do { manager = try await loadOrCreateManager() }
+            catch { diagnosticsNote = "读取 VPN 配置失败：\(error.localizedDescription)" }
+        }
         guard let manager, let session = manager.connection as? NETunnelProviderSession else {
             if diagnostics == nil {
                 diagnostics = TunnelDiagnostics.fallback(config: config,

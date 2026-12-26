@@ -197,7 +197,7 @@ final class TunnelController: ObservableObject {
         trafficPolling = true
         defer { trafficPolling = false }
         // v85：同样加 2 秒超时，扩展不回包时不至于让 trafficPolling 永远为 true。
-        let data = await providerMessage(session, "traffic", timeout: 2)
+        let data = (await providerMessage(session, "traffic", timeout: 2)).data
         guard let data,
               let payload = try? JSONDecoder().decode(TrafficPayload.self, from: data) else { return }
         liveGatewayBytes = payload.gateway
@@ -696,17 +696,25 @@ final class TunnelController: ObservableObject {
     /// 界面就永远停在「正在读隧道计数」（用户报的「时间长了或杀后台进去不计数」就是这个）。
     private func providerMessage(_ session: NETunnelProviderSession,
                                  _ command: String,
-                                 timeout: TimeInterval) async -> Data? {
+                                 timeout: TimeInterval) async -> ProviderReply {
         let once = ProviderMessageOnce()
-        DispatchQueue.main.asyncAfter(deadline: .now() + timeout) { once.finish(nil) }
-        return await withCheckedContinuation { (cont: CheckedContinuation<Data?, Never>) in
+        let reason = ProviderFailureBox()
+        DispatchQueue.main.asyncAfter(deadline: .now() + timeout) {
+            reason.set("\(Int(timeout)) 秒无回包")
+            once.finish(nil)
+        }
+        let data = await withCheckedContinuation { (cont: CheckedContinuation<Data?, Never>) in
             once.arm(cont)
             do {
                 try session.sendProviderMessage(Data(command.utf8)) { data in once.finish(data) }
             } catch {
+                // v108：扩展进程没加载 / 会话被拒时 sendProviderMessage 会直接抛错，
+                // 原来这里吞成 nil，和「发出去但没回包」显示同一句话，没法区分。
+                reason.set("发送失败：\(error.localizedDescription)")
                 once.finish(nil)
             }
         }
+        return ProviderReply(data: data, failure: data == nil ? (reason.get() ?? "无回包") : nil)
     }
 
     /// v101：清日志的唯一入口 —— 本地文件 + 扩展内存缓冲一起清，
@@ -722,7 +730,7 @@ final class TunnelController: ObservableObject {
     func recentLogLines(limit: Int = 800) async -> [String] {
         // 隧道没连上时不问扩展：3 秒超时会拖慢调用方（日志卡刷新、查看日志）。
         if isActive, let session = manager?.connection as? NETunnelProviderSession,
-           let data = await providerMessage(session, "log", timeout: 3),
+           let data = (await providerMessage(session, "log", timeout: 3)).data,
            let lines = try? JSONDecoder().decode([String].self, from: data),
            !lines.isEmpty {
             return lines
@@ -750,7 +758,8 @@ final class TunnelController: ObservableObject {
             return
         }
 
-        let response = await providerMessage(session, "diag", timeout: 3)
+        let reply = await providerMessage(session, "diag", timeout: 3)
+        let response = reply.data
         if let response, !response.isEmpty,
            let decoded = try? JSONDecoder().decode(TunnelDiagnostics.self, from: response) {
             diagnostics = decoded
@@ -762,7 +771,9 @@ final class TunnelController: ObservableObject {
                                                         log: ProxyLog.recentLines(limit: 40),
                                                         note: "扩展 3 秒没回诊断")
             }
-            diagnosticsNote = response == nil ? "扩展 3 秒没回诊断（隧道可能正在重启）" : "扩展回的诊断解析失败"
+            diagnosticsNote = response == nil
+                ? "扩展没回诊断：\(reply.failure ?? "原因未知")（隧道可能正在重启）"
+                : "扩展回的诊断解析失败"
         }
         refreshSystemProxy()
     }
@@ -1361,6 +1372,31 @@ enum BillingGuardPreference {
             return value > 0 ? value : 100
         }
         set { UserDefaults.standard.set(newValue, forKey: thresholdKey) }
+    }
+}
+
+/// v108：一条 provider 消息的结果。data 为 nil 时 failure 说明为什么没拿到：
+/// 「发送失败：…」＝扩展进程没加载 / 会话被拒；「N 秒无回包」＝发出去了但扩展没回。
+private struct ProviderReply {
+    let data: Data?
+    let failure: String?
+}
+
+/// v108：记录失败原因，首次写入优先（发送错误比 3 秒后的超时更接近真相）。
+private final class ProviderFailureBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value: String?
+
+    func set(_ text: String) {
+        lock.lock()
+        if value == nil { value = text }
+        lock.unlock()
+    }
+
+    func get() -> String? {
+        lock.lock()
+        defer { lock.unlock() }
+        return value
     }
 }
 

@@ -41,9 +41,9 @@ jobs:
       EXPORT_METHOD: ${{ github.event.inputs.export_method || 'development' }}
       BUILD_DIR: build
       ARCHIVE_PATH: build/CloudPanDirect.xcarchive
-      APP_BUNDLE_ID: app.sapodilla5177.pomegranate3482
-      EXT_BUNDLE_ID: app.sapodilla5177.pomegranate3482.tunnel
-      APP_GROUP: group.97e2c3b828256b4e.1
+      APP_BUNDLE_ID: net.scorpio1724.cancer7711
+      EXT_BUNDLE_ID: net.scorpio1724.cancer7711.tunnel
+      APP_GROUP: group.df4614513b5743f8.1
 
     steps:
       - name: Checkout

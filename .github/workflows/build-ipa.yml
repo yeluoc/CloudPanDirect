@@ -79,37 +79,35 @@ jobs:
           if [ "$FORCED" != "auto" ]; then
             echo "mode=$FORCED" >> "$GITHUB_OUTPUT"
             echo "按输入强制签名模式：$FORCED"
-            exit 0
-          fi
-          has_cert=false; has_profiles=false; has_key=false; has_team=false
-          [ -n "${CERT_B64:-}" ] && has_cert=true
-          [ -n "${APP_PROFILE_B64:-}" ] && [ -n "${EXT_PROFILE_B64:-}" ] && has_profiles=true
-          [ -n "${ASC_KEY_B64:-}" ] && has_key=true
-          [ -n "${TEAM_ID:-}" ] && has_team=true
-
-          if [ "$has_cert" = true ] && { [ "$has_profiles" = true ] || { [ "$SINGLE_APP" = "true" ] && [ -n "${APP_PROFILE_B64:-}" ]; }; }; then
-            [ "$has_team" = true ] || { echo "::error::手动签名还需要 DEVELOPMENT_TEAM"; exit 1; }
-            echo "mode=manual" >> "$GITHUB_OUTPUT"
-            echo "签名材料完整：p12 + 宿主/扩展两份描述文件，走手动签名"
-          elif [ "$has_cert" = true ] && [ "$has_key" = true ]; then
-            [ "$has_team" = true ] || { echo "::error::自动签名还需要 DEVELOPMENT_TEAM"; exit 1; }
-            echo "mode=apikey" >> "$GITHUB_OUTPUT"
-            echo "签名材料：p12 + API Key，走自动签名"
-          elif [ "$has_cert" = false ] && [ "$has_profiles" = false ] && [ "$has_key" = false ]; then
-            echo "mode=none" >> "$GITHUB_OUTPUT"
-            echo "::warning::未配置签名材料，本次只产出未签名 IPA，安装前需要自签"
           else
-            echo "::error::签名材料不完整：手动签名需要 p12 + 两份描述文件 + DEVELOPMENT_TEAM；自动签名需要 p12 + API Key + DEVELOPMENT_TEAM"
-            exit 1
+            has_cert=false; has_profiles=false; has_key=false; has_team=false
+            [ -n "${CERT_B64:-}" ] && has_cert=true
+            [ -n "${APP_PROFILE_B64:-}" ] && [ -n "${EXT_PROFILE_B64:-}" ] && has_profiles=true
+            [ -n "${ASC_KEY_B64:-}" ] && has_key=true
+            [ -n "${TEAM_ID:-}" ] && has_team=true
+
+            if [ "$has_cert" = true ] && { [ "$has_profiles" = true ] || { [ "$SINGLE_APP" = "true" ] && [ -n "${APP_PROFILE_B64:-}" ]; }; }; then
+              [ "$has_team" = true ] || { echo "::error::手动签名还需要 DEVELOPMENT_TEAM"; exit 1; }
+              echo "mode=manual" >> "$GITHUB_OUTPUT"
+              echo "签名材料完整：p12 + 描述文件，走手动签名"
+            elif [ "$has_cert" = true ] && [ "$has_key" = true ]; then
+              [ "$has_team" = true ] || { echo "::error::自动签名还需要 DEVELOPMENT_TEAM"; exit 1; }
+              echo "mode=apikey" >> "$GITHUB_OUTPUT"
+              echo "签名材料：p12 + API Key，走自动签名"
+            elif [ "$has_cert" = false ] && [ "$has_profiles" = false ] && [ "$has_key" = false ]; then
+              echo "mode=none" >> "$GITHUB_OUTPUT"
+              echo "::warning::未配置签名材料，本次只产出未签名 IPA，安装前需要自签"
+            else
+              echo "::error::签名材料不完整：手动签名需要 p12 + 描述文件 + DEVELOPMENT_TEAM；自动签名需要 p12 + API Key + DEVELOPMENT_TEAM"
+              exit 1
+            fi
           fi
 
-          # 签名身份按导出方式推：开发/Ad Hoc 用 Development 或 Distribution 取决于账号类型
-          case "${EXPORT_METHOD}:${has_team}" in
-            development:*) implied="Apple Development" ;;
-            ad-hoc:*)      implied="Apple Distribution" ;;
-            app-store-connect:*) implied="Apple Distribution" ;;
-            enterprise:*)  implied="Apple Distribution" ;;
-            *)             implied="Apple Development" ;;
+          # 签名身份按导出方式推（强制模式也要设置，否则 Archive 步骤 set -u 报 unbound）
+          case "$EXPORT_METHOD" in
+            development) implied="Apple Development" ;;
+            ad-hoc|app-store-connect|enterprise) implied="Apple Distribution" ;;
+            *)           implied="Apple Development" ;;
           esac
           identity="${CODE_SIGN_IDENTITY_OVERRIDE:-$implied}"
           echo "CODE_SIGN_IDENTITY=$identity" >> "$GITHUB_ENV"

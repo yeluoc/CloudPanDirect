@@ -112,7 +112,7 @@ if [ -n "$P12" ]; then
         want_identity="Apple Distribution（历史名 iPhone Distribution）"
       fi
       if printf '%s' "$SUBJECT" | grep -qiE "$identity_re"; then
-        ok "证书身份匹配 $METHOD：$want_identity"
+        ok "证书身份匹配 ${METHOD}：$want_identity"
       else
         if printf '%s' "$SUBJECT" | grep -qiE "Apple (Development|Distribution)|iPhone (Developer|Distribution)"; then
           bad "证书是另一种身份：导出方式 $METHOD 需要 $want_identity"
@@ -153,7 +153,7 @@ PY
         elif [ "$DAYS" -lt 30 ] 2>/dev/null; then
           warn "证书 $EXPDAY 到期（剩 $DAYS 天），建议续期后重跑"
         else
-          ok "证书有效期到 $EXPDAY（剩 $DAYS 天）"
+          ok "证书有效期到 ${EXPDAY}（剩 ${DAYS} 天）"
         fi
       fi
     fi

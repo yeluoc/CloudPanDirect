@@ -22,7 +22,7 @@ on:
         type: choice
         options: [development, ad-hoc, app-store-connect, enterprise]
   push:
-    branches: [main, master, v62, v63, v64, v65, v66, v67, v68, v69, v70, v71, v72, v73, v74, v75, v76, v77, v78, v79, v80, v81, v82, v83, v84, v85, v86, v87, v88, v89, v90, v91, v92, v93, v94, v95, v98, v99, v100, v101, v102]
+    branches: [main, master, v62, v63, v64, v65, v66, v67, v68, v69, v70, v71, v72, v73, v74, v75, v76, v77, v78, v79, v80, v81, v82, v83, v84, v85, v86, v87, v88, v89, v90, v91, v92, v93, v94, v95, v98, v99, v100, v101, v102, v102-signed, v102-signed-apponly]
 
 concurrency:
   group: build-ipa-${{ github.ref }}
@@ -38,12 +38,15 @@ jobs:
       PROJECT: CloudPanDirect.xcodeproj
       SCHEME: CloudPanDirect
       CONFIGURATION: ${{ github.event.inputs.configuration || 'Release' }}
-      EXPORT_METHOD: ${{ github.event.inputs.export_method || 'development' }}
+      EXPORT_METHOD: ${{ github.event.inputs.export_method || 'ad-hoc' }}
       BUILD_DIR: build
       ARCHIVE_PATH: build/CloudPanDirect.xcarchive
       APP_BUNDLE_ID: net.scorpio1724.cancer7711
       EXT_BUNDLE_ID: net.scorpio1724.cancer7711.tunnel
       APP_GROUP: group.df4614513b5743f8.1
+      # 这条分支只签主 App：当前上传的描述文件只覆盖主 App 的显式 App ID，
+      # 扩展没有自己的描述文件，所以不嵌入、不签名；隧道功能在本构建里不可用。
+      SINGLE_APP: "true"
 
     steps:
       - name: Checkout
@@ -72,7 +75,7 @@ jobs:
           TEAM_ID: ${{ secrets.DEVELOPMENT_TEAM }}
         run: |
           set -euo pipefail
-          FORCED="${{ github.event.inputs.signing_mode || 'none' }}"
+          FORCED="${{ github.event.inputs.signing_mode || 'auto' }}"
           if [ "$FORCED" != "auto" ]; then
             echo "mode=$FORCED" >> "$GITHUB_OUTPUT"
             echo "按输入强制签名模式：$FORCED"
@@ -84,7 +87,7 @@ jobs:
           [ -n "${ASC_KEY_B64:-}" ] && has_key=true
           [ -n "${TEAM_ID:-}" ] && has_team=true
 
-          if [ "$has_cert" = true ] && [ "$has_profiles" = true ]; then
+          if [ "$has_cert" = true ] && { [ "$has_profiles" = true ] || { [ "$SINGLE_APP" = "true" ] && [ -n "${APP_PROFILE_B64:-}" ]; }; }; then
             [ "$has_team" = true ] || { echo "::error::手动签名还需要 DEVELOPMENT_TEAM"; exit 1; }
             echo "mode=manual" >> "$GITHUB_OUTPUT"
             echo "签名材料完整：p12 + 宿主/扩展两份描述文件，走手动签名"
@@ -130,10 +133,16 @@ jobs:
           printf '%s' "$CERT_B64" | openssl base64 -d -A > "$D/cert.p12"
 
           args=(--p12 "$D/cert.p12" --p12-password "$P12_PASSWORD" --team "$DEVELOPMENT_TEAM" --method "$EXPORT_METHOD")
+          if [ "$SINGLE_APP" = "true" ]; then
+            args+=(--single-app --app-id "$APP_BUNDLE_ID" --group "$APP_GROUP")
+          fi
           if [ "$MODE" = "manual" ]; then
             printf '%s' "$APP_PROFILE_B64" | openssl base64 -d -A > "$D/app.mobileprovision"
-            printf '%s' "$EXT_PROFILE_B64" | openssl base64 -d -A > "$D/ext.mobileprovision"
-            args+=(--app-profile "$D/app.mobileprovision" --ext-profile "$D/ext.mobileprovision")
+            args+=(--app-profile "$D/app.mobileprovision")
+            if [ "$SINGLE_APP" != "true" ]; then
+              printf '%s' "$EXT_PROFILE_B64" | openssl base64 -d -A > "$D/ext.mobileprovision"
+              args+=(--ext-profile "$D/ext.mobileprovision")
+            fi
           else
             echo "自动签名模式：只校验证书与 Team，描述文件由 xcodebuild 生成"
           fi
@@ -184,11 +193,14 @@ jobs:
 
           if [ "$MODE" = "manual" ]; then
             APP_UUID=$(install_profile "$PROVISIONING_PROFILE_APP_BASE64" app)
-            EXT_UUID=$(install_profile "$PROVISIONING_PROFILE_EXT_BASE64" ext)
-            {
-              echo "APP_PROFILE_SPECIFIER=$APP_UUID"
-              echo "EXT_PROFILE_SPECIFIER=$EXT_UUID"
-            } >> "$GITHUB_ENV"
+            echo "APP_PROFILE_SPECIFIER=$APP_UUID" >> "$GITHUB_ENV"
+            if [ "$SINGLE_APP" != "true" ]; then
+              EXT_UUID=$(install_profile "$PROVISIONING_PROFILE_EXT_BASE64" ext)
+              echo "EXT_PROFILE_SPECIFIER=$EXT_UUID" >> "$GITHUB_ENV"
+            else
+              echo "EXT_PROFILE_SPECIFIER=" >> "$GITHUB_ENV"
+              echo "单 App 模式：不安装扩展描述文件"
+            fi
           else
             printf '%s' "$ASC_KEY_BASE64" | openssl base64 -d -A > "$RUNNER_TEMP/AuthKey.p8"
             echo "ASC_KEY_PATH=$RUNNER_TEMP/AuthKey.p8" >> "$GITHUB_ENV"
@@ -220,7 +232,9 @@ jobs:
           if [ "$MODE" = "manual" ]; then
             set_or_add signingStyle manual
             set_or_add "provisioningProfiles:$APP_BUNDLE_ID" "$APP_PROFILE_SPECIFIER"
-            set_or_add "provisioningProfiles:$EXT_BUNDLE_ID" "$EXT_PROFILE_SPECIFIER"
+            if [ "$SINGLE_APP" != "true" ]; then
+              set_or_add "provisioningProfiles:$EXT_BUNDLE_ID" "$EXT_PROFILE_SPECIFIER"
+            fi
           else
             set_or_add signingStyle automatic
             $PB -c "Delete :provisioningProfiles" "$PLIST" 2>/dev/null || true
@@ -361,9 +375,11 @@ jobs:
           echo "ipa: $IPA_PATH"
           unzip -l "$IPA_PATH" | sed -n '1,12p'
           unzip -l "$IPA_PATH" | grep -q "Payload/.*\.app/" || { echo "缺少 Payload/*.app" >&2; exit 1; }
-          unzip -l "$IPA_PATH" | grep -q "Payload/.*\.app/PlugIns/.*\.appex/" || {
-            echo "网络扩展未嵌入 PlugIns/" >&2; exit 1;
-          }
+          if [ "$SINGLE_APP" != "true" ]; then
+            unzip -l "$IPA_PATH" | grep -q "Payload/.*\.app/PlugIns/.*\.appex/" || {
+              echo "网络扩展未嵌入 PlugIns/" >&2; exit 1;
+            }
+          fi
 
           CHECK_DIR="$RUNNER_TEMP/ipa-check"
           rm -rf "$CHECK_DIR"; mkdir -p "$CHECK_DIR"
@@ -376,10 +392,24 @@ jobs:
           fi
 
           codesign -dv --verbose=2 "$APP_IN_IPA" 2>&1 | sed -n '1,12p'
-          for APPEX in "$APP_IN_IPA"/PlugIns/*.appex; do
-            codesign -dv --verbose=2 "$APPEX" 2>&1 | sed -n '1,6p'
-          done
+          if [ -d "$APP_IN_IPA/PlugIns" ]; then
+            for APPEX in "$APP_IN_IPA"/PlugIns/*.appex; do
+              codesign -dv --verbose=2 "$APPEX" 2>&1 | sed -n '1,6p'
+            done
+          fi
           codesign --verify --deep --strict "$APP_IN_IPA" || { echo "签名校验失败" >&2; exit 1; }
+
+          if [ "$SINGLE_APP" = "true" ]; then
+            APP_ENT="$RUNNER_TEMP/app-entitlements.plist"
+            codesign -d --entitlements :- "$APP_IN_IPA" > "$APP_ENT" 2>/dev/null || true
+            plutil -p "$APP_ENT" || true
+            plutil -p "$APP_ENT" | grep -q "$APP_GROUP" || {
+              echo "::error::主程序签名里没有 App Group $APP_GROUP：profile 与该组不一致"
+              exit 1
+            }
+            echo "单 App 签名：entitlements 含 App Group $APP_GROUP，未嵌扩展（符合预期）"
+            exit 0
+          fi
 
           # 扩展必须带 packet-tunnel-provider，否则装上去也起不了隧道
           ENTITLEMENTS="$RUNNER_TEMP/appex-entitlements.plist"
@@ -410,7 +440,7 @@ jobs:
             echo "| 签名身份 | ${CODE_SIGN_IDENTITY:-—} |"
             echo "| Team | ${DEVELOPMENT_TEAM:-—} |"
             echo "| 宿主 profile | ${APP_PROFILE_SPECIFIER:-自动} |"
-            echo "| 扩展 profile | ${EXT_PROFILE_SPECIFIER:-自动} |"
+            echo "| 扩展 profile | ${EXT_PROFILE_SPECIFIER:-单 App 模式未使用} |"
             if [ -n "$IPA_PATH" ]; then
               echo "| IPA | $(basename "$IPA_PATH")（$(du -h "$IPA_PATH" | cut -f1)） |"
               echo "| SHA256 | \`$(shasum -a 256 "$IPA_PATH" | cut -d' ' -f1)\` |"

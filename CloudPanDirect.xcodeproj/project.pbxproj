@@ -32,7 +32,6 @@
 		67A5E7FF47B94634C7FFE5E5 /* NetworkExtension.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 20AA79D3D2AC43DAA95B5830 /* NetworkExtension.framework */; };
 		ECE8992D534A97D6A8E448A9 /* Network.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = D21B679CB0918C4976090BD5 /* Network.framework */; };
 		9164F1F74DDAC411DAC3F809 /* NetworkExtension.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 20AA79D3D2AC43DAA95B5830 /* NetworkExtension.framework */; };
-		 };
 		A7B8C9D0E1F20304050607A2 /* DirectAllowlist.swift in Sources */ = {isa = PBXBuildFile; fileRef = A7B8C9D0E1F20304050607A1 /* DirectAllowlist.swift */; };
 		A7B8C9D0E1F20304050607A3 /* DirectAllowlist.swift in Sources */ = {isa = PBXBuildFile; fileRef = A7B8C9D0E1F20304050607A1 /* DirectAllowlist.swift */; };
 /* End PBXBuildFile section */

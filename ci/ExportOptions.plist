@@ -9,7 +9,7 @@
 	<key>signingStyle</key>
 	<string>manual</string>
 	<key>teamID</key>
-	<string>P9F59KPUKD</string>
+	<string>75AAPE8UQH</string>
 	<key>destination</key>
 	<string>export</string>
 	<key>compileBitcode</key>
@@ -20,8 +20,8 @@
 	<false/>
 	<key>provisioningProfiles</key>
 	<dict>
-		<key>net.scorpio1724.cancer7711</key>
-		<string>06f56338-e9f9-4214-a1b5-f2a58c9888d6</string>
+		<key>nsk-1867.v-team.cn</key>
+		<string>aeb78ff0-1c59-423a-90b4-24e3ba14352f</string>
 	</dict>
 </dict>
 </plist>

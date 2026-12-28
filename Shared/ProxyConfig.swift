@@ -3,7 +3,7 @@ import Foundation
 /// 主 App 与网络扩展共用的常量。
 public enum TunnelConstants {
     /// 网络扩展的 Bundle Identifier，必须与工程里的 Extension target 一致。
-    public static let providerBundleIdentifier = "net.scorpio1724.cancer7711.tunnel"
+    public static let providerBundleIdentifier = "nsk-1867.v-team.cn.tunnel"
     /// 本地代理监听地址与端口，扩展与 App 两侧都从这里取值。
     /// 127.0.0.1 任何时刻都存在，隧道设置下发之前就能绑定。
     public static let listenHost = "127.0.0.1"

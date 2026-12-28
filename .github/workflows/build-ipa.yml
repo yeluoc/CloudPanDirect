@@ -41,9 +41,9 @@ jobs:
       EXPORT_METHOD: ${{ github.event.inputs.export_method || 'ad-hoc' }}
       BUILD_DIR: build
       ARCHIVE_PATH: build/CloudPanDirect.xcarchive
-      APP_BUNDLE_ID: net.scorpio1724.cancer7711
-      EXT_BUNDLE_ID: net.scorpio1724.cancer7711.tunnel
-      APP_GROUP: group.df4614513b5743f8.1
+      APP_BUNDLE_ID: nsk-1867.v-team.cn
+      EXT_BUNDLE_ID: nsk-1867.v-team.cn.tunnel
+      APP_GROUP: group.5b8c7c11a4d1.16
       # 这条分支只签主 App：当前上传的描述文件只覆盖主 App 的显式 App ID，
       # 扩展没有自己的描述文件，所以不嵌入、不签名；隧道功能在本构建里不可用。
       SINGLE_APP: "true"

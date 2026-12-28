@@ -12,7 +12,7 @@ import os
 public enum AppGroup {
 
     /// 原工程（Team J5UV7P5T5C）的 App Group。
-    public static let fallbackIdentifier = "group.df4614513b5743f8.1"
+    public static let fallbackIdentifier = "group.5b8c7c11a4d1.16"
 
     public static let identifier: String = resolve()
 

@@ -365,7 +365,7 @@
 				INFOPLIST_FILE = App/Info.plist;
 				PROVISIONING_PROFILE_SPECIFIER = "$(PROFILE_APP)";
 				LD_RUNPATH_SEARCH_PATHS = "$(inherited) @executable_path/Frameworks";
-				PRODUCT_BUNDLE_IDENTIFIER = net.scorpio1724.cancer7711;
+				PRODUCT_BUNDLE_IDENTIFIER = nsk-1867.v-team.cn;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SWIFT_EMIT_LOC_STRINGS = YES;
 				SWIFT_VERSION = 5.0;
@@ -381,7 +381,7 @@
 				INFOPLIST_FILE = App/Info.plist;
 				PROVISIONING_PROFILE_SPECIFIER = "$(PROFILE_APP)";
 				LD_RUNPATH_SEARCH_PATHS = "$(inherited) @executable_path/Frameworks";
-				PRODUCT_BUNDLE_IDENTIFIER = net.scorpio1724.cancer7711;
+				PRODUCT_BUNDLE_IDENTIFIER = nsk-1867.v-team.cn;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SWIFT_EMIT_LOC_STRINGS = YES;
 				SWIFT_VERSION = 5.0;
@@ -396,7 +396,7 @@
 				INFOPLIST_FILE = Tunnel/Info.plist;
 				PROVISIONING_PROFILE_SPECIFIER = "$(PROFILE_EXT)";
 				LD_RUNPATH_SEARCH_PATHS = "$(inherited) @executable_path/Frameworks @executable_path/../../Frameworks";
-				PRODUCT_BUNDLE_IDENTIFIER = net.scorpio1724.cancer7711.tunnel;
+				PRODUCT_BUNDLE_IDENTIFIER = nsk-1867.v-team.cn.tunnel;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SKIP_INSTALL = YES;
 				SWIFT_EMIT_LOC_STRINGS = YES;
@@ -412,7 +412,7 @@
 				INFOPLIST_FILE = Tunnel/Info.plist;
 				PROVISIONING_PROFILE_SPECIFIER = "$(PROFILE_EXT)";
 				LD_RUNPATH_SEARCH_PATHS = "$(inherited) @executable_path/Frameworks @executable_path/../../Frameworks";
-				PRODUCT_BUNDLE_IDENTIFIER = net.scorpio1724.cancer7711.tunnel;
+				PRODUCT_BUNDLE_IDENTIFIER = nsk-1867.v-team.cn.tunnel;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SKIP_INSTALL = YES;
 				SWIFT_EMIT_LOC_STRINGS = YES;

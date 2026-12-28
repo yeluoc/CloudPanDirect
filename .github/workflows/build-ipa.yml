@@ -31,7 +31,7 @@ concurrency:
 jobs:
   build:
     name: Archive and export IPA
-    runs-on: macos-15
+    runs-on: macos-14
     timeout-minutes: 45
 
     env:

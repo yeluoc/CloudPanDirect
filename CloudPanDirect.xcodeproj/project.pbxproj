@@ -32,9 +32,34 @@
 		67A5E7FF47B94634C7FFE5E5 /* NetworkExtension.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 20AA79D3D2AC43DAA95B5830 /* NetworkExtension.framework */; };
 		ECE8992D534A97D6A8E448A9 /* Network.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = D21B679CB0918C4976090BD5 /* Network.framework */; };
 		9164F1F74DDAC411DAC3F809 /* NetworkExtension.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 20AA79D3D2AC43DAA95B5830 /* NetworkExtension.framework */; };
+		1929D3335287FE9D01356095 /* CloudPanDirectTunnel.appex in Embed Foundation Extensions */ = {isa = PBXBuildFile; fileRef = 091100710234317184990ECC /* CloudPanDirectTunnel.appex */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, CodeSignOnCopy, ); }; };
 		A7B8C9D0E1F20304050607A2 /* DirectAllowlist.swift in Sources */ = {isa = PBXBuildFile; fileRef = A7B8C9D0E1F20304050607A1 /* DirectAllowlist.swift */; };
 		A7B8C9D0E1F20304050607A3 /* DirectAllowlist.swift in Sources */ = {isa = PBXBuildFile; fileRef = A7B8C9D0E1F20304050607A1 /* DirectAllowlist.swift */; };
 /* End PBXBuildFile section */
+
+/* Begin PBXContainerItemProxy section */
+		6332FA84B7BDEC43CA23DF4F /* PBXContainerItemProxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = 46F86FAA6BBF9AC94A7E4595 /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = 3B349027366F684A61204B00;
+			remoteInfo = CloudPanDirectTunnel;
+		};
+/* End PBXContainerItemProxy section */
+
+/* Begin PBXCopyFilesBuildPhase section */
+		496AF46EC2762DDF91F78F13 /* Embed Foundation Extensions */ = {
+			isa = PBXCopyFilesBuildPhase;
+			buildActionMask = 2147483647;
+			dstPath = "";
+			dstSubfolderSpec = 13;
+			files = (
+				1929D3335287FE9D01356095 /* CloudPanDirectTunnel.appex in Embed Foundation Extensions */,
+			);
+			name = "Embed Foundation Extensions";
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXCopyFilesBuildPhase section */
 
 /* Begin PBXFileReference section */
 		A9B0C1D2E3F4A5B6C7D8E001 /* AppTheme.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "AppTheme.swift"; sourceTree = "<group>"; };
@@ -188,10 +213,12 @@
 				25D9BA1528E55E2E0F1B2769 /* Sources */,
 				DB575B01C9EDB90A46216F71 /* Frameworks */,
 				0BC40DDAB69570E4FBE53FB5 /* Resources */,
+				496AF46EC2762DDF91F78F13 /* Embed Foundation Extensions */,
 			);
 			buildRules = (
 			);
 			dependencies = (
+				C2DC6B12B35EDE702AA2274D /* PBXTargetDependency */,
 			);
 			name = CloudPanDirect;
 			productName = CloudPanDirect;
@@ -308,6 +335,14 @@
 			runOnlyForDeploymentPostprocessing = 0;
 		};
 /* End PBXSourcesBuildPhase section */
+
+/* Begin PBXTargetDependency section */
+		C2DC6B12B35EDE702AA2274D /* PBXTargetDependency */ = {
+			isa = PBXTargetDependency;
+			target = 3B349027366F684A61204B00 /* CloudPanDirectTunnel */;
+			targetProxy = 6332FA84B7BDEC43CA23DF4F /* PBXContainerItemProxy */;
+		};
+/* End PBXTargetDependency section */
 
 /* Begin XCBuildConfiguration section */
 		92E165A9035A603BE73D2E62 /* Debug */ = {

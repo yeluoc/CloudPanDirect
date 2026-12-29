@@ -73,7 +73,7 @@ struct ContentView: View {
                 VStack(alignment: .leading, spacing: 12) {
                     header
                     schemePicker
-                    SchemeCard(ipText: controller.currentIP ?? "读取中…",
+                    SchemeCard(ipText: controller.ipDisplayText,
                                isActive: controller.isActive,
                                appearanceIcon: appearance.iconName,
                                gatewayBytes: controller.liveGatewayBytes,
@@ -152,6 +152,10 @@ struct ContentView: View {
                     // v99：只有展开着才拉日志，避免每 6 秒向扩展要 800 行。
                     if tick % 3 == 1, showingTrafficLog { await refreshTrafficLog() }
                     if tick % 3 == 0 { await controller.refreshDiagnostics() }
+                    // v102w：IP 没查到时每 30 秒补查一次（隧道刚连上那一下经常查不到）。
+                    if tick % 15 == 7, controller.isActive, controller.currentIP == nil {
+                        await controller.fetchCurrentIP()
+                    }
                     try? await Task.sleep(nanoseconds: 2_000_000_000)
                 }
             }

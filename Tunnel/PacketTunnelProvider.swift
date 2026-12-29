@@ -1053,7 +1053,9 @@ final class USForwarder {
     private(set) var udpPendingDropped = 0
     /// QUIC 丢弃开关的本地缓存，2 秒刷新一次，避免每个包都读 UserDefaults。
     private var dropQUIC = false
-    private var dropQUICReadAt = Date.distantFuture
+    /// v102v：初始应为 distantPast（缓存过期），写 distantFuture 会让 `now >= dropQUICReadAt` 恒为 false，
+    /// 这个开关永远读不到（与 ConfigStore.cachedContainerAt 同一类反向缓存 bug）。
+    private var dropQUICReadAt = Date.distantPast
     /// v68：同一目标 10 秒内重复的「接管」行不再写盘 —— 腾讯遥测 `…:8081` 一分钟能刷 71 行，
     /// 把真正有用的网关/SESSION 行挤出了「最近 300 条」窗口。
     private var takeoverLoggedAt: [String: Date] = [:]

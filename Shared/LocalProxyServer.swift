@@ -239,7 +239,8 @@ final class GatewaySlot {
     private var hosts = 1
     /// v84：每网关并发上限，可在 App 里调（默认 8，范围 4–32）。
     private var perHost = GatewaySlotPreference.defaultPerHost
-    private var preferenceReadAt = Date.distantFuture
+    /// v102v：初始应为 distantPast（缓存过期）；distantFuture 会让 refreshPreferenceLocked 首轮永远跳过。
+    private var preferenceReadAt = Date.distantPast
     private var capacity = GatewaySlotPreference.defaultPerHost
     private(set) var oversubscribed = 0
 

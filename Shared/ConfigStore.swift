@@ -141,7 +141,11 @@ public enum ConfigStore {
 
     private static let containerURLLock = NSLock()
     private static var cachedContainerURL: URL?
-    private static var cachedContainerAt = Date.distantFuture
+    /// v102v：缓存时间戳初始必须是 distantPast（「缓存已过期，先查一次」）。
+    /// 原来写成 distantFuture，`Date() < cachedContainerAt` 恒为真 → containerURL() 永远返回初始的
+    /// cachedContainerURL(nil)，isContainerWritable() 恒为 false，界面一直显示「App Group 不可用」，
+    /// 而真实容器其实存在且可写（诊断明细里 FileManager 直查为「containerURL存在；写探针=可写」）。
+    private static var cachedContainerAt = Date.distantPast
 
     /// v86（代码评审 MAJOR）：`ProxyLog.fileURL()` 每条日志都会调到这里，原来每次都是一次系统调用。
     /// 这里缓存结果：成功缓存 1 小时，失败 30 秒后重试。

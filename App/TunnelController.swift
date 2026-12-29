@@ -32,6 +32,17 @@ final class TunnelController: ObservableObject {
     /// 出口 IP（打开页面自动查一次，清缓存后再查）。
     @Published private(set) var currentIP: String?
     @Published private(set) var currentIPNote: String?
+    /// v102w：防重入（初始 .task、隧道连上后、定时补查可能同时触发）。
+    private var fetchingIP = false
+    /// v102w：最近一次查询是否失败（决定卡片显示「读取中…」还是「查不到」）。
+    @Published private(set) var ipQueryFailed = false
+
+    /// 首页卡片上的出口 IP 文案：成功显示 IP；查询中显示「读取中…」；查不到显示「查不到」。
+    /// v102w：原来 `currentIP ?? "读取中…"` 在失败时永远停在「读取中…」（失败文案只在诊断区）。
+    var ipDisplayText: String {
+        if let currentIP, !currentIP.isEmpty { return currentIP }
+        return ipQueryFailed ? "查不到" : "读取中…"
+    }
     /// 每个网关的延迟（键是 host）：nil=没测过，-1=正在测，-2=不通，>=0 毫秒。
     @Published private(set) var gatewayLatency: [String: Int] = [:]
     /// 手动指定的优先网关 host：点「用这个」后写进 App Group，重连隧道生效。
@@ -774,6 +785,7 @@ final class TunnelController: ObservableObject {
         clearLocalCounters()
         currentIP = nil
         currentIPNote = nil
+        ipQueryFailed = false
         // v98（评审 MAJOR）：删文件不在主线程做，避免 tmp 里文件多时界面卡一下。
         await Task.detached(priority: .utility) { Self.clearTemporaryFiles() }.value
     }
@@ -797,30 +809,70 @@ final class TunnelController: ObservableObject {
             || name.hasPrefix("baidu-svpn")
     }
 
-    /// 自动查出口 IP：问一次外部服务，看这条隧道真正的出口 IP。
+    /// 查出口 IP 的候选服务（都在 DirectHostPolicy 直连名单里，不会走网关）。
+    /// v102w：原来只有 ipify → ipip 两家串行、单请求 6 秒。诊断 20261230-015837 显示：
+    /// api.ipify.org 直连 4 秒建连超时（IPv6 先试）、myip.ipip.net 建连 47ms 但会话拖到 30 秒，
+    /// 两家都失败后 currentIP 被置 nil，首页卡片就永远「读取中…」。改为多家并发、谁先回算谁。
+    private nonisolated static let ipLookupTargets: [String] = [
+        "https://api.ipify.org?format=json",
+        "https://ipinfo.io/json",
+        "https://api.ip.sb/ip",
+        "https://icanhazip.com",
+        "https://ifconfig.me/ip",
+        "https://myip.ipip.net"
+    ]
+
+    /// 自动查出口 IP：看这条隧道真正的出口 IP。
     func fetchCurrentIP() async {
+        guard !fetchingIP else { return }
+        fetchingIP = true
+        defer { fetchingIP = false }
         currentIPNote = "正在查询…"
-        let targets = ["https://api.ipify.org?format=json", "https://myip.ipip.net"]
-        for target in targets {
-            guard let url = URL(string: target) else { continue }
-            var request = URLRequest(url: url)
-            request.timeoutInterval = 6
-            request.cachePolicy = .reloadIgnoringLocalCacheData
-            if let (data, _) = try? await URLSession.shared.data(for: request),
-               let text = String(data: data, encoding: .utf8) {
-                let ip = Self.extractIP(from: text)
-                if !ip.isEmpty {
-                    currentIP = ip
-                    currentIPNote = nil
-                    return
-                }
-            }
+        ipQueryFailed = false
+        if let ip = await Self.queryIP(targets: Self.ipLookupTargets) {
+            currentIP = ip
+            currentIPNote = nil
+        } else if currentIP == nil {
+            ipQueryFailed = true
+            currentIPNote = "查不到（可能隧道刚开、或出口把 ipify 拦了）"
+        } else {
+            // 之前已经查到过 IP，这次失败就保留旧值，别把卡片打回「读取中…」。
+            currentIPNote = nil
         }
-        currentIP = nil
-        currentIPNote = "查不到（可能隧道刚开、或出口把 ipify 拦了）"
     }
 
-    private static func extractIP(from text: String) -> String {
+    /// 并发问多家 IP 服务，谁先给出合法 IP 用谁；全部失败返回 nil。
+    /// 用独立的 ephemeral 会话收紧超时：单请求 5 秒、整轮 8 秒封顶（原来共享会话会被拖到 30 秒）。
+    private nonisolated static func queryIP(targets: [String]) async -> String? {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.timeoutIntervalForRequest = 5
+        configuration.timeoutIntervalForResource = 8
+        configuration.requestCachePolicy = .reloadIgnoringLocalCacheData
+        let session = URLSession(configuration: configuration)
+        defer { session.invalidateAndCancel() }
+        return await withTaskGroup(of: String?.self) { group in
+            for target in targets {
+                guard let url = URL(string: target) else { continue }
+                group.addTask {
+                    var request = URLRequest(url: url)
+                    request.timeoutInterval = 5
+                    guard let (data, _) = try? await session.data(for: request) else { return nil }
+                    let text = String(decoding: data, as: UTF8.self)
+                    let ip = extractIP(from: text)
+                    return ip.isEmpty ? nil : ip
+                }
+            }
+            for await result in group {
+                if let ip = result, !ip.isEmpty {
+                    group.cancelAll()
+                    return ip
+                }
+            }
+            return nil
+        }
+    }
+
+    private nonisolated static func extractIP(from text: String) -> String {
         // ipify 回 {"ip":"1.2.3.4"}；ipip 回「当前 IP：1.2.3.4  来自于：…」
         let patterns = ["\"ip\"\\s*:\\s*\"([0-9a-fA-F:.]+)\"", "([0-9]{1,3}(?:\\.[0-9]{1,3}){3})", "([0-9a-fA-F]{1,4}(?::[0-9a-fA-F]{1,4}){2,7})"]
         for pattern in patterns {

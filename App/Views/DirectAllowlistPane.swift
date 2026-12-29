@@ -4,10 +4,16 @@ import SwiftUI
 
 struct DirectAllowlistView: View {
     @Environment(\.dismiss) private var dismiss
-    @State private var kind: ProxyProfileKind = ProfileStore.load().kind
-    @State private var rows: [String] = DirectAllowlist.rawDomains(for: ProfileStore.load().kind)
+    @State private var kind: ProxyProfileKind
+    @State private var rows: [String]
     @State private var input = ""
     @State private var hint: String?
+
+    /// v102u：默认从当前界面方案打开（旧实现读 ProfileStore，未落盘/内存切方案时会指错方案）。
+    init(initialKind: ProxyProfileKind = ProfileStore.load().kind) {
+        _kind = State(initialValue: initialKind)
+        _rows = State(initialValue: DirectAllowlist.rawDomains(for: initialKind))
+    }
 
     var body: some View {
         NavigationStack {

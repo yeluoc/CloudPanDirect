@@ -162,13 +162,9 @@ public enum DirectAllowlist {
     }
 
     /// v86：判断是不是 IPv4 字面量（403 目标常常是裸 IP，不该进域名名单）。
+    /// v102u：IPv4 合法性只保留 ProxyConfig.isValidIPv4 一份实现。
     static func isIPv4Literal(_ value: String) -> Bool {
-        let parts = value.split(separator: ".", omittingEmptySubsequences: false)
-        guard parts.count == 4 else { return false }
-        return parts.allSatisfy { part in
-            guard let number = Int(part), String(number) == part, (0...255).contains(number) else { return false }
-            return true
-        }
+        ProxyConfig.isValidIPv4(value)
     }
 
     /// 注册域（eTLD+1）的简化算法：常见多段后缀取三段，其余取两段。

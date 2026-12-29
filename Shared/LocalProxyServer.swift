@@ -49,21 +49,24 @@ public final class LocalProxyServer {
     private var listeners: [NWListener] = []
     private var sessions: [UUID: ProxySession] = [:]
     /// 已接受的客户端连接数，用于诊断展示。
-    private(set) var connectionCount = 0
+    private var connectionCount = 0
     /// v98（评审 MAJOR）：诊断线程读计数走这里。原来直接读 `connectionCount`，
     /// 而它在 accept 里不在同一个串行队列上自增，属于跨线程读写同一变量。
     var connectionCountSnapshot: Int { queue.sync { connectionCount } }
-    /// 已成功绑定的监听地址。
-    private(set) var boundHosts: [String] = []
+    /// 已成功绑定的监听地址（读写统一走 queue，避免诊断线程跨队列读数组）。
+    private var boundHostsStorage: [String] = []
+    var boundHosts: [String] { queue.sync { boundHostsStorage } }
     /// 最近一次握手成功的网关名 / 网关 IP（v95：IP 单独记，同名网关也不会对错）。
-    private(set) var activeGatewayName = ""
-    private(set) var activeGatewayHost = ""
+    private var activeGatewayNameStorage = ""
+    private var activeGatewayHostStorage = ""
+    var activeGatewayName: String { queue.sync { activeGatewayNameStorage } }
+    var activeGatewayHost: String { queue.sync { activeGatewayHostStorage } }
 
     /// 启动预热/诊断也能点亮「当前网关」。
     public func markActiveGateway(_ name: String, host: String = "") {
         queue.async { [weak self] in
-            self?.activeGatewayName = name
-            if !host.isEmpty { self?.activeGatewayHost = host }
+            self?.activeGatewayNameStorage = name
+            if !host.isEmpty { self?.activeGatewayHostStorage = host }
         }
     }
 
@@ -132,7 +135,7 @@ public final class LocalProxyServer {
         listener.stateUpdateHandler = { [weak self] state in
             switch state {
             case .ready:
-                self?.boundHosts.append(host)
+                self?.boundHostsStorage.append(host)
                 ProxyLog.info("本地代理已监听 \(host):\(TunnelConstants.listenPort)")
                 once.run { completion(true) }
             case .failed(let error):
@@ -163,15 +166,17 @@ public final class LocalProxyServer {
     }
 
     var gatewayExitsText: String {
-        let last: String
-        if let at = lastGatewayOKAt {
-            let f = DateFormatter()
-            f.dateFormat = "HH:mm:ss"
-            last = f.string(from: at)
-        } else {
-            last = "无"
+        queue.sync {
+            let last: String
+            if let at = lastGatewayOKAt {
+                let f = DateFormatter()
+                f.dateFormat = "HH:mm:ss"
+                last = f.string(from: at)
+            } else {
+                last = "无"
+            }
+            return "成功 \(gatewaySuccessCount) / 失败 \(gatewayFailureCount)，最近成功 \(last)"
         }
-        return "成功 \(gatewaySuccessCount) / 失败 \(gatewayFailureCount)，最近成功 \(last)"
     }
 
     private func accept(_ connection: NWConnection) {
@@ -231,7 +236,6 @@ final class GatewaySlot {
 
     private let lock = NSLock()
     private var holders: [UUID: (label: String, since: Date)] = [:]
-    private var lastMatchedAt: Date?
     private var hosts = 1
     /// v84：每网关并发上限，可在 App 里调（默认 8，范围 4–32）。
     private var perHost = GatewaySlotPreference.defaultPerHost
@@ -270,12 +274,11 @@ final class GatewaySlot {
         return (holders.count, capacity, perHost, hosts, oversubscribed, detail.isEmpty ? "无" : detail)
     }
 
-    /// 一律放行，只做登记与超发计数。`matched` = 规则域名（云盘）本来的出口。
+    /// 一律放行，只做登记与超发计数。
     @discardableResult
-    func tryAcquire(_ id: UUID, matched: Bool, label: String) -> Bool {
+    func tryAcquire(_ id: UUID, label: String) -> Bool {
         lock.lock(); defer { lock.unlock() }
         refreshPreferenceLocked()
-        if matched { lastMatchedAt = Date() }
         if holders.count >= capacity { oversubscribed += 1 }
         holders[id] = (label, Date())
         return true
@@ -303,8 +306,6 @@ final class ProxySession {
     private let gatewayForAll: Bool
     /// v88：当前方案，决定读哪一份直连名单（云盘/反诈/百度）。
     private let allowlistKind: ProxyProfileKind
-    /// 这条连接在规则表里本来就走网关（云盘域名）：这类连接失败时不能污染「网关不接外站」的判断。
-    private var ruleMatchedGateway = false
     /// 回退直连的原因，写进 TRAFFIC 行，避免「全是直连却不知道为什么」。
     private var exitReason = ""
     /// 上一次网关失败的具体原因（拒绝码 / 无响应 / 超时）。
@@ -323,7 +324,6 @@ final class ProxySession {
     private var upstream: NWConnection?
     private var pending = Data()
     private var isClosed = false
-    private var isUpstreamReady = false
     private var timeoutWork: DispatchWorkItem?
     /// v87：数据阶段的空闲止损。连接阶段有 `connectTimeout`，数据阶段原来完全没有超时——
     /// 日志里 ≥30 秒的 proxy 慢会话 348 条（console.bce.baidu.com 83 次/3384.9s、dumate-svc 56 次/3172.3s）
@@ -472,7 +472,6 @@ final class ProxySession {
                                         config: config,
                                         gateway: gateway,
                                         directAllowlist: DirectAllowlist.domains(for: allowlistKind))
-        ruleMatchedGateway = decision.mode == .gateway
         // v79：直连名单命中，出口标签写清楚原因（SESSION 行里看得到）。
         if decision.allowlisted { exitReason = "直连名单" }
         // v63：目标如果是 IPv6 字面量，网关百分之百过不去（`CONNECT 2408:...:443@后缀` 被 squid 403），
@@ -483,7 +482,6 @@ final class ProxySession {
         if decision.mode == .gateway,
            DirectHostPolicy.isDirectOnly(destination.host) || !GatewayHostPolicy.canUseGateway(destination.host) {
             decision = passthroughDecision(host: destination.host, port: destination.port, isConnect: isConnect)
-            ruleMatchedGateway = false
         }
         // 全局代理模式：没命中规则的 CONNECT 也交给网关。
         // v44 去掉了「一次 503 就 2 分钟内全站直连」的全局熔断：实测同一条 CONNECT 隔几秒就 200，
@@ -536,15 +534,14 @@ final class ProxySession {
         // v38：网关并发是软限制（实测单网关 32 条全 200），只登记不拦，不会再因为「通道被占」直连。
         if decision.mode == .gateway {
             holdsGatewaySlot = true
-            GatewaySlot.shared.tryAcquire(id, matched: ruleMatchedGateway,
-                                          label: "\(realHost):\(realPort)")
+            GatewaySlot.shared.tryAcquire(id, label: "\(realHost):\(realPort)")
         }
 
         let label = isConnect ? "CONNECT" : head.method
         switch decision.mode {
         case .gateway:
             let gatewayName = decision.gateway?.name ?? ""
-            ProxyLog.info("\(label) \(destination.host):\(destination.port) → 云盘网关（\(gatewayName)）")
+            ProxyLog.info("\(label) \(destination.host):\(destination.port) → 免流网关（\(gatewayName)）")
             if !silentTunnel { trimHeadFromPending(head) }
             startGatewayAttempt(head: head, attempt: 0)
         case .rewrite:
@@ -610,7 +607,8 @@ final class ProxySession {
 
         let endpoint = candidates[attempt]
         targetDescription = "\(endpoint.name) \(endpoint.host):\(endpoint.port)"
-        guard let port = NWEndpoint.Port(rawValue: UInt16(truncatingIfNeeded: endpoint.port)) else {
+        guard (1...65535).contains(endpoint.port),
+              let port = NWEndpoint.Port(rawValue: UInt16(endpoint.port)) else {
             startGatewayAttempt(head: head, attempt: attempt + 1)
             return
         }
@@ -619,7 +617,6 @@ final class ProxySession {
         parameters.allowLocalEndpointReuse = true
         let connection = NWConnection(host: NWEndpoint.Host(endpoint.host), port: port, using: parameters)
         upstream = connection
-        isUpstreamReady = false
         armTimeout(onTimeout: { [weak self] in
             guard let self else { return }
             self.lastGatewayNote = "网关 \(endpoint.name) 建连超时→直连"
@@ -724,7 +721,9 @@ final class ProxySession {
 
     private func finishGatewayTunnel(consumedBytes: Int) {
         guard let upstream else { return }
-        let leftover = gatewayInbox.dropFirst(consumedBytes)
+        // v102u：CONNECT 200 之后多出来的字节是网关侧（目标）先发来的，应该回给客户端；
+        // 旧实现把 leftover 又丢回 upstream（发回给网关），方向反了。
+        let gatewayLeftover = Data(gatewayInbox.dropFirst(consumedBytes))
         gatewayInbox.removeAll(keepingCapacity: false)
         var clientLeftover = pending
         pending.removeAll(keepingCapacity: false)
@@ -736,16 +735,15 @@ final class ProxySession {
                 clientLeftover = Data(clientLeftover.dropFirst(silentHeadBytes))
             }
             let requestHead = silentRequestHead ?? Data()
-            upstream.send(content: requestHead, completion: .contentProcessed { [weak self] error in
+            send(requestHead, to: upstream) { [weak self] in
                 guard let self else { return }
-                if let error {
-                    ProxyLog.error("明文隧道请求发送失败：\(error.localizedDescription)")
-                    self.close()
-                    return
+                self.send(clientLeftover, to: upstream) { [weak self] in
+                    guard let self else { return }
+                    self.send(gatewayLeftover, to: self.client) { [weak self] in
+                        self?.startRelay()
+                    }
                 }
-                self.sendLeftover(clientLeftover, to: upstream)
-                self.sendLeftover(Data(leftover), to: upstream)
-            })
+            }
             return
         }
 
@@ -756,8 +754,30 @@ final class ProxySession {
                 self.close()
                 return
             }
-            self.sendLeftover(clientLeftover, to: upstream)
-            self.sendLeftover(Data(leftover), to: upstream)
+            self.send(clientLeftover, to: upstream) { [weak self] in
+                guard let self else { return }
+                self.send(gatewayLeftover, to: self.client) { [weak self] in
+                    self?.startRelay()
+                }
+            }
+        })
+    }
+
+    /// 发送一段隧道数据，成功后再执行下一步；发送失败按会话失败关闭。
+    private func send(_ data: Data, to target: NWConnection, completion: @escaping () -> Void) {
+        guard !isClosed else { return }
+        guard !data.isEmpty else {
+            completion()
+            return
+        }
+        target.send(content: data, completion: .contentProcessed { [weak self] error in
+            guard let self else { return }
+            if let error {
+                ProxyLog.error("隧道数据发送失败：\(error.localizedDescription)")
+                self.close()
+                return
+            }
+            completion()
         })
     }
 
@@ -816,7 +836,6 @@ final class ProxySession {
         timeoutWork = nil
         upstream?.cancel()
         upstream = nil
-        isUpstreamReady = false
     }
 
     // MARK: - 直连 / 改写
@@ -840,7 +859,8 @@ final class ProxySession {
     }
 
     private func connectDirect(decision: RoutingDecision, head: HTTPRequestHead, isConnect: Bool) {
-        guard let port = NWEndpoint.Port(rawValue: UInt16(truncatingIfNeeded: decision.upstreamPort)) else {
+        guard (1...65535).contains(decision.upstreamPort),
+              let port = NWEndpoint.Port(rawValue: UInt16(decision.upstreamPort)) else {
             close()
             return
         }
@@ -953,7 +973,6 @@ final class ProxySession {
     }
 
     private func disarmTimeout() {
-        isUpstreamReady = true
         timeoutWork?.cancel()
         timeoutWork = nil
     }

@@ -153,5 +153,20 @@ check("反诈名单默认空", "\(DirectAllowlist.builtInDefaults(for: .fraud).i
 check("百度名单默认空", "\(DirectAllowlist.builtInDefaults(for: .baidu).isEmpty)", "true")
 check("名单后缀匹配", "\(DirectAllowlist.matches("x.bcebos.com", in: ["bcebos.com"]))", "true")
 
+// 12. v102u：App Group 解析 —— 描述文件可同时授权多个组，必须优先取期望的那组，不能盲取第一组
+check("多组优先取 Info.plist 指定的组",
+      AppGroup.selectGroup(from: ["group.df.5", "group.df.2", "group.df.1"], preferred: "group.df.1") ?? "nil",
+      "group.df.1")
+check("期望组不在列表时回退第一组",
+      AppGroup.selectGroup(from: ["group.a", "group.b"], preferred: "group.c") ?? "nil",
+      "group.a")
+check("空组列表返回 nil", "\(AppGroup.selectGroup(from: []) == nil)", "true")
+check("空白组名被忽略",
+      AppGroup.selectGroup(from: ["  ", " group.real "], preferred: nil) ?? "nil",
+      "group.real")
+check("未指定优先组时取第一组",
+      AppGroup.selectGroup(from: ["group.5b8c7c11a4d1.16", "group.5b8c7c11a4d1.17"]) ?? "nil",
+      "group.5b8c7c11a4d1.16")
+
 print("\n\(cases - failures)/\(cases) passed")
 exit(failures == 0 ? 0 : 1)

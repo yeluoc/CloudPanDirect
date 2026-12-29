@@ -44,7 +44,6 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     private var gatewayPolicy: GatewayPolicy?
     /// v88：当前方案，决定读哪一份直连名单（云盘/反诈/百度）。
     private var allowlistKind: ProxyProfileKind = .pan
-    private var addressMode: ProxyAddressMode = .loopback
     /// 是否正在接管默认路由。看门狗回退后置 false。
     private var routingEnabled = true
     /// 是否因「代理没被采纳」而自动回退过。
@@ -110,7 +109,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
 
         // 代理地址固定用 127.0.0.1：loopback 不参与路由，任何时刻都能连上；
         // 隧道地址 198.18.0.1 在接管默认路由后反而会被路由进隧道，投递不到监听端口。
-        addressMode = .loopback
+        // v102u：删掉从未生效的 ProxyAddressMode（App 侧无入口、这里硬编码 loopback）。
 
         server.start { [weak self] ok in
             guard let self else {
@@ -183,7 +182,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             return
         }
         if let text = String(data: messageData, encoding: .utf8), text == "log" {
-            let lines = ProxyLog.recentLines(limit: 800)
+            let lines = ProxyLog.recentLines(limit: 2000)
             completionHandler?(try? JSONSerialization.data(withJSONObject: lines))
             return
         }
@@ -201,6 +200,8 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         }
         let traffic = TrafficMeter.shared
         let slot = GatewaySlot.shared.snapshot()
+        // v102u：用户态栈计数在它自己的串行队列上读写，诊断读取统一走快照，不再跨线程读。
+        let us = forwarder?.stats
         let payload: [String: Any] = [
             "running": true,
             "listenHost": proxyAddressInUse,
@@ -221,15 +222,15 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             "gatewayExits": proxyServer?.gatewayExitsText ?? "未就绪",
             "webSynLeaked": webSynCount,
             "udpPackets": udpPacketCount,
-            "usTcp": forwarder?.tcpOpened ?? 0,
-            "usUdp": forwarder?.udpForwarded ?? 0,
-            "usDropped": forwarder?.dropped ?? 0,
-            "usGwTcp": forwarder?.gwTcp ?? 0,
-            "usGwFail": forwarder?.gwTcpFail ?? 0,
-            "usDirect": forwarder?.directTcp ?? 0,
-            "usIpTunnel": forwarder?.ipTunnel ?? 0,
-            "usQuicDropped": forwarder?.quicDropped ?? 0,
-            "udpPendingDropped": forwarder?.udpPendingDropped ?? 0,
+            "usTcp": us?.tcpOpened ?? 0,
+            "usUdp": us?.udpForwarded ?? 0,
+            "usDropped": us?.dropped ?? 0,
+            "usGwTcp": us?.gwTcp ?? 0,
+            "usGwFail": us?.gwTcpFail ?? 0,
+            "usDirect": us?.directTcp ?? 0,
+            "usIpTunnel": us?.ipTunnel ?? 0,
+            "usQuicDropped": us?.quicDropped ?? 0,
+            "udpPendingDropped": us?.udpPendingDropped ?? 0,
             "trafficGateway": traffic.gatewayBytes,
             "trafficDirect": traffic.directBytes,
             "trafficProxyGw": traffic.proxyGateway,
@@ -237,7 +238,6 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             "scope": scope.rawValue,
             "matchHosts": activeConfig.matchHosts,
             "boundHosts": proxyServer?.boundHosts ?? [],
-            "proxyAddressMode": addressMode.rawValue,
             "gatewayEnabled": gatewayPolicy != nil,
             "gatewayName": gatewayPolicy?.name ?? "",
             "gatewayPathHost": gatewayPolicy?.pathHost ?? "",
@@ -257,8 +257,9 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     /// 隧道一起来就先跟网关握一次手：让「当前网关」不再显示「尚未建立隧道」，
     /// 顺便把延迟记进日志。失败不影响隧道，只是这一行显示没建起来。
     private func warmUpGateway() {
-        guard let policy = gatewayPolicy, let endpoint = policy.servers.first else { return }
-        guard let port = NWEndpoint.Port(rawValue: UInt16(endpoint.port)) else { return }
+        guard let policy = gatewayPolicy, let endpoint = policy.orderedServers.first else { return }
+        guard (1...65535).contains(endpoint.port),
+              let port = NWEndpoint.Port(rawValue: UInt16(endpoint.port)) else { return }
         let connection = NWConnection(host: NWEndpoint.Host(endpoint.host), port: port, using: .tcp)
         let started = Date()
         var finished = false
@@ -277,8 +278,13 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         connection.stateUpdateHandler = { state in
             switch state {
             case .ready:
-                let handshake = "CONNECT \(policy.pathHost):443@\(policy.activeSuffix) HTTP/1.1\r\n\r\n"
-                connection.send(content: Data(handshake.utf8), completion: .contentProcessed { error in
+                // v102u：统一走 GatewayHandshake，百度直连的固定头（Host/X-T5-Auth）与 delHost 才不会被漏掉。
+                let target = policy.pathHost.isEmpty ? "www.baidu.com" : policy.pathHost
+                let handshake = GatewayHandshake.connectRequest(host: target, port: 443,
+                                                                suffix: policy.activeSuffix,
+                                                                delHost: policy.delHost,
+                                                                identityHeaders: policy.identityHeaders)
+                connection.send(content: handshake, completion: .contentProcessed { error in
                     if error != nil { finish(false, "握手发送失败"); return }
                     connection.receive(minimumIncompleteLength: 1, maximumLength: 4096) { data, _, _, error in
                         guard let data, error == nil else { finish(false, "没有应答"); return }
@@ -308,7 +314,6 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     /// 接管默认路由 + 全域名代理。差别只在「哪些 CONNECT 交给免流网关」由 `scope` 决定：
     /// `.all` 全走网关，`.matched` 只有规则域名走网关、其余由代理直连。
     private func makeNetworkSettings(config: ProxyConfig,
-                                     scope: ProxyScope,
                                      proxyHost: String,
                                      routing: Bool) -> NETunnelNetworkSettings {
         let settings = NEPacketTunnelNetworkSettings(tunnelRemoteAddress: TunnelConstants.tunnelAddress)
@@ -337,7 +342,6 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         proxy.exceptionList = ["localhost", "127.0.0.1", "*.local"]
         // 两种范围都代理全部域名（matchDomains 保持 nil）。早期把它设成空数组，
         // 按 Apple 文档那是「没有任何域名匹配」，等于把代理关掉了。
-        _ = scope
         settings.proxySettings = proxy
 
         return settings
@@ -345,7 +349,6 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
 
     private func applySettings(proxyHost: String, completion: @escaping (Error?) -> Void) {
         let settings = makeNetworkSettings(config: activeConfig,
-                                           scope: scope,
                                            proxyHost: proxyHost,
                                            routing: routingEnabled)
         setTunnelNetworkSettings(settings) { error in
@@ -409,6 +412,8 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         policy.note = template.note
         policy.suffixHosts = template.suffixHosts
         policy.delHost = template.delHost
+        // v102u：百度直连的固定请求头也必须以方案模板为准，避免旧存档/内存参数缺失时走错身份。
+        policy.identityHeaders = template.identityHeaders
         ProxyLog.info("网关来源：App 下发（内联，\(policy.servers.count) 条）")
         return policy
     }
@@ -452,11 +457,13 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     /// 用来判定网关到底肯不肯承载非云盘流量。
     /// 必须在扩展里测：隧道接管默认路由后，App 进程的裸 TCP 会被隧道吞掉，测不出来。
     private func probeGatewaySides() {
-        guard let policy = gatewayPolicy, let endpoint = policy.servers.first else {
+        guard let policy = gatewayPolicy, let endpoint = policy.orderedServers.first else {
             gatewayProbeText = "未启用网关"
             return
         }
-        probeHandshake(endpoint: endpoint, target: policy.pathHost) { [weak self] own in
+        // 百度直连没有 pathHost（身份在请求头），探测目标用百度示例域名，避免 `CONNECT :443` 非法握手。
+        let ownTarget = policy.pathHost.isEmpty ? "www.baidu.com" : policy.pathHost
+        probeHandshake(endpoint: endpoint, target: ownTarget) { [weak self] own in
             guard let self else { return }
             self.probeHandshake(endpoint: endpoint, target: "www.baidu.com") { foreign in
                 self.gatewayProbeText = "白名单 \(own) · 真实目标 \(foreign)"
@@ -466,7 +473,8 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     }
 
     private func probeHandshake(endpoint: GatewayEndpoint, target: String, done: @escaping (String) -> Void) {
-        guard let port = NWEndpoint.Port(rawValue: UInt16(truncatingIfNeeded: endpoint.port)) else {
+        guard (1...65535).contains(endpoint.port),
+              let port = NWEndpoint.Port(rawValue: UInt16(endpoint.port)) else {
             done("端口非法")
             return
         }
@@ -485,7 +493,8 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             switch state {
             case .ready:
                 let request = GatewayHandshake.connectRequest(host: target, port: 443,
-                                                              suffix: self.gatewayPolicy?.activeSuffix, delHost: true,
+                                                              suffix: self.gatewayPolicy?.activeSuffix,
+                                                              delHost: self.gatewayPolicy?.delHost ?? true,
                                                               identityHeaders: self.gatewayPolicy?.identityHeaders)
                 connection.send(content: request, completion: .contentProcessed { error in
                     if error != nil {
@@ -594,12 +603,13 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     }
 
     static func isWebSyn(_ packet: Data) -> Bool {
-        guard packet.count >= 40 else { return false }
-        let bytes = [UInt8](packet.prefix(40))
-        guard bytes[0] >> 4 == 4 else { return false }
+        guard packet.count >= 20 else { return false }
+        // v102u：取前 80 字节（最大 IP 头 60 + 最小 TCP 头 20）后先校验长度，
+        // 旧代码只按 count>=40 取 40 字节就直接读 IHL 后的 TCP 字段，IP 带选项时会越界崩溃。
+        let bytes = [UInt8](packet.prefix(80))
+        guard bytes[0] >> 4 == 4, bytes[9] == 6 else { return false }
         let headerLength = Int(bytes[0] & 0x0F) * 4
         guard headerLength >= 20, bytes.count >= headerLength + 20 else { return false }
-        guard bytes[9] == 6 else { return false }           // TCP
         let tcpOffset = headerLength
         let destinationPort = Int(bytes[tcpOffset + 2]) << 8 | Int(bytes[tcpOffset + 3])
         guard destinationPort == 443 || destinationPort == 80 else { return false }
@@ -1072,6 +1082,27 @@ final class USForwarder {
     /// 嗅探不到域名、按目标 IP 走网关的条数（v44）。
     private(set) var ipTunnel = 0
 
+    /// v102u：诊断读取的线程安全快照（这些计数在 USForwarder 串行队列里读写）。
+    struct Stats {
+        let tcpOpened: Int
+        let udpForwarded: Int
+        let dropped: Int
+        let quicDropped: Int
+        let udpPendingDropped: Int
+        let gwTcp: Int
+        let gwTcpFail: Int
+        let directTcp: Int
+        let ipTunnel: Int
+    }
+
+    var stats: Stats {
+        queue.sync {
+            Stats(tcpOpened: tcpOpened, udpForwarded: udpForwarded, dropped: dropped,
+                  quicDropped: quicDropped, udpPendingDropped: udpPendingDropped,
+                  gwTcp: gwTcp, gwTcpFail: gwTcpFail, directTcp: directTcp, ipTunnel: ipTunnel)
+        }
+    }
+
     init(gateway: GatewayPolicy?, allowlistKind: ProxyProfileKind = .pan,
          write: @escaping ([Data]) -> Void) {
         self.gateway = gateway
@@ -1093,7 +1124,11 @@ final class USForwarder {
         queue.async {
             self.timer?.cancel()
             self.timer = nil
-            for session in self.tcpSessions.values { session.connection?.cancel() }
+            for session in self.tcpSessions.values {
+                session.closed = true
+                session.hedge?.cancel()
+                session.connection?.cancel()
+            }
             for flow in self.udpFlows.values { flow.connection?.cancel() }
             self.tcpSessions.removeAll()
             self.udpFlows.removeAll()
@@ -1311,8 +1346,7 @@ final class USForwarder {
     }
 
     private func connectViaGateway(_ session: USTCPSession, host: String) {
-        guard let gateway, !gateway.servers.isEmpty,
-              let gwPort = NWEndpoint.Port(rawValue: 443) else {
+        guard let gateway, !gateway.servers.isEmpty else {
             directTcp += 1
             connectDirect(session)
             return
@@ -1322,6 +1356,13 @@ final class USForwarder {
         let pool = available.isEmpty ? ordered : available
         let endpoint = pool[gatewayCursor % pool.count]
         gatewayCursor += 1
+        // v102u：网关端口按条目配置（原来写死 443，App 里改过端口的网关在用户态栈不生效）。
+        guard (1...65535).contains(endpoint.port),
+              let gwPort = NWEndpoint.Port(rawValue: UInt16(endpoint.port)) else {
+            directTcp += 1
+            connectDirect(session)
+            return
+        }
         session.gatewayHost = host
         // 出口名要写进 SESSION（`网关_云盘官方`），v44 只声明没赋值，日志里一直显示成 `网关_`。
         session.gatewayName = endpoint.name
@@ -1338,11 +1379,14 @@ final class USForwarder {
             self.queue.async {
                 switch state {
                 case .ready:
-                    // 裸 CONNECT：不带 Host、不带 User-Agent —— 网关见这两个头（非空）一律 403
-                    // v41：真实目标 + @白名单后缀。前半段让 squid 正常转发，后半段让 DPI 判免流。
-                    let suffix = gateway.activeSuffix
-                    let line = "CONNECT \(host):\(session.targetPort)@\(suffix) HTTP/1.1\r\n\r\n"
-                    connection.send(content: line.data(using: .utf8), completion: .contentProcessed { _ in })
+                    // v102u：握手统一走 GatewayHandshake —— 百度直连靠固定请求头（Host/X-T5-Auth），
+                    // 旧代码一律拼 `@后缀`，pathHost 为空的百度方案会发 `CONNECT host:port@` 必被拒。
+                    let request = GatewayHandshake.connectRequest(host: host,
+                                                                  port: Int(session.targetPort),
+                                                                  suffix: gateway.activeSuffix,
+                                                                  delHost: gateway.delHost,
+                                                                  identityHeaders: gateway.identityHeaders)
+                    connection.send(content: request, completion: .contentProcessed { _ in })
                     self.readGatewayReply(session, connection: connection, endpointName: endpoint.name, host: host)
                 case .failed, .cancelled:
                     guard !session.closed, session.connection === connection else { return }
@@ -1479,6 +1523,9 @@ final class USForwarder {
                     session.ready = true
                     session.upstreamDeadline = .distantFuture
                     for chunk in session.pendingToUpstream {
+                        // v102u：直连就绪前积压的上行字节也要计入本会话/计量（网关与对冲路径已计，只有这里漏了）。
+                        session.upBytes += chunk.count
+                        TrafficMeter.shared.add(chunk.count, gateway: false, lane: .stack)
                         connection.send(content: chunk, completion: .contentProcessed { _ in })
                     }
                     session.pendingToUpstream.removeAll()
@@ -1706,6 +1753,9 @@ final class USForwarder {
                              targetIP: ip.dst, targetPort: udp.dstPort)
         udpFlows[key] = flow
         udpForwarded += 1
+        // v102u：首包也进 pending，统一由 ready 后冲刷；旧代码在 connection.start 前就 send，
+        // 连接未就绪时首包可能被丢弃（语音首句/首包丢失）。
+        flow.pending.append(udp.payload)
 
         let connection = NWConnection(host: NWEndpoint.Host(usDescription(ip.dst)), port: port, using: parameters)
         flow.connection = connection
@@ -1729,7 +1779,6 @@ final class USForwarder {
             }
         }
         connection.start(queue: queue)
-        connection.send(content: Data(udp.payload), completion: .contentProcessed { _ in })
     }
 
     private func pumpUDP(_ flow: USUDPFlow) {

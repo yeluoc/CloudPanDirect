@@ -5,43 +5,74 @@ import os
 ///
 /// v101：不再为未授权的签名环境留任何回退容器 —— 拿不到 App Group 就是拿不到，
 /// 功能改由「配置与方案随隧道配置内联下发 + 日志内存兜底」承担（v99/v100 已完成）。
-/// 应用组标识按顺序解析，保证主 App 与扩展指到同一个容器：
-/// 1. 包内 `embedded.mobileprovision` 的 Entitlements（证书签一定有，组就是签名时给的那个）；
-/// 2. Info.plist 的 `CloudPanAppGroup`（工程里配过的情况）；
-/// 3. 原工程默认值。
+///
+/// v102u：应用组标识按以下顺序解析，保证主 App 与扩展指到同一个容器：
+/// 1. Info.plist 的 `CloudPanAppGroup`（工程里显式配、且与签名 entitlements 一致的那组）；
+/// 2. 包内 `embedded.mobileprovision` 的 Entitlements —— 多组并存时必须优先取 Info.plist
+///    指定的那组，不再盲取 `groups.first`；
+/// 3. 兜底默认值。
+///
+/// 旧实现把描述文件里的第一组当结果，而描述文件往往同时授权多组（例如
+/// `group…16 / 17 / 18 / 20 / 19`，不同 Team 的描述文件顺序还不同）。一旦第一组不是
+/// 签名 entitlements 实际申请的那组，`containerURL(forSecurityApplicationGroupIdentifier:)`
+/// 就返回 nil，界面一直显示「App Group 不可用」，配置/日志/名单读写全部失效。
 public enum AppGroup {
 
-    /// 原工程（Team J5UV7P5T5C）的 App Group。
+    /// 当前证书（Team 75AAPE8UQH）的 App Group。
     public static let fallbackIdentifier = "group.5b8c7c11a4d1.16"
 
     public static let identifier: String = resolve()
 
     private static func resolve() -> String {
-        if let group = profileGroup(), !group.isEmpty { return group }
-        if let group = Bundle.main.object(forInfoDictionaryKey: "CloudPanAppGroup") as? String,
-           !group.isEmpty {
+        let configured = infoPlistGroup()
+        let profileGroups = profileGroups()
+        // Info.plist 指定的组若在描述文件授权列表里，就是签名实际用的那组；
+        // 不在列表里（例如被其他工具换 profile 重签）再退回描述文件里的组，避免拿一个未授权的组。
+        if let configured, profileGroups.isEmpty || profileGroups.contains(configured) {
+            return configured
+        }
+        if let group = selectGroup(from: profileGroups, preferred: configured) {
             return group
         }
+        if let configured { return configured }
         return fallbackIdentifier
     }
 
-    /// 从包内描述文件里读应用组（证书签的包一定有这一份）。
-    private static func profileGroup() -> String? {
+    private static func infoPlistGroup() -> String? {
+        guard let raw = Bundle.main.object(forInfoDictionaryKey: "CloudPanAppGroup") as? String else {
+            return nil
+        }
+        let value = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        return value.isEmpty ? nil : value
+    }
+
+    /// 从包内描述文件里读全部授权应用组（证书签的包一定有这一份）。
+    private static func profileGroups() -> [String] {
         guard let url = Bundle.main.url(forResource: "embedded", withExtension: "mobileprovision"),
               let data = try? Data(contentsOf: url),
               let start = data.range(of: Data("<plist".utf8)),
               let end = data.range(of: Data("</plist>".utf8), options: .backwards),
               start.lowerBound < end.upperBound else {
-            return nil
+            return []
         }
         let plistData = data.subdata(in: start.lowerBound..<end.upperBound)
         guard let object = try? PropertyListSerialization.propertyList(from: plistData, options: [], format: nil),
               let plist = object as? [String: Any],
               let entitlements = plist["Entitlements"] as? [String: Any],
               let groups = entitlements["com.apple.security.application-groups"] as? [String] else {
-            return nil
+            return []
         }
-        return groups.first
+        return groups
+    }
+
+    /// 多组并存时优先取期望的那组；期望组不在列表里才退回第一组（描述文件顺序不代表签名申请的那组）。
+    static func selectGroup(from groups: [String], preferred: String? = nil) -> String? {
+        let cleaned = groups
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        guard !cleaned.isEmpty else { return nil }
+        if let preferred, cleaned.contains(preferred) { return preferred }
+        return cleaned.first
     }
 }
 
@@ -289,10 +320,6 @@ public enum ProxyLog {
         append("I", message)
     }
 
-    public static func debug(_ message: String) {
-        logger.debug("\(message, privacy: .public)")
-    }
-
     public static func error(_ message: String) {
         logger.error("\(message, privacy: .public)")
         append("E", message)
@@ -323,7 +350,8 @@ public enum ProxyLog {
         if let url = fileURL() {
             try? Data().write(to: url, options: .atomic)
         }
-        queue.async { memoryLines.removeAll() }
+        // 用 sync：清空后立刻读（查看日志/导出）时不会拿到还没执行的旧内存日志。
+        queue.sync { memoryLines.removeAll() }
     }
 
     private static func append(_ level: String, _ message: String) {
@@ -331,8 +359,9 @@ public enum ProxyLog {
         let flat = message
             .replacingOccurrences(of: "\r\n", with: " ⏎ ")
             .replacingOccurrences(of: "\n", with: " ⏎ ")
-        let line = "\(timestamp()) \(level) \(flat)"
         queue.async {
+            // v102u：时间戳在串行队列里取，DateFormatter 不再被多线程并发调用。
+            let line = "\(timestamp()) \(level) \(flat)"
             memoryLines.append(line)
             if memoryLines.count > memoryLimit { memoryLines.removeFirst(memoryLines.count - memoryLimit) }
             guard let url = fileURL() else { return }
@@ -361,10 +390,15 @@ public enum ProxyLog {
         try? Data((kept.joined(separator: "\n") + "\n").utf8).write(to: url, options: .atomic)
     }
 
-    private static func timestamp() -> String {
+    /// 只在日志串行队列内调用。
+    private static let timeFormatter: DateFormatter = {
         let formatter = DateFormatter()
         formatter.locale = Locale(identifier: "en_US_POSIX")
         formatter.dateFormat = "HH:mm:ss"
-        return formatter.string(from: Date())
+        return formatter
+    }()
+
+    private static func timestamp() -> String {
+        timeFormatter.string(from: Date())
     }
 }

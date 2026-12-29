@@ -7,7 +7,7 @@ public enum TunnelConstants {
     /// 本地代理监听地址与端口，扩展与 App 两侧都从这里取值。
     /// 127.0.0.1 任何时刻都存在，隧道设置下发之前就能绑定。
     public static let listenHost = "127.0.0.1"
-    /// 隧道自身的虚拟地址：隧道设置生效后才存在，作为代理地址的备选（也是首选）。
+    /// 隧道自身的虚拟地址（NEPacketTunnelNetworkSettings 的 tunnelRemoteAddress）。
     public static let tunnelAddress = "198.18.0.1"
     public static let listenPort: UInt16 = 7078
     /// 配置文件名，沿用 Android 侧的命名，方便直接复制原文件。
@@ -27,13 +27,13 @@ public enum TunnelConstants {
     public static let gatewayEnabledKey = "gatewayEnabled"
     /// 网关策略的覆盖文件名（App Group 内）。
     public static let gatewayFileName = "cloudpan-direct.json"
-    /// 代理地址走法："loopback"（127.0.0.1，默认）或 "tunnel"（198.18.0.1 + 把它的 /32 纳入隧道）。
-    public static let proxyAddressModeKey = "proxyAddressMode"
     /// v80：配置 JSON 全文。App 建隧道时一起塞进 providerConfiguration，
     /// App Group 拿不到时，扩展靠它把配置带进来。
     public static let configTextKey = "configText"
     /// v84：每条网关的并发上限（App Group UserDefaults）。总容量 = 该值 × 网关数，扩展侧 2 秒刷新。
     public static let gatewaySlotsKey = "gateway.slotsPerHost"
+    /// v67：隧道内丢弃 QUIC（UDP 443）开关（App Group UserDefaults，App 与扩展共用）。
+    public static let dropQUICKey = "us.dropQUIC"
     /// v95：网关策略 JSON 全文。App Group 写不进去时，改过的网关与选中出口靠它下发。
     public static let gatewayTextKey = "gatewayText"
     /// v95：本次要用哪条网关（host）。开始免流前测完延迟挑最低的那条，直接下发，不依赖落盘。
@@ -442,34 +442,6 @@ public enum GatewayHandshake {
         let parts = firstLine.split(separator: " ", omittingEmptySubsequences: true)
         guard parts.count >= 2, parts[0].hasPrefix("HTTP/") else { return nil }
         return Int(parts[1])
-    }
-}
-
-/// 系统代理地址的两种走法。
-public enum ProxyAddressMode: String, CaseIterable {
-    /// 127.0.0.1：任何时刻都能监听，但个别系统版本可能不采纳为代理服务地址。
-    case loopback
-    /// 198.18.0.1：隧道自身地址，并把它的 /32 纳入 `includedRoutes`，
-    /// 让系统把「发往代理的连接」视作隧道路由内的目标。
-    case tunnel
-
-    public var displayName: String {
-        switch self {
-        case .loopback: return "127.0.0.1"
-        case .tunnel: return "198.18.0.1（隧道地址）"
-        }
-    }
-
-    public var proxyHost: String {
-        switch self {
-        case .loopback: return TunnelConstants.listenHost
-        case .tunnel: return TunnelConstants.tunnelAddress
-        }
-    }
-
-    public static func decode(_ raw: Any?) -> ProxyAddressMode? {
-        guard let text = raw as? String else { return nil }
-        return ProxyAddressMode(rawValue: text)
     }
 }
 

@@ -87,10 +87,11 @@ struct PresetConfigView: View {
     private var text: String { ConfigStore.rawJSON(for: profile) }
 
     private var summary: String {
-        let gatewayCount = ConfigStore.loadGateway(profile)?.servers.count ?? 0
+        let policy = ConfigStore.loadGateway(profile)
+        let gatewayCount = policy?.servers.count ?? 0
         let identity: String
         switch profile.kind {
-        case .pan: identity = "hydownload.pan.wo.cn（@后缀）"
+        case .pan: identity = "\(policy?.pathHost ?? "hydownload.pan.wo.cn")（@后缀）"
         case .fraud: identity = "\(profile.fraudSuffix)（@后缀）"
         case .baidu: identity = "Host 153.3.236.22:443 + X-T5-Auth（请求头）"
         }

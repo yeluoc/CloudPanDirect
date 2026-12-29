@@ -36,9 +36,9 @@ struct ContentView: View {
     @State private var showingAdvanced = false
     @State private var showingDiagnostics = false
     /// v67：隧道内丢 QUIC（UDP 443）开关。存 App Group，扩展侧 2 秒刷新一次，拨完不用重开隧道。
-    @AppStorage("us.dropQUIC", store: UserDefaults(suiteName: AppGroup.identifier)) private var dropQUIC = false
+    @AppStorage(TunnelConstants.dropQUICKey, store: UserDefaults(suiteName: AppGroup.identifier)) private var dropQUIC = false
     /// v84：每条网关并发上限（4–32，默认 16）。总容量 = 该值 × 网关数，扩展侧 2 秒跟随，不用重连。
-    @AppStorage("gateway.slotsPerHost", store: UserDefaults(suiteName: AppGroup.identifier)) private var gatewaySlotsPerHost = GatewaySlotPreference.defaultPerHost
+    @AppStorage(TunnelConstants.gatewaySlotsKey, store: UserDefaults(suiteName: AppGroup.identifier)) private var gatewaySlotsPerHost = GatewaySlotPreference.defaultPerHost
     /// 可编辑的网关列表。
     @State private var panRows: [GatewayRow] = GatewayRow.rows(from: ConfigStore.loadGateway(ProxyProfile(kind: .pan)) ?? GatewayPolicy.cloudPanDirect)
     @State private var fraudRows: [GatewayRow] = GatewayRow.rows(from: ConfigStore.loadGateway(ProxyProfile(kind: .fraud)) ?? GatewayPolicy.fraudDirectA)
@@ -120,7 +120,7 @@ struct ContentView: View {
                 Text(alertMessage ?? "")
             }
             .sheet(isPresented: $showingBillingLogs) { BillingAlertLogView() }
-            .sheet(isPresented: $showingDirectAllowlist) { DirectAllowlistView() }
+            .sheet(isPresented: $showingDirectAllowlist) { DirectAllowlistView(initialKind: profile.kind) }
             .sheet(isPresented: $showingExits) {
                 panel("网关", isPresented: $showingExits) { exitsCard }
             }
@@ -144,6 +144,8 @@ struct ContentView: View {
                 }
             }
             .task {
+                // v102u：首次进入就把生效规则摘要算好，避免「0 条」一直挂到手动展开。
+                refreshRules()
                 var tick = 0
                 while !Task.isCancelled {
                     tick += 1
@@ -488,7 +490,7 @@ struct ContentView: View {
                         Text("网关并发：\(d.gatewaySlot ?? "未测")")
                         Text("流量细项：\(d.trafficBreakdownText)")
                         Text("当前网关：\(d.activeGatewayText)")
-                        Text("代理地址：\(d.listenHost):\(d.listenPort)（\(d.addressModeText)）")
+                        Text("代理地址：\(d.listenHost):\(d.listenPort)")
                         Text("系统代理：\(controller.systemProxyText ?? "读取中…")")
                         Text("接管默认路由：\(d.fullTunnel ? "是" : "否")")
                         Text("隧道内网页 SYN：\(d.webSynLeaked ?? 0)（正常应为 0）")
@@ -637,7 +639,11 @@ struct ContentView: View {
     // MARK: - 三方案：隧道开关 / 网关编辑
 
     private func profileOf(_ kind: ProxyProfileKind) -> ProxyProfile {
-        ProxyProfile(kind: kind, fraudVariant: fraudVariant)
+        // v102u：带上当前的反诈 A/B 后缀；旧实现只传 fraudVariant，保存配置/网关时会把自定义后缀丢掉。
+        ProxyProfile(kind: kind,
+                     fraudVariant: fraudVariant,
+                     fraudSuffixA: profile.fraudSuffixA,
+                     fraudSuffixB: profile.fraudSuffixB)
     }
 
     /// v88：按「当前方案」取配置与网关，重建生效规则摘要。
@@ -693,6 +699,7 @@ struct ContentView: View {
         await controller.start()
         // v58：等隧道真正连上再自检（start() 返回时通常还在 connecting），连不上也要给提示。
         if await waitForTunnelActive() {
+            selfCheckNote = nil
             await runLaunchSelfCheck()
         } else {
             selfCheckNote = "隧道一直没连上（系统没报告「已连接」），这次没有自检。怎么办：①确认是联通流量、不是 WiFi；②到「设置 → 通用 → VPN 与设备管理」允许本 App 的 VPN 配置；③断开重开一次；④仍不行就在「网关」里刷新延迟换一个。"

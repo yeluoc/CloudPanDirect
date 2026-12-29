@@ -21,7 +21,6 @@ final class TunnelController: ObservableObject {
     @Published private(set) var diagnosticsNote: String?
     @Published private(set) var scope: ProxyScope = ProxyScopePreference.current
     @Published private(set) var gatewayEnabled: Bool = GatewayPreference.enabled
-    @Published private(set) var proxyAddressMode: ProxyAddressMode = ProxyAddressModePreference.current
     /// 是否接管默认路由。关掉后腾讯视频离线下载、游戏、语音都恢复正常，但系统代理不生效。
     @Published private(set) var takeOverRoute: Bool = RoutePreference.current
     @Published private(set) var selfTestText: String?
@@ -57,7 +56,6 @@ final class TunnelController: ObservableObject {
         activeProfile = ProfileStore.load()
         config = ConfigStore.load(profile: activeProfile)
         gatewayEnabled = GatewayPreference.enabled
-        proxyAddressMode = ProxyAddressModePreference.current
         statusObserver = NotificationCenter.default.addObserver(
             forName: .NEVPNStatusDidChange,
             object: nil,
@@ -253,7 +251,6 @@ final class TunnelController: ObservableObject {
             TunnelConstants.gatewayTextKey: gatewayJSONText(activeProfile.kind),
             TunnelConstants.preferredGatewayHostKey: preferredHostForProvider(activeProfile.kind) ?? "",
             TunnelConstants.proxyScopeKey: scope.rawValue,
-            TunnelConstants.proxyAddressModeKey: proxyAddressMode.rawValue,
             TunnelConstants.gatewayEnabledKey: gatewayEnabled,
             TunnelConstants.routingKey: takeOverRoute,
             // v4 的旧键保留，老版本扩展读到它也不会误解成「接管路由」。
@@ -506,7 +503,7 @@ final class TunnelController: ObservableObject {
         let updated = text.replacingOccurrences(of: old, with: new)
         switch ConfigStore.saveRawJSON(updated, for: profile) {
         case .success:
-            if current.kind == .fraud { config = ConfigStore.load() }
+            if current.kind == .fraud { config = ConfigStore.load(profile: current) }
             return nil
         case .failure(let error):
             return error.errorDescription ?? "反诈配置写入失败"
@@ -929,7 +926,17 @@ final class TunnelController: ObservableObject {
     /// 扩展每关一条会话就落一行 `SESSION host=… exit=… up=… down=…`。
     func exportLog() async -> URL? {
         await refreshDiagnostics()
-        let full = ProxyLog.fullText()
+        // v102u：App Group 不可用时 App 进程读不到扩展写的日志文件，改为向扩展要内存日志；
+        // 文件为空时也回退问扩展。
+        var full: String
+        if appGroupAvailable {
+            full = ProxyLog.fullText()
+        } else {
+            full = (await recentLogLines(limit: 2000)).joined(separator: "\n")
+        }
+        if full.isEmpty {
+            full = (await recentLogLines(limit: 2000)).joined(separator: "\n")
+        }
         let lines = full.components(separatedBy: "\n").filter { !$0.isEmpty }
 
         var stats: [String: HostStat] = [:]
@@ -1098,7 +1105,6 @@ struct TunnelDiagnostics: Decodable {
     let gatewayPathHost: String?
     let gatewayServers: [String]?
     let activeGateway: String?
-    let proxyAddressMode: String?
     /// 隧道内收到的、发往 80/443 的 TCP SYN 数量（正常应为 0）。
     let webSynLeaked: Int?
     /// 隧道内收到的 UDP 包数：腾讯视频离线下载、QUIC、语音都在这类。
@@ -1172,10 +1178,6 @@ struct TunnelDiagnostics: Decodable {
         "代理路径 \(TrafficFormat.bytes(trafficProxyGw ?? 0)) · 用户态栈 \(TrafficFormat.bytes(trafficStackGw ?? 0))"
     }
 
-    var addressModeText: String {
-        ProxyAddressMode(rawValue: proxyAddressMode ?? "")?.displayName ?? "未知"
-    }
-
     /// 扩展没回话时，用本地日志拼一份「最小诊断」，至少能看出扩展走到哪一步。
     static func fallback(config: ProxyConfig, log: [String], note: String) -> TunnelDiagnostics {
         TunnelDiagnostics(
@@ -1199,7 +1201,6 @@ struct TunnelDiagnostics: Decodable {
             gatewayPathHost: nil,
             gatewayServers: nil,
             activeGateway: nil,
-            proxyAddressMode: nil,
             webSynLeaked: nil,
             udpPackets: nil,
             usTcp: nil,
@@ -1247,23 +1248,6 @@ final class ProbeOnce {
         if done { return false }
         done = true
         return true
-    }
-}
-
-enum ProxyAddressModePreference {
-    private static let key = TunnelConstants.proxyAddressModeKey
-
-    static var current: ProxyAddressMode {
-        get {
-            if let raw = UserDefaults.standard.string(forKey: key),
-               let value = ProxyAddressMode(rawValue: raw) {
-                return value
-            }
-            return .tunnel
-        }
-        set {
-            UserDefaults.standard.set(newValue.rawValue, forKey: key)
-        }
     }
 }
 

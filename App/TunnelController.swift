@@ -966,6 +966,7 @@ final class TunnelController: ObservableObject {
         out.append("当前网关：\(d?.activeGatewayText ?? "未知")")
         out.append("网关列表：\(d?.gatewayServersText ?? "无")")
         out.append("App Group：\(appGroupAvailable ? "可用" : "不可用")    扩展运行：\(d?.running == true ? "是" : "否")")
+        out.append("App Group 明细：\(AppGroup.diagnosticText)")
         if let d, !d.lastError.isEmpty {
             out.append("最近错误：\(d.lastError)")
         }

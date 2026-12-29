@@ -167,6 +167,17 @@ check("空白组名被忽略",
 check("未指定优先组时取第一组",
       AppGroup.selectGroup(from: ["group.5b8c7c11a4d1.16", "group.5b8c7c11a4d1.17"]) ?? "nil",
       "group.5b8c7c11a4d1.16")
+// v102v：多组探测的候选顺序 —— Info.plist 指定组优先，其后按描述文件授权顺序补齐并去重
+check("候选组顺序：Info.plist 优先 + 描述文件补齐",
+      AppGroup.candidateGroups(configured: "group.c",
+                               profileGroups: ["group.a", "group.b", "group.c", " group.d ", ""]).joined(separator: ","),
+      "group.c,group.a,group.b,group.d")
+check("候选组顺序：无配置时按描述文件顺序",
+      AppGroup.candidateGroups(configured: nil, profileGroups: ["group.16", "group.17"]).joined(separator: ","),
+      "group.16,group.17")
+check("候选组顺序：都为空时为空",
+      "\(AppGroup.candidateGroups(configured: nil, profileGroups: []).isEmpty)",
+      "true")
 
 print("\n\(cases - failures)/\(cases) passed")
 exit(failures == 0 ? 0 : 1)

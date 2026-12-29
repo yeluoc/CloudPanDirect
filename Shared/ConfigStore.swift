@@ -28,6 +28,12 @@ public enum AppGroup {
     private static func resolve() -> String {
         let configured = infoPlistGroup()
         let profileGroups = profileGroups()
+        // v102v：描述文件通常同时授权多组（.16~.20），签名 entitlements 现在也把授权的组全列上。
+        // 以「containerURL 实测能拿到容器」为准选组 —— 拿不到容器的组不管怎么写都返回 nil。
+        // App 与扩展各自按同一顺序（先 Info.plist 的组，再描述文件顺序）探测，结果一致。
+        let candidates = candidateGroups(configured: configured, profileGroups: profileGroups)
+        if let usable = firstUsableGroup(candidates) { return usable }
+        // 没条件实测（Linux 回归 / 描述文件读不到）时走原来的静态选择：
         // Info.plist 指定的组若在描述文件授权列表里，就是签名实际用的那组；
         // 不在列表里（例如被其他工具换 profile 重签）再退回描述文件里的组，避免拿一个未授权的组。
         if let configured, profileGroups.isEmpty || profileGroups.contains(configured) {
@@ -38,6 +44,31 @@ public enum AppGroup {
         }
         if let configured { return configured }
         return fallbackIdentifier
+    }
+
+    /// v102v：组候选顺序 —— Info.plist 指定的组优先，其后按描述文件授权顺序补齐（去重）。
+    static func candidateGroups(configured: String?, profileGroups: [String]) -> [String] {
+        var out: [String] = []
+        if let cleaned = configured?.trimmingCharacters(in: .whitespacesAndNewlines), !cleaned.isEmpty {
+            out.append(cleaned)
+        }
+        for raw in profileGroups {
+            let group = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !group.isEmpty, !out.contains(group) else { continue }
+            out.append(group)
+        }
+        return out
+    }
+
+    /// v102v：返回第一个真能拿到共享容器的组（containerURL 非 nil）；都拿不到返回 nil。
+    private static func firstUsableGroup(_ candidates: [String]) -> String? {
+        #if canImport(os)
+        for group in candidates where FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: group) != nil {
+            return group
+        }
+        #endif
+        _ = candidates
+        return nil
     }
 
     private static func infoPlistGroup() -> String? {
@@ -65,6 +96,33 @@ public enum AppGroup {
             return []
         }
         return groups
+    }
+
+    /// v102v：App Group 明细（显示在「运行诊断」和导出日志里），可直接看出是哪一层拿不到容器：
+    /// 解析到的组 / Info.plist 配置 / 描述文件授权 / containerURL 是否为 nil / 写探针结果。
+    public static let diagnosticText: String = makeDiagnosticText()
+
+    private static func makeDiagnosticText() -> String {
+        let id = identifier
+        let configured = infoPlistGroup() ?? "无"
+        let groups = profileGroups()
+        var container = "containerURL=nil"
+        var probe = "未测"
+        #if canImport(os)
+        if let url = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: id) {
+            container = "containerURL存在"
+            let probeURL = url.appendingPathComponent(".write-probe")
+            do {
+                try Data("ok".utf8).write(to: probeURL, options: .atomic)
+                try? FileManager.default.removeItem(at: probeURL)
+                probe = "可写"
+            } catch {
+                probe = "写失败(\(error.localizedDescription))"
+            }
+        }
+        #endif
+        let inProfile = groups.contains(id)
+        return "组=\(id)；Info.plist=\(configured)；描述文件授权\(groups.count)组\(inProfile ? "含本组" : "不含本组")；\(container)；写探针=\(probe)"
     }
 
     /// 多组并存时优先取期望的那组；期望组不在列表里才退回第一组（描述文件顺序不代表签名申请的那组）。

@@ -9,6 +9,10 @@
 	<key>com.apple.security.application-groups</key>
 	<array>
 		<string>group.5b8c7c11a4d1.16</string>
+		<string>group.5b8c7c11a4d1.17</string>
+		<string>group.5b8c7c11a4d1.18</string>
+		<string>group.5b8c7c11a4d1.20</string>
+		<string>group.5b8c7c11a4d1.19</string>
 	</array>
 </dict>
 </plist>

@@ -481,6 +481,10 @@ struct ContentView: View {
                 if showingDiagDetail {
                     VStack(alignment: .leading, spacing: 4) {
                         Text("App Group：\(controller.appGroupAvailable ? "可用" : "不可用")")
+                        Text("App Group 明细：\(AppGroup.diagnosticText)")
+                            .font(.system(size: 10, design: .monospaced))
+                            .foregroundStyle(palette.subText)
+                            .textSelection(.enabled)
                         Text("扩展运行：\(d.running ? "是" : "否")")
                         Text("网络设置下发：\(d.settingsApplied ? "成功" : "未完成")")
                         Text("代理范围：\(d.scopeText)")

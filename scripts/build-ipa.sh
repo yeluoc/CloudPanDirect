@@ -19,8 +19,8 @@ CONFIGURATION="Release"
 METHOD="development"
 IDENTITY="Apple Development"
 OUTPUT_DIR="$PROJECT_DIR/dist"
-APP_BUNDLE_ID="com.zaka.baidudirect"
-EXT_BUNDLE_ID="com.zaka.baidudirect.tunnel"
+APP_BUNDLE_ID="nsk-1867.v-team.cn"
+EXT_BUNDLE_ID="nsk-1867.v-team.cn.tunnel"
 
 P12=""
 P12_PASSWORD=""
@@ -45,8 +45,8 @@ usage() {
   --identity <名称>       代码签名标识，默认 "Apple Development"
   --configuration <配置>  Release | Debug，默认 Release
   --output <目录>         IPA 输出目录，默认 ./dist
-  --app-bundle-id <ID>    宿主 Bundle ID，默认 com.zaka.baidudirect
-  --ext-bundle-id <ID>    扩展 Bundle ID，默认 com.zaka.baidudirect.tunnel
+  --app-bundle-id <ID>    宿主 Bundle ID，默认 nsk-1867.v-team.cn
+  --ext-bundle-id <ID>    扩展 Bundle ID，默认 nsk-1867.v-team.cn.tunnel
   --unsigned              跳过签名，只产未签名 IPA（安装前需自签）
   -h, --help              显示本帮助
 

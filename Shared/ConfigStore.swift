@@ -1,5 +1,7 @@
 import Foundation
+#if canImport(os)
 import os
+#endif
 
 /// App Group，用于 App 与扩展共享配置文件。
 ///
@@ -95,14 +97,23 @@ public enum ConfigStore {
         }
         containerURLLock.unlock()
 
-        let resolved = FileManager.default.containerURL(
-            forSecurityApplicationGroupIdentifier: AppGroup.identifier)
+        let resolved = applicationGroupContainerURL(AppGroup.identifier)
 
         containerURLLock.lock()
         cachedContainerURL = resolved
         cachedContainerAt = Date().addingTimeInterval(resolved == nil ? 30 : 3600)
         containerURLLock.unlock()
         return resolved
+    }
+
+    /// Darwin 上走 App Group 容器；Linux 工具链没有这个接口（回归测试只验纯逻辑），统一返回 nil。
+    private static func applicationGroupContainerURL(_ identifier: String) -> URL? {
+        #if canImport(os)
+        return FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: identifier)
+        #else
+        _ = identifier
+        return nil
+        #endif
     }
 
     /// v100（评审 MAJOR）：`containerURL() != nil` 不代表能写（容器存在但无写权限时同样是真值），
@@ -297,7 +308,9 @@ public enum ConfigError: LocalizedError {
 /// 这样在没有 Mac、拿不到 Console 的情况下，手机上的 App 也能直接看到扩展干了什么。
 public enum ProxyLog {
 
+    #if canImport(os)
     private static let logger = Logger(subsystem: "com.zaka.baidudirect", category: "proxy")
+    #endif
     private static let queue = DispatchQueue(label: "com.zaka.baidudirect.proxy.log")
     /// 保留行数上限：导出时「最近连接明细」与日志全文都按它裁剪。
     private static let maxLines = 3000
@@ -316,12 +329,16 @@ public enum ProxyLog {
     private static let memoryLimit = 2000
 
     public static func info(_ message: String) {
+        #if canImport(os)
         logger.info("\(message, privacy: .public)")
+        #endif
         append("I", message)
     }
 
     public static func error(_ message: String) {
+        #if canImport(os)
         logger.error("\(message, privacy: .public)")
+        #endif
         append("E", message)
     }
 

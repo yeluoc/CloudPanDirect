@@ -12,9 +12,9 @@
 # 退出码：0 全部通过；1 存在 ❌ 项。
 set -uo pipefail
 
-APP_BUNDLE_ID="com.zaka.baidudirect"
-EXT_BUNDLE_ID="com.zaka.baidudirect.tunnel"
-APP_GROUP="group.com.zaka.baidudirect"
+APP_BUNDLE_ID="nsk-1867.v-team.cn"
+EXT_BUNDLE_ID="nsk-1867.v-team.cn.tunnel"
+APP_GROUP="group.5b8c7c11a4d1.16"
 TEAM=""
 METHOD="development"
 P12=""

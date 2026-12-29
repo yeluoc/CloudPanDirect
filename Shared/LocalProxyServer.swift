@@ -191,8 +191,8 @@ public final class LocalProxyServer {
             },
             onGatewaySuccess: { [weak self] name, host in
                 self?.queue.async {
-                    self?.activeGatewayName = name
-                    self?.activeGatewayHost = host
+                    self?.activeGatewayNameStorage = name
+                    self?.activeGatewayHostStorage = host
                     self?.gatewaySuccessCount += 1
                     self?.lastGatewayOKAt = Date()
                 }
